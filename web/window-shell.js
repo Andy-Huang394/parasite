@@ -14,10 +14,10 @@
 const WIDE_THRESHOLD_PX = 780;
 const MINI_ORB_DIMS = { width: 104, height: 104, diameter: 62 };
 const MINI_ORB_EXPANDED_DIMS = {
-  top: { width: 268, height: 276 },
-  bottom: { width: 268, height: 276 },
-  left: { width: 312, height: 184 },
-  right: { width: 312, height: 184 },
+  top: { width: 268, height: 304 },
+  bottom: { width: 268, height: 304 },
+  left: { width: 332, height: 232 },
+  right: { width: 332, height: 232 },
 };
 const COMPACT_DIMS = { width: 460, height: 720 };
 const WIDE_DIMS = { width: 1180, height: 720 };

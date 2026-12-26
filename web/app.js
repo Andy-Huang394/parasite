@@ -355,7 +355,10 @@ const els = {
   btnScreenVision: document.getElementById('btn-screen-vision'),
   orbVisionIndicator: document.getElementById('orb-vision-indicator'),
   orbMenuScreenWatch: document.getElementById('orb-menu-screen-watch'),
+  orbMenuWatchLabel: document.getElementById('orb-menu-watch-label'),
   orbMenuWatchBadge: document.getElementById('orb-menu-watch-badge'),
+  orbMenuLookOnce: document.getElementById('orb-menu-look-once'),
+  orbMenuLookBadge: document.getElementById('orb-menu-look-badge'),
   screenVisionCard: document.getElementById('screen-vision-card'),
   screenVisionBadge: document.getElementById('screen-vision-badge'),
   drwChkScreenVision: document.getElementById('drw-chk-screen-vision'),
@@ -385,6 +388,8 @@ let lastDesktopActionEvent = null;
 let screenVisionState = null;
 let screenVisionEventsCount = 0;
 let lastScreenVisionEvent = null;
+let lastGlassesWatching = null;
+let lastQuickPeekTriggerMs = 0;
 let sessionResumptionState = null;
 let asrWarmedUp = false;
 let asrWarmupMs = null;
@@ -1185,16 +1190,23 @@ function hideMiniOrbBubble() {
   notifyHostOrbOverlay();
 }
 
-// ── Mini Orb Right-Click Quick Context Menu (Restore / Wide / Continuous / Stop / Exit) ──
+// ── Mini Orb Right-Click Quick Context Menu (Restore / Wide / Continuous / Screen Vision / Stop / Exit) ──
 function syncMiniOrbMenuBadges() {
   if (els.orbMenuContBadge) {
     els.orbMenuContBadge.textContent = continuousMode ? '开' : '关';
     els.orbMenuContBadge.classList.toggle('on', Boolean(continuousMode));
   }
+  const enabled = screenVisionState ? Boolean(screenVisionState.screen_vision_enabled) : true;
+  const watchOn = Boolean(screenVisionState?.continuous_watch_enabled || screenVisionState?.continuous_watch_running);
+  if (els.orbMenuWatchLabel) {
+    els.orbMenuWatchLabel.textContent = watchOn ? '关闭持续盯屏（摘下眼镜）' : '开启持续盯屏（戴上眼镜）';
+  }
   if (els.orbMenuWatchBadge) {
-    const watchOn = Boolean(screenVisionState?.continuous_watch_enabled);
     els.orbMenuWatchBadge.textContent = watchOn ? '开' : '关';
     els.orbMenuWatchBadge.classList.toggle('on', watchOn);
+  }
+  if (els.orbMenuLookOnce) {
+    els.orbMenuLookOnce.disabled = !enabled;
   }
 }
 
@@ -1245,10 +1257,22 @@ els.orbMenuContinuous?.addEventListener('click', () => {
   closeMiniOrbMenu();
   handleContinuousToggle(!continuousMode);
 });
-els.orbMenuScreenWatch?.addEventListener('click', () => {
+els.orbMenuScreenWatch?.addEventListener('click', async () => {
   closeMiniOrbMenu();
-  const nextWatch = !Boolean(screenVisionState?.continuous_watch_enabled);
-  applyScreenVisionUpdate({ continuous_watch_enabled: nextWatch });
+  const nextWatch = !Boolean(screenVisionState?.continuous_watch_enabled || screenVisionState?.continuous_watch_running);
+  const res = await applyScreenVisionUpdate({ continuous_watch_enabled: nextWatch });
+  if (res && document.documentElement.dataset.layout === 'mini_orb') {
+    const snap = res.screen_vision || res;
+    if (nextWatch && !snap.live_connected) {
+      showMiniOrbBubble('已开启持续盯屏，连接 Gemini Live 后自动戴上眼镜', { autoFadeMs: 2400 });
+    } else {
+      showMiniOrbBubble(nextWatch ? '已开启持续盯屏（戴上眼镜）' : '已关闭持续盯屏（摘下眼镜）', { autoFadeMs: 1800 });
+    }
+  }
+});
+els.orbMenuLookOnce?.addEventListener('click', () => {
+  closeMiniOrbMenu();
+  applyScreenVisionUpdate({ action: 'capture_once' });
 });
 els.orbVisionIndicator?.addEventListener('click', (e) => {
   e.preventDefault();
@@ -2606,11 +2630,20 @@ function connectWs() {
       }
       syncVoiceEngineUi(msg.voice_engine_mode, msg.gemini_live || null, { animate: true });
       if (screenVisionState) {
+        const nextLiveActive = msg.voice_engine_mode === 'gemini_live';
+        const nextLiveConnected = Boolean(msg.gemini_live?.connected);
         syncScreenVisionUi({
           ...screenVisionState,
-          live_mode_active: msg.voice_engine_mode === 'gemini_live',
-          live_connected: Boolean(msg.gemini_live?.connected),
+          live_mode_active: nextLiveActive,
+          live_connected: nextLiveConnected,
+          continuous_watch_running: (nextLiveActive && nextLiveConnected)
+            ? Boolean(screenVisionState.continuous_watch_running)
+            : false,
         });
+        if (!nextLiveActive || !nextLiveConnected) {
+          lastGlassesWatching = false;
+          sphere.setGlassesState?.('off');
+        }
       }
       if (msg.error) {
         setGeminiLiveMsg(msg.error, true);
@@ -2682,8 +2715,14 @@ function connectWs() {
       const ev = msg.event || {};
       if (ev.status === 'blocked' && ev.summary) {
         flashStageEvent(ev.summary);
-      } else if (ev.status === 'sent' && ev.trigger !== 'continuous_watch' && ev.summary) {
-        flashStageEvent(ev.summary);
+      } else if (ev.status === 'sent' && ev.trigger !== 'continuous_watch') {
+        triggerQuickPeekDeduped(1300);
+        if (ev.summary) {
+          flashStageEvent(ev.summary);
+          if (document.documentElement.dataset.layout === 'mini_orb') {
+            showMiniOrbBubble(ev.summary, { autoFadeMs: 2000 });
+          }
+        }
       }
       return;
     }
@@ -3964,7 +4003,28 @@ els.drwBtnDesktopEmergencyStop?.addEventListener('click', () => {
   applyDesktopControlUpdate({ action: 'emergency_stop', reason: 'manual_emergency_stop' });
 });
 
-// ── Screen Vision Privacy & On-Demand / Continuous Watch Controls (v33) ──
+// ── Screen Vision Privacy, On-Demand / Continuous Watch & v35 Glasses Sync ──
+function isGlassesWatchingState(svState) {
+  if (!svState || typeof svState !== 'object') return false;
+  const enabled = Boolean(svState.screen_vision_enabled);
+  const watchEnabled = Boolean(svState.continuous_watch_enabled);
+  const watchRunning = Boolean(svState.continuous_watch_running);
+  const liveModeActive = svState.live_mode_active != null
+    ? Boolean(svState.live_mode_active)
+    : (voiceEngineMode === 'gemini_live');
+  const liveConnected = svState.live_connected != null
+    ? Boolean(svState.live_connected)
+    : Boolean(geminiLiveState?.connected);
+  return enabled && liveModeActive && liveConnected && (watchRunning || watchEnabled);
+}
+
+function triggerQuickPeekDeduped(durationMs = 1300) {
+  const now = performance.now();
+  if (now - lastQuickPeekTriggerMs < 220) return;
+  lastQuickPeekTriggerMs = now;
+  sphere.triggerQuickPeek?.(durationMs);
+}
+
 function syncScreenVisionUi(svState, explicitEvent = null) {
   if (!svState || typeof svState !== 'object') return;
   screenVisionState = svState;
@@ -3972,11 +4032,17 @@ function syncScreenVisionUi(svState, explicitEvent = null) {
   const watchEnabled = Boolean(svState.continuous_watch_enabled);
   const watchRunning = Boolean(svState.continuous_watch_running);
   const watchActive = enabled && (watchEnabled || watchRunning);
+  const glassesWatching = isGlassesWatchingState(svState);
   const scope = svState.default_scope === 'screen' ? 'screen' : 'window';
   const framesSent = Number(svState.image_frames_sent ?? svState.frames_sent ?? 0);
   const liveConnected = Boolean(svState.live_connected ?? geminiLiveState?.connected);
 
   document.documentElement.dataset.screenWatch = String(watchActive);
+  document.documentElement.dataset.glassesWatching = String(glassesWatching);
+  if (lastGlassesWatching !== glassesWatching) {
+    lastGlassesWatching = glassesWatching;
+    sphere.setGlassesState?.(glassesWatching ? 'watching' : 'off');
+  }
 
   if (els.btnScreenVision) {
     els.btnScreenVision.dataset.visionEnabled = String(enabled);
@@ -4072,6 +4138,9 @@ async function applyScreenVisionUpdate(payload) {
     }
     const snap = data.screen_vision || data;
     syncScreenVisionUi(snap);
+    if (payload?.action === 'capture_once' && data.ok) {
+      triggerQuickPeekDeduped(1300);
+    }
     return data;
   } catch (err) {
     showAlert(`屏幕视觉请求失败：${err}`);
@@ -4812,6 +4881,7 @@ window.__ORCA_VOICE_DEBUG__ = {
     screenVision: screenVisionState,
     screenVisionEventsCount,
     lastScreenVisionEvent,
+    glasses: sphere.getGlassesState?.() || null,
     sessionResumption: sessionResumptionState,
     orcaTarget,
     orcaTargets,
@@ -4873,6 +4943,9 @@ window.__ORCA_VOICE_DEBUG__ = {
     syncMotionIntensityBtn();
   },
   setLayout: (mode, opts = {}) => window.__ORCA_LAYOUT_SHELL__?.setLayout?.(mode, opts),
+  setGlassesState: (mode) => sphere.setGlassesState?.(mode),
+  triggerQuickPeek: (durationMs) => sphere.triggerQuickPeek?.(durationMs),
+  getGlassesState: () => sphere.getGlassesState?.() || null,
   showMiniOrbBubble,
   hideMiniOrbBubble,
   triggerStop,

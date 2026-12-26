@@ -4599,7 +4599,7 @@ class VoiceCompanionBridge:
             )
             return {
                 "type": "init",
-                "backend_version": 34,
+                "backend_version": 35,
                 "voice_engine_mode": self.voice_engine.voice_engine_mode,
                 "gemini_live": self.get_gemini_live_snapshot(),
                 "desktop_control": self.get_desktop_control_snapshot(),
@@ -4615,7 +4615,7 @@ class VoiceCompanionBridge:
                 "dual_brain": dual_snap,
                 "decision_router": dr_snap,
                 "three_tier_architecture": {
-                    "version": 34,
+                    "version": 35,
                     "ready": True,
                     "decision_router_backend": dr_snap["backend"],
                     "decision_router_labels": dr_snap["labels"],

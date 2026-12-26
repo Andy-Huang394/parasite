@@ -345,6 +345,29 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
     prevState: 'idle',
   };
 
+  // v35 Minimalist Glasses Layer & Spring Physics (Continuous Watch + On-Demand Quick Peek)
+  const glassesAnim = {
+    mode: 'off', // 'off' | 'watching' | 'peek'
+    continuousWatch: false,
+    quickPeekTimer: 0,
+    quickPeekDuration: 1.3,
+    wantVisible: false,
+    alpha: 0,
+    offsetY: -0.54, // normalized to R (0 = seated on vertical bar eyes, negative = above eyes)
+    vOffsetY: 0,
+    scale: 1.06,
+    vScale: 0,
+    tilt: 0,
+    vTilt: 0,
+    followX: 0,
+    followY: 0,
+    focusBlinkArmed: false,
+    focusBlinkCount: 0,
+    sheenClock: 0,
+    sheenBurst: 0,
+    quickPeekCount: 0,
+  };
+
   function resize() {
     const rect = canvas.getBoundingClientRect();
     const cssW = Math.max(80, Math.round(rect.width || 340));
@@ -495,6 +518,301 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
     if (reducedMotion) return;
     pokePulse = 1.0;
     if (orbMode === 'face') faceAnim.blinkTimer = 0.01;
+  }
+
+  function setGlassesState(mode) {
+    const raw = typeof mode === 'boolean' ? (mode ? 'watching' : 'off') : String(mode || 'off').trim().toLowerCase();
+    if (raw === 'peek' || raw === 'quick_peek') {
+      triggerQuickPeek(1300);
+      return;
+    }
+    const nextWatch = raw === 'watching' || raw === 'on' || raw === 'continuous' || raw === 'true';
+    const wasWatch = glassesAnim.continuousWatch;
+    glassesAnim.continuousWatch = nextWatch;
+    if (nextWatch) {
+      glassesAnim.mode = 'watching';
+      glassesAnim.quickPeekTimer = 0;
+      if (!wasWatch && glassesAnim.alpha < 0.25) {
+        glassesAnim.offsetY = -0.56;
+        glassesAnim.vOffsetY = 0.68;
+        glassesAnim.scale = 1.07;
+        glassesAnim.vScale = 0;
+        glassesAnim.tilt = -0.055;
+        glassesAnim.vTilt = 0;
+        glassesAnim.focusBlinkArmed = true;
+      }
+      if (!wasWatch) {
+        glassesAnim.sheenBurst = 0.01;
+      }
+    } else {
+      glassesAnim.quickPeekTimer = 0;
+      glassesAnim.mode = 'off';
+      glassesAnim.focusBlinkArmed = false;
+    }
+    if (!renderPaused) drawFrame(performance.now(), 0.016, true);
+  }
+
+  function triggerQuickPeek(durationMs = 1300) {
+    const durSec = clamp((Number(durationMs) || 1300) / 1000, 0.55, 4.0);
+    glassesAnim.quickPeekCount += 1;
+    if (glassesAnim.continuousWatch) {
+      // Already wearing glasses continuously: give a subtle focus-blink & glint acknowledgement
+      glassesAnim.sheenBurst = 0.01;
+      if (!reducedMotion) {
+        glassesAnim.vOffsetY += 0.85;
+        glassesAnim.focusBlinkCount += 1;
+        faceAnim.blinkTimer = Math.min(faceAnim.blinkTimer, 0.008);
+        faceAnim.doubleBlink = false;
+      }
+    } else {
+      glassesAnim.quickPeekDuration = durSec;
+      glassesAnim.quickPeekTimer = durSec;
+      glassesAnim.mode = 'peek';
+      if (glassesAnim.alpha < 0.25) {
+        glassesAnim.offsetY = -0.54;
+        glassesAnim.vOffsetY = 0.76;
+        glassesAnim.scale = 1.07;
+        glassesAnim.vScale = 0;
+        glassesAnim.tilt = -0.045;
+        glassesAnim.vTilt = 0;
+        glassesAnim.focusBlinkArmed = true;
+      }
+      glassesAnim.sheenBurst = 0.01;
+    }
+    if (!renderPaused) drawFrame(performance.now(), 0.016, true);
+  }
+
+  function getGlassesState() {
+    return {
+      mode: glassesAnim.continuousWatch ? 'watching' : (glassesAnim.quickPeekTimer > 0 ? 'peek' : 'off'),
+      continuousWatch: glassesAnim.continuousWatch,
+      wantVisible: glassesAnim.wantVisible,
+      active: glassesAnim.alpha > 0.04,
+      alpha: Number(glassesAnim.alpha.toFixed(4)),
+      offsetY: Number(glassesAnim.offsetY.toFixed(4)),
+      tilt: Number(glassesAnim.tilt.toFixed(4)),
+      quickPeekRemainingMs: Math.round(glassesAnim.quickPeekTimer * 1000),
+      quickPeekCount: glassesAnim.quickPeekCount,
+      focusBlinkCount: glassesAnim.focusBlinkCount,
+    };
+  }
+
+  function stepGlassesPhysics(dt, frozenStill, isErr, env) {
+    const isDizzyError = isErr && !env.active;
+    const peekLiftWindow = Math.min(0.30, glassesAnim.quickPeekDuration * 0.25);
+    const peekVisible = !glassesAnim.continuousWatch && glassesAnim.quickPeekTimer > peekLiftWindow;
+    const wantVisible = !isDizzyError && (glassesAnim.continuousWatch || peekVisible);
+    glassesAnim.wantVisible = wantVisible;
+
+    const breathY = (reducedMotion || frozenStill) ? 0 : Math.sin(simTime * 1.05) * 0.010;
+    const tOffY = wantVisible ? breathY : (isDizzyError ? -0.22 : -0.50);
+    const tScale = wantVisible ? 1.0 : (isDizzyError ? 0.96 : 1.05);
+    const tTilt = wantVisible
+      ? ((reducedMotion || frozenStill) ? 0 : (Math.sin(simTime * 0.55) * 0.010 + ptrX * 0.015))
+      : (isDizzyError ? 0.19 : 0.032);
+    const tAlpha = wantVisible ? 1.0 : 0.0;
+
+    if (frozenStill || reducedMotion) {
+      glassesAnim.offsetY = tOffY;
+      glassesAnim.vOffsetY = 0;
+      glassesAnim.scale = tScale;
+      glassesAnim.vScale = 0;
+      glassesAnim.tilt = tTilt;
+      glassesAnim.vTilt = 0;
+      glassesAnim.alpha = tAlpha;
+      glassesAnim.followX = faceAnim.eyeLookX;
+      glassesAnim.followY = faceAnim.eyeLookY;
+      glassesAnim.focusBlinkArmed = false;
+      return;
+    }
+
+    const stiffY = wantVisible ? 235 : 145;
+    const dampY = wantVisible ? 14.2 : 18.5;
+    [glassesAnim.offsetY, glassesAnim.vOffsetY] = stepSpring(glassesAnim.offsetY, glassesAnim.vOffsetY, tOffY, stiffY, dampY, dt);
+    [glassesAnim.scale, glassesAnim.vScale] = stepSpring(glassesAnim.scale, glassesAnim.vScale, tScale, 190, 16.5, dt);
+    [glassesAnim.tilt, glassesAnim.vTilt] = stepSpring(glassesAnim.tilt, glassesAnim.vTilt, tTilt, 150, 15.0, dt);
+
+    const alphaRate = wantVisible ? 14.5 : (isDizzyError ? 13.5 : 10.5);
+    glassesAnim.alpha = lerp(glassesAnim.alpha, tAlpha, Math.min(1, dt * alphaRate));
+    if (!wantVisible && glassesAnim.alpha < 0.008) glassesAnim.alpha = 0;
+    if (wantVisible && glassesAnim.alpha > 0.996) glassesAnim.alpha = 1;
+
+    glassesAnim.followX = lerp(glassesAnim.followX, faceAnim.eyeLookX, Math.min(1, dt * 8.5));
+    glassesAnim.followY = lerp(glassesAnim.followY, faceAnim.eyeLookY, Math.min(1, dt * 8.5));
+
+    // Gentle focus-blink right as the glasses land onto the vertical bar eyes
+    if (wantVisible && glassesAnim.focusBlinkArmed && glassesAnim.offsetY >= -0.045) {
+      glassesAnim.focusBlinkArmed = false;
+      glassesAnim.focusBlinkCount += 1;
+      faceAnim.blinkTimer = 0.004;
+      faceAnim.doubleBlink = false;
+    }
+
+    if (wantVisible) {
+      glassesAnim.sheenClock = (glassesAnim.sheenClock + dt) % 4.2;
+    }
+    if (glassesAnim.sheenBurst > 0) {
+      glassesAnim.sheenBurst += dt * 1.45;
+      if (glassesAnim.sheenBurst >= 1) glassesAnim.sheenBurst = 0;
+    }
+  }
+
+  function traceRoundedLens(x, y, w, h, r) {
+    ctx.beginPath();
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(x, y, w, h, r);
+    } else {
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + w, y, x + w, y + h, r);
+      ctx.arcTo(x + w, y + h, x, y + h, r);
+      ctx.arcTo(x, y + h, x, y, r);
+      ctx.arcTo(x, y, x + w, y, r);
+      ctx.closePath();
+    }
+  }
+
+  function drawMinimalistGlasses(R, isLight, isMiniOrb, env, frozenStill) {
+    if (glassesAnim.alpha <= 0.01) return;
+
+    const jitX = env.active ? Math.sin(simTime * 76) * 1.2 * env.flash : 0;
+    const jitY = env.active ? Math.cos(simTime * 68) * 0.85 * env.flash : 0;
+    const gx = glassesAnim.followX * R * 0.80 + jitX;
+    const gy = -R * 0.03 + glassesAnim.followY * R * 0.72 + glassesAnim.offsetY * R + jitY;
+
+    const lensGap = R * (isMiniOrb ? 0.264 : 0.258);
+    const lensW = R * (isMiniOrb ? 0.422 : 0.412);
+    const lensH = R * (isMiniOrb ? 0.510 : 0.492);
+    const cornerR = lensW * 0.36;
+    const frameW = isMiniOrb ? Math.max(1.5, R * 0.050) : Math.max(2.5, R * 0.034);
+    const innerEdgeX = lensGap - lensW * 0.5;
+    const outerEdgeX = lensGap + lensW * 0.5;
+    const templeLen = R * (isMiniOrb ? 0.068 : 0.076);
+
+    // Restrained 45-degree specular sheen sweep (burst on land/peek, subtle periodic glide during watch)
+    let sweepT = -1;
+    if (!frozenStill && !reducedMotion) {
+      if (glassesAnim.sheenBurst > 0) {
+        sweepT = glassesAnim.sheenBurst;
+      } else if (glassesAnim.wantVisible && glassesAnim.sheenClock < 0.92) {
+        sweepT = glassesAnim.sheenClock / 0.92;
+      }
+    }
+
+    ctx.save();
+    ctx.globalAlpha *= clamp(glassesAnim.alpha, 0, 1);
+    ctx.translate(gx, gy);
+    ctx.rotate(glassesAnim.tilt);
+    ctx.scale(glassesAnim.scale, glassesAnim.scale);
+
+    // 1. Translucent lens tint + 45-degree fine diagonal specular reflections
+    for (const side of [-1, 1]) {
+      const lx = side * lensGap - lensW * 0.5;
+      const ly = -lensH * 0.5;
+
+      ctx.save();
+      traceRoundedLens(lx, ly, lensW, lensH, cornerR);
+      const tintGrad = ctx.createLinearGradient(lx, ly, lx + lensW, ly + lensH);
+      if (isLight) {
+        // Light theme: black face + pure white frame -> subtle frosted glass lens tint
+        tintGrad.addColorStop(0, 'rgba(255,255,255,0.12)');
+        tintGrad.addColorStop(0.55, 'rgba(218,232,255,0.065)');
+        tintGrad.addColorStop(1, 'rgba(255,255,255,0.03)');
+      } else {
+        // Dark theme: white face + pure black frame -> crisp subtle cool glass tint
+        tintGrad.addColorStop(0, 'rgba(24,36,56,0.075)');
+        tintGrad.addColorStop(0.55, 'rgba(72,112,168,0.048)');
+        tintGrad.addColorStop(1, 'rgba(15,23,42,0.028)');
+      }
+      ctx.fillStyle = tintGrad;
+      ctx.fill();
+
+      // Clip specular lines strictly inside the lens silhouette
+      ctx.clip();
+      ctx.lineCap = 'round';
+
+      // Static restrained 45-degree specular highlight streak tucked gracefully in upper-left corner
+      const sx0 = lx + lensW * 0.12;
+      const sy0 = ly + lensH * 0.36;
+      const sx1 = lx + lensW * 0.12 + lensH * 0.26;
+      const sy1 = ly + lensH * 0.10;
+      ctx.beginPath();
+      ctx.moveTo(sx0, sy0);
+      ctx.lineTo(sx1, sy1);
+      ctx.strokeStyle = isLight ? 'rgba(255,255,255,0.28)' : 'rgba(255,255,255,0.52)';
+      ctx.lineWidth = isMiniOrb ? 0.95 : Math.max(1.6, R * 0.019);
+      ctx.stroke();
+
+      if (!isMiniOrb) {
+        // Companion hair-thin 45-degree reflection accent on full-size stage
+        const sx2 = lx + lensW * 0.18;
+        const sy2 = ly + lensH * 0.44;
+        ctx.beginPath();
+        ctx.moveTo(sx2, sy2);
+        ctx.lineTo(sx2 + lensH * 0.18, sy2 - lensH * 0.18);
+        ctx.strokeStyle = isLight ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.34)';
+        ctx.lineWidth = Math.max(0.95, R * 0.010);
+        ctx.stroke();
+      }
+
+      // Dynamic restrained 45-degree sheen sweep
+      if (sweepT >= 0 && sweepT <= 1) {
+        const swFade = Math.sin(sweepT * Math.PI);
+        const travel = lerp(-lensW * 0.55, lensW * 1.45, sweepT);
+        ctx.beginPath();
+        ctx.moveTo(lx + travel - lensH * 0.52, ly + lensH * 1.05);
+        ctx.lineTo(lx + travel + lensH * 0.52, ly - lensH * 0.05);
+        ctx.strokeStyle = isLight
+          ? `rgba(255,255,255,${(0.24 * swFade).toFixed(3)})`
+          : `rgba(255,255,255,${(0.46 * swFade).toFixed(3)})`;
+        ctx.lineWidth = isMiniOrb ? 1.8 : Math.max(3.0, R * 0.040);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 2. Minimalist rounded thin frames + arched nose bridge + short crisp temple lugs
+    ctx.save();
+    if (isLight) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.96)';
+      ctx.shadowColor = 'rgba(255,255,255,0.22)';
+      ctx.shadowBlur = isMiniOrb ? 1.5 : 3.2;
+      ctx.shadowOffsetY = 0;
+    } else {
+      ctx.strokeStyle = 'rgba(10,12,16,0.96)';
+      ctx.shadowColor = 'rgba(0,0,0,0.16)';
+      ctx.shadowBlur = isMiniOrb ? 1.4 : 3.4;
+      ctx.shadowOffsetY = isMiniOrb ? 0.5 : 1.3;
+    }
+    ctx.lineWidth = frameW;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+
+    for (const side of [-1, 1]) {
+      const lx = side * lensGap - lensW * 0.5;
+      const ly = -lensH * 0.5;
+      traceRoundedLens(lx, ly, lensW, lensH, cornerR);
+      ctx.stroke();
+    }
+
+    // Delicate arched nose bridge
+    const bridgeY = -lensH * 0.08;
+    ctx.lineWidth = frameW * 0.92;
+    ctx.beginPath();
+    ctx.moveTo(-innerEdgeX, bridgeY);
+    ctx.quadraticCurveTo(0, bridgeY - lensH * 0.15, innerEdgeX, bridgeY);
+    ctx.stroke();
+
+    // Subtle crisp outer temple lugs (strictly inside face circle R)
+    const lugY = -lensH * 0.12;
+    for (const side of [-1, 1]) {
+      ctx.beginPath();
+      ctx.moveTo(side * outerEdgeX, lugY);
+      ctx.lineTo(side * (outerEdgeX + templeLen), lugY - lensH * 0.05);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    ctx.restore();
   }
 
   /* ----- MODE A: Pure Restrained 1024-Particle 3D Spherical Cloud ----- */
@@ -1534,6 +1852,9 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
       ctx.stroke();
     }
 
+    // 6. v35 Minimalist Glasses Layer (auto-inverted for Dark/Light themes, crisp on 62px Mini Orb & full stage)
+    drawMinimalistGlasses(R, isLight, isMiniOrb, env, frozenStill);
+
     ctx.restore();
   }
 
@@ -1547,6 +1868,12 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
       simTime += dt;
       if (interruptTimer > 0) interruptTimer = Math.max(0, interruptTimer - dt);
       if (pokePulse > 0) pokePulse = Math.max(0, pokePulse - dt * 2.5);
+      if (glassesAnim.quickPeekTimer > 0) {
+        glassesAnim.quickPeekTimer = Math.max(0, glassesAnim.quickPeekTimer - dt);
+        if (glassesAnim.quickPeekTimer <= 0 && !glassesAnim.continuousWatch) {
+          glassesAnim.mode = 'off';
+        }
+      }
       const pEase = Math.min(1, dt * 6.5);
       ptrX += (ptrTargetX - ptrX) * pEase;
       ptrY += (ptrTargetY - ptrY) * pEase;
@@ -1660,6 +1987,7 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
     }
 
     const env = getInterruptEnvelope();
+    stepGlassesPhysics(dt, frozenStill, currentState === 'error', env);
     if (effectiveOrbMode === 'ring') {
       drawJaplosRing(dt, cx, cy, baseR, env, frozenStill);
     } else if (effectiveOrbMode === 'face') {
@@ -1676,7 +2004,11 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
       rafId = null;
       return;
     }
-    const calm = (currentState === 'idle' || currentState === 'stopped') && !bgTaskActive;
+    const glassesTransitioning = glassesAnim.quickPeekTimer > 0
+      || glassesAnim.sheenBurst > 0
+      || Math.abs(glassesAnim.vOffsetY) > 0.01
+      || Math.abs(glassesAnim.alpha - (glassesAnim.wantVisible ? 1 : 0)) > 0.01;
+    const calm = (currentState === 'idle' || currentState === 'stopped') && !bgTaskActive && !glassesTransitioning;
     const fpsLimit = reducedMotion ? 15 : (calm ? 30 : 60);
     if (!lastDrawTs || ts - lastDrawTs >= (1000 / fpsLimit) - 1) {
       const dt = lastDrawTs ? clamp((ts - lastDrawTs) / 1000, 0.001, 0.05) : 0.016;
@@ -1730,6 +2062,9 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
     getTheme: () => currentTheme,
     setPointer,
     poke,
+    setGlassesState,
+    triggerQuickPeek,
+    getGlassesState,
     setReducedMotion,
     setMotionIntensity,
     resize,
@@ -1772,6 +2107,16 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
       orbDiameterPx: Number(lastOrbDiameterPx.toFixed(2)),
       eyeWidthRatio: Number(faceAnim.eyeW.toFixed(4)),
       eyeHeightRatio: Number(((faceAnim.eyeHeightL + faceAnim.eyeHeightR) * 0.5).toFixed(4)),
+      glassesMode: glassesAnim.continuousWatch ? 'watching' : (glassesAnim.quickPeekTimer > 0 ? 'peek' : 'off'),
+      glassesContinuousWatch: glassesAnim.continuousWatch,
+      glassesWantVisible: glassesAnim.wantVisible,
+      glassesActive: glassesAnim.alpha > 0.04,
+      glassesAlpha: Number(glassesAnim.alpha.toFixed(4)),
+      glassesOffsetY: Number(glassesAnim.offsetY.toFixed(4)),
+      glassesTilt: Number(glassesAnim.tilt.toFixed(4)),
+      glassesQuickPeekRemainingMs: Math.round(glassesAnim.quickPeekTimer * 1000),
+      glassesQuickPeekCount: glassesAnim.quickPeekCount,
+      glassesFocusBlinkCount: glassesAnim.focusBlinkCount,
     }),
   };
 }

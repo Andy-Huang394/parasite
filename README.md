@@ -58,6 +58,9 @@
 ## 核心亮点
 
 - **并列双语音引擎一键切换（本地双脑模式 ↔ Gemini Live 全双工）**：默认使用**本地双脑模式**（CPU ASR + Breeze TTS + 三层双脑），可在设置抽屉第 2 页顶部液态墨滴滑块一键切换为 **Gemini Live 全双工**（基于 `aiohttp` WebSocket 直连 `BidiGenerateContent`）：16kHz PCM ~100ms 块实时直推、24kHz PCM 零转码直通播放与电平驱动（不占 Breeze 显存、不占本地 ASR CPU）、实时双语字幕与毫秒级打断清空，并原生集成 **11 项原生工具（按需看屏 `look_at_screen` + 7 项桌面快手工具 + 3 项后台 Orca 慢脑工具）**。
+- **v35 圆脸小人持续盯屏戴/摘眼镜弹簧动效与悬浮球右键快捷项**：
+  - **极简圆角细框眼镜与物理弹簧**：为圆脸小人（同时适配 1180×720 / 460×720 主舞台与 62px 纯圆透明悬浮球，明暗双主题自动反色——暗色白脸配纯黑镜框、浅色黑脸配纯白镜框）打造极简圆角细框、精致鼻梁桥、淡色半透明镜片与 45° 反光斜线；开启持续盯屏时眼镜从上方带弹性微过冲滑落并触发轻眨对焦与克制反光微扫，关闭或 Live 断开/切回本地时轻盈上抬淡出摘下；单次按需看屏（`look_at_screen` 或手动抓帧）触发约 1.3 秒的「戴一下看一眼再摘下」反馈；断联敲晕态自动歪斜淡出不遮挡晕眼表情。
+  - **悬浮球右键快捷盯屏菜单**：62px 悬浮球右键菜单新增动态切换的「开启持续盯屏（戴上眼镜）/ 关闭持续盯屏（摘下眼镜）」与「看一眼屏幕（1 帧）」快捷项，全程与 `/api/status`、`/api/screen_vision` 及 `screen_vision_event` 实时同步。
 - **v34 通用窗口操控与中文软件别名（`desktop_window_action`）**：
   - **7 种低风险窗口动作一键直达**：`minimize`（最小化，优先 `ShowWindow(SW_MINIMIZE)`，兼容 QQ 音乐等自绘/Chromium 窗口自动回退 `PostMessageW(WM_SYSCOMMAND, SC_MINIMIZE)`）、`maximize`（最大化）、`restore`（还原）、`snap_left`（左半屏）、`snap_right`（右半屏）、`center`（屏幕居中）与 `show_desktop`（逐一最小化所有业务窗口并保留 parasite 自身可用）。
   - **多屏高 DPI 精准排版与自保护**：`snap_left`/`snap_right`/`center` 通过 `MonitorFromWindow` + `GetMonitorInfoW` 获取目标显示器真实工作区 `rcWork`，最大化窗口先 `SW_RESTORE` 再 `SetWindowPos`，多屏高 DPI 绝不越界；`query` 留空时按 Z-order 自动定位最靠前的可见非 parasite 业务窗口，严禁误操作 parasite 自身及 `Progman`/`WorkerW`/`Shell_TrayWnd` 等系统桌面壳。
@@ -248,7 +251,7 @@ orca-voice-companion-ui/
 ├── web/                          # 前端静态资源（index.html / styles.css / app.js / sphere.js / audio-player.js / window-shell.js / assets/）
 ├── scripts/
 │   └── download_models.py        # 本地 CPU 语音模型一键下载脚本（支持 --hf-mirror）
-├── tests/                        # 23 套隔离自动化回归测试（0 WinMM / 0 真实外发 / 0 真实截屏与桌面操控 / 0 控制台报错）
+├── tests/                        # 24 套隔离自动化回归测试（0 WinMM / 0 真实外发 / 0 真实截屏与桌面操控 / 0 控制台报错）
 ├── docs/images/                  # 脱敏界面预览图
 ├── presets.example.json          # 脱敏通用音色预设模板
 ├── requirements.txt              # Python 运行依赖
@@ -259,7 +262,7 @@ orca-voice-companion-ui/
 
 ## 自动化回归测试
 
-全部 23 套隔离回归脚本位于 [`tests/`](tests/) 目录，全程使用内存假麦桩（`--fake-mic`）、Mock 抓帧器、Mock 桌面执行器与本地模拟服务（`--offline-breeze`），保证 **0 WinMM 硬件调用、0 真实截屏与桌面操控、0 真实外部发送、0 控制台错误、0 污染本机配置**：
+全部 24 套隔离回归脚本位于 [`tests/`](tests/) 目录，全程使用内存假麦桩（`--fake-mic`）、Mock 抓帧器、Mock 桌面执行器与本地模拟服务（`--offline-breeze`），保证 **0 WinMM 硬件调用、0 真实截屏与桌面操控、0 真实外部发送、0 控制台错误、0 污染本机配置**：
 
 ```powershell
 # 运行单个端到端验收示例（需安装 playwright 与 Microsoft Edge）
@@ -267,6 +270,7 @@ python -B tests/verify_companion.py --offline-breeze --output-dir "$env:TEMP/orc
 python -B tests/verify_step17_gemini_live_duplex.py
 python -B tests/verify_step18_desktop_computer_use.py
 python -B tests/verify_step19_screen_vision_resumption.py
+python -B tests/verify_step20_glasses_watch_ux.py
 ```
 
 ---

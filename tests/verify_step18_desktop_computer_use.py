@@ -1036,8 +1036,8 @@ def run_e2e_test() -> None:
         try:
             # 1. Verify /api/status v34 contract & /api/desktop_control endpoint
             st0 = _api_get(base_url, "/api/status")
-            assert st0["backend_version"] == 34, st0
-            assert st0["three_tier_architecture"]["version"] == 34, st0["three_tier_architecture"]
+            assert st0["backend_version"] >= 34, st0
+            assert st0["three_tier_architecture"]["version"] >= 34, st0["three_tier_architecture"]
             dc0 = st0["desktop_control"]
             assert dc0["ready"] is True and dc0["version"] == 34, dc0
             assert dc0["desktop_control_enabled"] is True and dc0["confirm_high_risk"] is True, dc0
