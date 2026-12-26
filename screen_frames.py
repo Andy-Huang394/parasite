@@ -1,0 +1,1173 @@
+"""In-memory Screen Vision frame capture, Z-order self-skip, sensitive window blocklist,
+and 64x36 frame deduplication for parasite v33 (backend_version=33).
+
+STRICT PRIVACY & ISOLATION GUARANTEES:
+- Pure Python stdlib (`ctypes` Win32 API, `hashlib`, `io`, `json`, `threading`) + Pillow (`ImageGrab`, `Image`).
+- Captured frames stay STRICTLY in RAM (`io.BytesIO` -> `bytes`); NEVER written to disk and NEVER logged.
+- Telemetry / events record ONLY metadata (byte size, dimensions, elapsed_ms, window title, event type).
+- Pure `ctypes` Win32 Z-order traversal automatically skips parasite's own windows (by PID / HWND / title)
+  and desktop shell overlays, selecting the nearest visible business window beneath parasite.
+- Uses `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` with `GetWindowRect` fallback for crisp,
+  shadow-free high-DPI multi-monitor coordinates (`all_screens=True`).
+- Injectable `grabber` & `window_provider` hooks plus fail-closed `NullBlockedScreenGrabber` ensure
+  isolated `--fake-mic` regression tests NEVER touch or capture the real desktop.
+- Independent config persisted at `%LOCALAPPDATA%\\Orca Voice Companion\\screen-vision.json`.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+import ctypes
+from ctypes import wintypes
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import threading
+import time
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
+
+try:
+    from PIL import Image, ImageGrab
+except ImportError:  # pragma: no cover - Pillow checked at runtime
+    Image = None  # type: ignore
+    ImageGrab = None  # type: ignore
+
+
+SCREEN_VISION_VERSION = 33
+SCREEN_VISION_TOOL_NAME = "look_at_screen"
+SCREEN_VISION_TOOL_NAMES: Tuple[str, ...] = (SCREEN_VISION_TOOL_NAME,)
+
+SUPPORTED_CAPTURE_SCOPES: Tuple[str, ...] = ("window", "screen")
+DEFAULT_CAPTURE_SCOPE = "window"
+DEFAULT_MAX_WIDTH = 1536
+DEFAULT_JPEG_QUALITY = 75
+DEFAULT_WATCH_INTERVAL_S = 0.8
+MIN_WATCH_INTERVAL_S = 0.4
+MAX_WATCH_INTERVAL_S = 5.0
+DEDUPE_THUMB_SIZE: Tuple[int, int] = (64, 36)
+DEFAULT_DEDUPE_MAD_THRESHOLD = 1.25
+MAX_SCREEN_AUDIT_LOG = 30
+
+DEFAULT_SENSITIVE_KEYWORDS: Tuple[str, ...] = (
+    "1password",
+    "bitwarden",
+    "keepass",
+    "lastpass",
+    "dashlane",
+    "enpass",
+    "inprivate",
+    "无痕",
+    "incognito",
+    "隐私窗口",
+    "密码管理",
+    "credential",
+    "keychain",
+    "authenticator",
+)
+
+_SKIP_SHELL_CLASSES = frozenset(
+    {
+        "progman",
+        "workerw",
+        "shell_traywnd",
+        "shell_secondarytraywnd",
+        "windows.ui.core.corewindow",
+        "dv2controlhost",
+        "ms_candidateswindow",
+        "tooltips_class32",
+        "ime",
+        "msctfime ui",
+    }
+)
+
+_SKIP_SHELL_TITLES = frozenset(
+    {
+        "program manager",
+        "windows input experience",
+        "microsoft text input application",
+        "start",
+        "开始",
+        "任务栏",
+    }
+)
+
+
+def local_screen_vision_config_path() -> Optional[Path]:
+    root = (os.environ.get("LOCALAPPDATA") or "").strip()
+    return Path(root) / "Orca Voice Companion" / "screen-vision.json" if root else None
+
+
+def build_screen_vision_tool_declarations() -> List[Dict[str, Any]]:
+    """Return the native Gemini Live Function Calling declaration for `look_at_screen`."""
+    return [
+        {
+            "name": SCREEN_VISION_TOOL_NAME,
+            "description": (
+                "【按需看屏】实时截取用户当前屏幕画面并推送到本次会话，用于查看报错、界面、窗口、网页或代码。"
+                "【严格触发边界】闲聊、普通问答或用户未提及屏幕画面时严禁调用；"
+                "仅当用户明确提到屏幕、报错、界面、这个窗口、当前页面或说「你看」「看一下屏幕」「帮我看看这啥意思」等指代当前画面时才调用。"
+                "默认 scope='window' 仅截取当前活动业务窗口（自动跳过 parasite 自身窗口，字更清、省 Token）；"
+                "只有用户明确要看整个桌面或多窗口全局时再传 scope='screen'。"
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "scope": {
+                        "type": "STRING",
+                        "enum": ["window", "screen"],
+                        "description": "截取范围：window 为当前活动业务窗口（默认推荐），screen 为全屏（支持多显示器）。",
+                    },
+                    "focus": {
+                        "type": "STRING",
+                        "description": "可选：希望重点关注的内容描述（例如 报错信息、终端输出、按钮位置）。",
+                    },
+                },
+            },
+        }
+    ]
+
+
+# ── Pure Validation, Sensitive Blocklist & Dedupe Helpers ────────────────────────
+
+
+def normalize_scope(scope: Optional[str], default: str = DEFAULT_CAPTURE_SCOPE) -> str:
+    clean = (scope or "").strip().lower()
+    if clean in SUPPORTED_CAPTURE_SCOPES:
+        return clean
+    return default if default in SUPPORTED_CAPTURE_SCOPES else DEFAULT_CAPTURE_SCOPE
+
+
+def normalize_sensitive_keywords(keywords: Optional[Sequence[str]]) -> List[str]:
+    if keywords is None:
+        return list(DEFAULT_SENSITIVE_KEYWORDS)
+    out: List[str] = []
+    seen: set[str] = set()
+    for raw in keywords:
+        if not isinstance(raw, str):
+            continue
+        val = raw.strip()
+        if not val or len(val) > 80:
+            continue
+        key = val.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(val)
+    return out
+
+
+def is_parasite_self_window(
+    win: Dict[str, Any],
+    *,
+    self_pid: Optional[int] = None,
+    self_hwnds: Optional[Sequence[int]] = None,
+) -> bool:
+    """Return True if `win` belongs to parasite itself and should be skipped in Z-order."""
+    cur_pid = os.getpid() if self_pid is None else int(self_pid)
+    try:
+        win_pid = int(win.get("pid") or 0)
+    except (TypeError, ValueError):
+        win_pid = 0
+    try:
+        hwnd = int(win.get("hwnd") or 0)
+    except (TypeError, ValueError):
+        hwnd = 0
+    if self_hwnds and hwnd and hwnd in self_hwnds:
+        return True
+    if win_pid and win_pid == cur_pid:
+        return True
+    title_l = str(win.get("title") or "").strip().lower()
+    cls_l = str(win.get("class_name") or "").strip().lower()
+    if "parasiteframelesshost" in cls_l:
+        return True
+    if title_l == "parasite" or title_l.startswith("parasite ") or "orca voice companion" in title_l:
+        return True
+    return False
+
+
+def is_skip_shell_window(win: Dict[str, Any]) -> bool:
+    cls_l = str(win.get("class_name") or "").strip().lower()
+    title_l = str(win.get("title") or "").strip().lower()
+    proc_l = str(win.get("process_name") or "").strip().lower()
+    if cls_l in _SKIP_SHELL_CLASSES:
+        return True
+    if title_l in _SKIP_SHELL_TITLES:
+        return True
+    if proc_l == "explorer.exe" and (not title_l or cls_l in _SKIP_SHELL_CLASSES):
+        return True
+    return False
+
+
+def match_sensitive_window(
+    win: Optional[Dict[str, Any]],
+    keywords: Sequence[str] = DEFAULT_SENSITIVE_KEYWORDS,
+) -> Optional[str]:
+    """Return matched sensitive keyword if window title/process matches blocklist, else None."""
+    if not isinstance(win, dict):
+        return None
+    title_l = str(win.get("title") or "").strip().lower()
+    proc_l = str(win.get("process_name") or "").strip().lower()
+    haystack = f"{title_l} {proc_l}".strip()
+    if not haystack:
+        return None
+    for kw in keywords:
+        clean = (kw or "").strip()
+        if not clean:
+            continue
+        if clean.lower() in haystack:
+            return clean
+    return None
+
+
+def _is_valid_bbox(bbox: Any) -> bool:
+    if not isinstance(bbox, (tuple, list)) or len(bbox) != 4:
+        return False
+    try:
+        l, t, r, b = (int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3]))
+    except (TypeError, ValueError):
+        return False
+    return (r - l) >= 16 and (b - t) >= 16
+
+
+def select_target_business_window(
+    windows_z_order: Sequence[Dict[str, Any]],
+    *,
+    self_pid: Optional[int] = None,
+    self_hwnds: Optional[Sequence[int]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Select the top-most visible non-minimized business window in Z-order, skipping parasite itself."""
+    for win in windows_z_order:
+        if not isinstance(win, dict):
+            continue
+        if win.get("visible") is False or win.get("minimized") is True or win.get("cloaked") is True:
+            continue
+        if is_parasite_self_window(win, self_pid=self_pid, self_hwnds=self_hwnds):
+            continue
+        if is_skip_shell_window(win):
+            continue
+        rect = win.get("rect")
+        if rect is not None and not _is_valid_bbox(rect):
+            continue
+        title = str(win.get("title") or "").strip()
+        proc = str(win.get("process_name") or "").strip()
+        if not title and not proc:
+            continue
+        return dict(win)
+    return None
+
+
+def compute_frame_signature(img: "Image.Image") -> Tuple[str, bytes]:
+    """Compute 64x36 grayscale MD5 hex digest and raw 64x36 byte vector for static-frame dedupe."""
+    resample = getattr(Image, "Resampling", Image).BILINEAR
+    thumb = img.resize(DEDUPE_THUMB_SIZE, resample=resample).convert("L")
+    raw = thumb.tobytes()
+    return hashlib.md5(raw).hexdigest(), raw
+
+
+def mean_abs_thumb_diff(a: Optional[bytes], b: Optional[bytes]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 255.0
+    total = 0
+    for x, y in zip(a, b):
+        total += abs(x - y)
+    return total / float(len(a))
+
+
+# ── Pure ctypes Win32 High-DPI & Z-Order Active Window Bounds ───────────────────
+
+
+_dpi_awareness_initialized = False
+
+
+def ensure_dpi_awareness() -> None:
+    """Best-effort Per-Monitor V2 DPI awareness so Win32 window rects match ImageGrab physical pixels."""
+    global _dpi_awareness_initialized
+    if _dpi_awareness_initialized or os.name != "nt":
+        return
+    _dpi_awareness_initialized = True
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)(-4)
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:
+        pass
+    try:
+        shcore = ctypes.WinDLL("shcore", use_last_error=True)
+        shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
+        shcore.SetProcessDpiAwareness.restype = ctypes.c_long
+        shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+        return
+    except Exception:
+        pass
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+if os.name == "nt":
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    try:
+        _dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+    except Exception:
+        _dwmapi = None
+
+    _GW_HWNDNEXT = 2
+    _GWL_EXSTYLE = -20
+    _WS_EX_TOOLWINDOW = 0x00000080
+    _DWMWA_EXTENDED_FRAME_BOUNDS = 9
+    _DWMWA_CLOAKED = 14
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    _user32.GetForegroundWindow.argtypes = []
+    _user32.GetForegroundWindow.restype = wintypes.HWND
+    _user32.GetTopWindow.argtypes = [wintypes.HWND]
+    _user32.GetTopWindow.restype = wintypes.HWND
+    _user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    _user32.GetWindow.restype = wintypes.HWND
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _user32.IsWindowVisible.restype = wintypes.BOOL
+    _user32.IsIconic.argtypes = [wintypes.HWND]
+    _user32.IsIconic.restype = wintypes.BOOL
+    _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _user32.GetWindowRect.restype = wintypes.BOOL
+    _user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    _user32.GetWindowTextLengthW.restype = ctypes.c_int
+    _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _user32.GetWindowTextW.restype = ctypes.c_int
+    _user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _user32.GetClassNameW.restype = ctypes.c_int
+    _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.GetWindowLongW.restype = ctypes.c_long
+
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+
+    if _dwmapi is not None:
+        _dwmapi.DwmGetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        _dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+
+
+def _win32_get_window_rect(hwnd: int) -> Optional[Tuple[int, int, int, int]]:
+    """Get accurate physical-pixel bounds via DWMWA_EXTENDED_FRAME_BOUNDS, falling back to GetWindowRect."""
+    if os.name != "nt" or not hwnd:
+        return None
+    ensure_dpi_awareness()
+    rect = wintypes.RECT()
+    if _dwmapi is not None:
+        try:
+            hr = _dwmapi.DwmGetWindowAttribute(
+                wintypes.HWND(hwnd),
+                _DWMWA_EXTENDED_FRAME_BOUNDS,
+                ctypes.byref(rect),
+                ctypes.sizeof(rect),
+            )
+            if hr == 0 and (rect.right - rect.left) >= 16 and (rect.bottom - rect.top) >= 16:
+                return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+        except Exception:
+            pass
+    try:
+        if _user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+            if (rect.right - rect.left) >= 16 and (rect.bottom - rect.top) >= 16:
+                return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    except Exception:
+        pass
+    return None
+
+
+def _win32_is_cloaked(hwnd: int) -> bool:
+    if os.name != "nt" or _dwmapi is None or not hwnd:
+        return False
+    cloaked = wintypes.DWORD(0)
+    try:
+        hr = _dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd),
+            _DWMWA_CLOAKED,
+            ctypes.byref(cloaked),
+            ctypes.sizeof(cloaked),
+        )
+        return hr == 0 and bool(cloaked.value)
+    except Exception:
+        return False
+
+
+def _win32_get_process_name(pid: int) -> str:
+    if os.name != "nt" or pid <= 0:
+        return ""
+    handle = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, wintypes.DWORD(pid))
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(buf))
+        if _kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return os.path.basename(buf.value)
+    except Exception:
+        return ""
+    finally:
+        _kernel32.CloseHandle(handle)
+    return ""
+
+
+def _win32_inspect_hwnd(hwnd: int) -> Optional[Dict[str, Any]]:
+    if os.name != "nt" or not hwnd:
+        return None
+    if not _user32.IsWindowVisible(wintypes.HWND(hwnd)):
+        return None
+    if _user32.IsIconic(wintypes.HWND(hwnd)):
+        return None
+    if _win32_is_cloaked(hwnd):
+        return None
+    ex_style = int(_user32.GetWindowLongW(wintypes.HWND(hwnd), _GWL_EXSTYLE))
+    title_len = int(_user32.GetWindowTextLengthW(wintypes.HWND(hwnd)))
+    title = ""
+    if title_len > 0:
+        tbuf = ctypes.create_unicode_buffer(title_len + 1)
+        _user32.GetWindowTextW(wintypes.HWND(hwnd), tbuf, title_len + 1)
+        title = tbuf.value.strip()
+    if (ex_style & _WS_EX_TOOLWINDOW) and not title:
+        return None
+    cbuf = ctypes.create_unicode_buffer(256)
+    _user32.GetClassNameW(wintypes.HWND(hwnd), cbuf, len(cbuf))
+    cls_name = cbuf.value.strip()
+    pid_val = wintypes.DWORD(0)
+    _user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid_val))
+    pid = int(pid_val.value)
+    rect = _win32_get_window_rect(hwnd)
+    if rect is None:
+        return None
+    proc_name = _win32_get_process_name(pid)
+    return {
+        "hwnd": int(hwnd),
+        "title": title,
+        "class_name": cls_name,
+        "process_name": proc_name,
+        "pid": pid,
+        "rect": rect,
+        "visible": True,
+        "minimized": False,
+        "cloaked": False,
+    }
+
+
+def enumerate_windows_z_order_win32(max_windows: int = 80) -> List[Dict[str, Any]]:
+    """Enumerate visible top-level windows in front-to-back Z-order using pure ctypes Win32."""
+    if os.name != "nt":
+        return []
+    ensure_dpi_awareness()
+    seen: set[int] = set()
+    out: List[Dict[str, Any]] = []
+
+    # Check foreground window first, then walk top-to-bottom Z-order
+    fg = int(_user32.GetForegroundWindow() or 0)
+    if fg:
+        seen.add(fg)
+        info = _win32_inspect_hwnd(fg)
+        if info is not None:
+            out.append(info)
+
+    hwnd = int(_user32.GetTopWindow(None) or 0)
+    steps = 0
+    while hwnd and len(out) < max_windows and steps < 400:
+        steps += 1
+        if hwnd not in seen:
+            seen.add(hwnd)
+            info = _win32_inspect_hwnd(hwnd)
+            if info is not None:
+                out.append(info)
+        hwnd = int(_user32.GetWindow(wintypes.HWND(hwnd), _GW_HWNDNEXT) or 0)
+    return out
+
+
+# ── Fail-Closed Test Stub Grabber & Standalone capture_frame() ───────────────────
+
+
+class NullBlockedScreenGrabber:
+    """Fail-closed grabber for isolated `--fake-mic` mode when no mock grabber is injected.
+
+    Guarantees ZERO real desktop screenshots ever occur in automated tests.
+    """
+
+    def __call__(self, bbox: Optional[Tuple[int, int, int, int]] = None, *, all_screens: bool = True) -> Any:
+        raise PermissionError("isolated_screen_grab_blocked")
+
+
+def _default_pillow_grabber(
+    bbox: Optional[Tuple[int, int, int, int]] = None,
+    *,
+    all_screens: bool = True,
+) -> "Image.Image":
+    if ImageGrab is None:
+        raise RuntimeError("Pillow 未安装，无法截取屏幕帧。")
+    ensure_dpi_awareness()
+    return ImageGrab.grab(bbox=bbox, all_screens=all_screens)
+
+
+def _encode_image_to_jpeg(
+    img: "Image.Image",
+    *,
+    max_width: int = DEFAULT_MAX_WIDTH,
+    quality: int = DEFAULT_JPEG_QUALITY,
+) -> Tuple[bytes, int, int, str, bytes]:
+    """Resize if wider than `max_width`, encode RGB JPEG in RAM, and compute 64x36 signature."""
+    if Image is None:
+        raise RuntimeError("Pillow 未安装，无法编码 JPEG。")
+    rgb = img.convert("RGB")
+    if max_width > 0 and rgb.width > max_width:
+        new_h = max(1, int(round(rgb.height * (max_width / float(rgb.width)))))
+        resample = getattr(Image, "Resampling", Image).LANCZOS
+        rgb = rgb.resize((int(max_width), new_h), resample=resample)
+    sig_md5, thumb_bytes = compute_frame_signature(rgb)
+    buf = io.BytesIO()
+    rgb.save(buf, format="JPEG", quality=max(30, min(95, int(quality))), optimize=False)
+    jpeg_bytes = buf.getvalue()
+    return jpeg_bytes, rgb.width, rgb.height, sig_md5, thumb_bytes
+
+
+# Standalone module-level dedupe state (for direct `capture_frame()` API callers)
+_standalone_lock = threading.Lock()
+_standalone_last_md5: Optional[str] = None
+_standalone_last_thumb: Optional[bytes] = None
+
+
+def reset_capture_dedupe() -> None:
+    global _standalone_last_md5, _standalone_last_thumb
+    with _standalone_lock:
+        _standalone_last_md5 = None
+        _standalone_last_thumb = None
+
+
+def capture_frame_detailed(
+    *,
+    scope: str = DEFAULT_CAPTURE_SCOPE,
+    max_width: int = DEFAULT_MAX_WIDTH,
+    quality: int = DEFAULT_JPEG_QUALITY,
+    dedupe: bool = True,
+    grabber: Optional[Callable[..., Any]] = None,
+    window_provider: Optional[Callable[[], Sequence[Dict[str, Any]]]] = None,
+    sensitive_keywords: Sequence[str] = DEFAULT_SENSITIVE_KEYWORDS,
+    self_pid: Optional[int] = None,
+    self_hwnds: Optional[Sequence[int]] = None,
+    dedupe_state: Optional[Dict[str, Any]] = None,
+    mad_threshold: float = DEFAULT_DEDUPE_MAD_THRESHOLD,
+) -> Dict[str, Any]:
+    """Capture an in-memory JPEG frame with Z-order self-skip, sensitive blocklist, and dedupe.
+
+    Returns a structured dict containing metadata and `jpeg_bytes` (in memory only) when captured,
+    or `deduped=True` (`jpeg_bytes=None`) if static, or `blocked=True, error_code='blocked_sensitive_window'`.
+    """
+    t0 = time.perf_counter()
+    clean_scope = normalize_scope(scope)
+    eff_grabber = grabber if grabber is not None else _default_pillow_grabber
+
+    # Inspect Z-order windows to skip parasite itself & enforce sensitive window blocklist
+    if window_provider is not None:
+        z_windows = list(window_provider() or [])
+    elif grabber is not None and isinstance(grabber, NullBlockedScreenGrabber):
+        z_windows = []
+    else:
+        z_windows = enumerate_windows_z_order_win32()
+
+    target_win = select_target_business_window(
+        z_windows,
+        self_pid=self_pid,
+        self_hwnds=self_hwnds,
+    )
+
+    # Sensitive window blocklist check (protects password managers & InPrivate/incognito in BOTH scopes)
+    if target_win is not None:
+        matched_kw = match_sensitive_window(target_win, sensitive_keywords)
+        if matched_kw is not None:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return {
+                "ok": False,
+                "blocked": True,
+                "deduped": False,
+                "error_code": "blocked_sensitive_window",
+                "matched_keyword": matched_kw,
+                "window_title": str(target_win.get("title") or ""),
+                "process_name": str(target_win.get("process_name") or ""),
+                "scope": clean_scope,
+                "elapsed_ms": elapsed_ms,
+                "error": f"当前窗口命中敏感黑名单（{matched_kw}），已出于隐私安全拒绝截帧。",
+                "jpeg_bytes": None,
+            }
+
+    bbox: Optional[Tuple[int, int, int, int]] = None
+    actual_scope = clean_scope
+    window_title = ""
+    process_name = ""
+    window_hwnd = 0
+
+    if clean_scope == "window":
+        if target_win is not None and _is_valid_bbox(target_win.get("rect")):
+            r = target_win["rect"]
+            bbox = (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+            window_title = str(target_win.get("title") or "")
+            process_name = str(target_win.get("process_name") or "")
+            window_hwnd = int(target_win.get("hwnd") or 0)
+        else:
+            # No visible non-parasite window bounds available -> fall back to full screen
+            actual_scope = "screen"
+            bbox = None
+            window_title = "全屏"
+    else:
+        bbox = None
+        window_title = str(target_win.get("title") or "全屏") if target_win else "全屏"
+        process_name = str(target_win.get("process_name") or "") if target_win else ""
+        window_hwnd = int(target_win.get("hwnd") or 0) if target_win else 0
+
+    try:
+        try:
+            raw_img = eff_grabber(bbox, all_screens=True)
+        except TypeError:
+            raw_img = eff_grabber(bbox)
+    except PermissionError as exc:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        return {
+            "ok": False,
+            "blocked": True,
+            "deduped": False,
+            "error_code": str(exc) or "isolated_screen_grab_blocked",
+            "window_title": window_title,
+            "scope": actual_scope,
+            "elapsed_ms": elapsed_ms,
+            "error": "隔离测试模式禁止截取真实桌面。",
+            "jpeg_bytes": None,
+        }
+    except Exception as exc:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        return {
+            "ok": False,
+            "blocked": False,
+            "deduped": False,
+            "error_code": "capture_failed",
+            "window_title": window_title,
+            "scope": actual_scope,
+            "elapsed_ms": elapsed_ms,
+            "error": f"截帧失败：{exc}",
+            "jpeg_bytes": None,
+        }
+
+    if raw_img is None:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        return {
+            "ok": False,
+            "blocked": False,
+            "deduped": False,
+            "error_code": "empty_capture",
+            "window_title": window_title,
+            "scope": actual_scope,
+            "elapsed_ms": elapsed_ms,
+            "error": "未能获取到有效图像帧。",
+            "jpeg_bytes": None,
+        }
+
+    if isinstance(raw_img, (bytes, bytearray)):
+        if Image is None:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return {
+                "ok": False,
+                "blocked": False,
+                "deduped": False,
+                "error_code": "pillow_missing",
+                "error": "Pillow 未安装。",
+                "elapsed_ms": elapsed_ms,
+                "jpeg_bytes": None,
+            }
+        raw_img = Image.open(io.BytesIO(raw_img))
+
+    jpeg_bytes, width, height, sig_md5, thumb_bytes = _encode_image_to_jpeg(
+        raw_img,
+        max_width=max_width,
+        quality=quality,
+    )
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    if dedupe_state is not None:
+        prev_md5 = dedupe_state.get("last_md5")
+        prev_thumb = dedupe_state.get("last_thumb")
+        if dedupe and prev_md5 is not None:
+            if sig_md5 == prev_md5 or mean_abs_thumb_diff(prev_thumb, thumb_bytes) <= mad_threshold:
+                return {
+                    "ok": True,
+                    "blocked": False,
+                    "deduped": True,
+                    "scope": actual_scope,
+                    "window_title": window_title,
+                    "process_name": process_name,
+                    "window_hwnd": window_hwnd,
+                    "bbox": list(bbox) if bbox else None,
+                    "bytes": 0,
+                    "width": width,
+                    "height": height,
+                    "elapsed_ms": elapsed_ms,
+                    "jpeg_bytes": None,
+                }
+        dedupe_state["last_md5"] = sig_md5
+        dedupe_state["last_thumb"] = thumb_bytes
+    else:
+        global _standalone_last_md5, _standalone_last_thumb
+        with _standalone_lock:
+            if dedupe and _standalone_last_md5 is not None:
+                if (
+                    sig_md5 == _standalone_last_md5
+                    or mean_abs_thumb_diff(_standalone_last_thumb, thumb_bytes) <= mad_threshold
+                ):
+                    return {
+                        "ok": True,
+                        "blocked": False,
+                        "deduped": True,
+                        "scope": actual_scope,
+                        "window_title": window_title,
+                        "process_name": process_name,
+                        "window_hwnd": window_hwnd,
+                        "bbox": list(bbox) if bbox else None,
+                        "bytes": 0,
+                        "width": width,
+                        "height": height,
+                        "elapsed_ms": elapsed_ms,
+                        "jpeg_bytes": None,
+                    }
+            _standalone_last_md5 = sig_md5
+            _standalone_last_thumb = thumb_bytes
+
+    return {
+        "ok": True,
+        "blocked": False,
+        "deduped": False,
+        "scope": actual_scope,
+        "window_title": window_title,
+        "process_name": process_name,
+        "window_hwnd": window_hwnd,
+        "bbox": list(bbox) if bbox else None,
+        "bytes": len(jpeg_bytes),
+        "width": width,
+        "height": height,
+        "elapsed_ms": elapsed_ms,
+        "jpeg_bytes": jpeg_bytes,
+    }
+
+
+def capture_frame(
+    scope: str = DEFAULT_CAPTURE_SCOPE,
+    max_width: int = DEFAULT_MAX_WIDTH,
+    quality: int = DEFAULT_JPEG_QUALITY,
+    dedupe: bool = True,
+    grabber: Optional[Callable[..., Any]] = None,
+    *,
+    window_provider: Optional[Callable[[], Sequence[Dict[str, Any]]]] = None,
+    sensitive_keywords: Sequence[str] = DEFAULT_SENSITIVE_KEYWORDS,
+    self_pid: Optional[int] = None,
+    self_hwnds: Optional[Sequence[int]] = None,
+) -> Optional[bytes]:
+    """Capture an in-memory JPEG frame.
+
+    - Returns `bytes` (JPEG) on fresh frame.
+    - Returns `None` when `dedupe=True` and the 64x36 grayscale signature is unchanged,
+      or when blocked/failed (use `capture_frame_detailed` for structured error codes).
+    """
+    res = capture_frame_detailed(
+        scope=scope,
+        max_width=max_width,
+        quality=quality,
+        dedupe=dedupe,
+        grabber=grabber,
+        window_provider=window_provider,
+        sensitive_keywords=sensitive_keywords,
+        self_pid=self_pid,
+        self_hwnds=self_hwnds,
+    )
+    if res.get("ok") and not res.get("deduped"):
+        return res.get("jpeg_bytes")
+    return None
+
+
+# ── Stateful ScreenVisionManager (Config Persistence, Stats & Safe Capture) ──────
+
+
+class ScreenVisionManager:
+    """Thread-safe manager for Gemini Live screen vision settings, sensitive blocklist, and in-memory capture."""
+
+    def __init__(
+        self,
+        *,
+        config_path: Optional[Path] = None,
+        grabber: Optional[Callable[..., Any]] = None,
+        window_provider: Optional[Callable[[], Sequence[Dict[str, Any]]]] = None,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        self_pid: Optional[int] = None,
+        get_self_hwnds: Optional[Callable[[], Sequence[int]]] = None,
+    ):
+        self.config_path = Path(config_path) if config_path is not None else None
+        self._grabber = grabber
+        self._window_provider = window_provider
+        self._on_event = on_event
+        self._self_pid = os.getpid() if self_pid is None else int(self_pid)
+        self._get_self_hwnds = get_self_hwnds
+
+        self._lock = threading.RLock()
+        self.screen_vision_enabled: bool = True
+        self.continuous_watch_enabled: bool = False  # Privacy-first default: OFF
+        self.default_scope: str = DEFAULT_CAPTURE_SCOPE
+        self.max_width: int = DEFAULT_MAX_WIDTH
+        self.jpeg_quality: int = DEFAULT_JPEG_QUALITY
+        self.watch_interval_s: float = DEFAULT_WATCH_INTERVAL_S
+        self.sensitive_keywords: List[str] = list(DEFAULT_SENSITIVE_KEYWORDS)
+
+        self._dedupe_state: Dict[str, Any] = {"last_md5": None, "last_thumb": None}
+        self._watch_running: bool = False
+        self._frames_captured: int = 0
+        self._frames_sent: int = 0
+        self._frames_deduped: int = 0
+        self._blocked_sensitive_count: int = 0
+        self._disabled_intercept_count: int = 0
+        self._last_capture_ms: Optional[float] = None
+        self._last_frame_bytes: int = 0
+        self._last_frame_size: Optional[List[int]] = None
+        self._last_window_title: str = ""
+        self._last_scope: str = DEFAULT_CAPTURE_SCOPE
+        self._last_capture_at: Optional[float] = None
+        self._last_event: Optional[Dict[str, Any]] = None
+        self._audit_log: Deque[Dict[str, Any]] = deque(maxlen=MAX_SCREEN_AUDIT_LOG)
+
+        self._load()
+
+    def _load(self) -> None:
+        if self.config_path is None or not self.config_path.is_file():
+            return
+        try:
+            data = json.loads(self.config_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        if isinstance(data.get("screen_vision_enabled"), bool):
+            self.screen_vision_enabled = data["screen_vision_enabled"]
+        # Note: continuous_watch_enabled is persisted only if explicitly saved,
+        # but defaults to False; we still honor explicit boolean when saved by user.
+        if isinstance(data.get("continuous_watch_enabled"), bool):
+            self.continuous_watch_enabled = data["continuous_watch_enabled"]
+        if isinstance(data.get("default_scope"), str):
+            self.default_scope = normalize_scope(data["default_scope"])
+        if isinstance(data.get("max_width"), int) and 320 <= data["max_width"] <= 3840:
+            self.max_width = int(data["max_width"])
+        if isinstance(data.get("jpeg_quality"), int) and 30 <= data["jpeg_quality"] <= 95:
+            self.jpeg_quality = int(data["jpeg_quality"])
+        if isinstance(data.get("watch_interval_s"), (int, float)):
+            val = float(data["watch_interval_s"])
+            if MIN_WATCH_INTERVAL_S <= val <= MAX_WATCH_INTERVAL_S:
+                self.watch_interval_s = round(val, 2)
+        if isinstance(data.get("sensitive_keywords"), list):
+            self.sensitive_keywords = normalize_sensitive_keywords(data["sensitive_keywords"])
+
+    def _save(self) -> None:
+        if self.config_path is None:
+            return
+        payload = {
+            "version": SCREEN_VISION_VERSION,
+            "screen_vision_enabled": self.screen_vision_enabled,
+            "continuous_watch_enabled": self.continuous_watch_enabled,
+            "default_scope": self.default_scope,
+            "max_width": self.max_width,
+            "jpeg_quality": self.jpeg_quality,
+            "watch_interval_s": self.watch_interval_s,
+            "sensitive_keywords": list(self.sensitive_keywords),
+        }
+        try:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.config_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(self.config_path)
+        except Exception:
+            pass
+
+    def _emit_event(self, evt: Dict[str, Any]) -> None:
+        # Strict privacy guarantee: never allow raw image/base64 fields into events or audit logs
+        clean_evt = {k: v for k, v in evt.items() if k not in ("jpeg_bytes", "data", "image", "b64")}
+        clean_evt.setdefault("ts", round(time.time(), 3))
+        with self._lock:
+            self._last_event = dict(clean_evt)
+            self._audit_log.append(dict(clean_evt))
+        if self._on_event is not None:
+            try:
+                self._on_event(dict(clean_evt))
+            except Exception:
+                pass
+
+    def set_watch_running(self, running: bool) -> None:
+        with self._lock:
+            self._watch_running = bool(running)
+
+    def reset_dedupe(self) -> None:
+        with self._lock:
+            self._dedupe_state["last_md5"] = None
+            self._dedupe_state["last_thumb"] = None
+
+    def update_settings(
+        self,
+        *,
+        screen_vision_enabled: Optional[bool] = None,
+        continuous_watch_enabled: Optional[bool] = None,
+        default_scope: Optional[str] = None,
+        max_width: Optional[int] = None,
+        jpeg_quality: Optional[int] = None,
+        watch_interval_s: Optional[float] = None,
+        sensitive_keywords: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if screen_vision_enabled is not None:
+                if type(screen_vision_enabled) is not bool:
+                    raise ValueError("screen_vision_enabled 必须是布尔值。")
+                self.screen_vision_enabled = screen_vision_enabled
+                if not self.screen_vision_enabled:
+                    self.continuous_watch_enabled = False
+            if continuous_watch_enabled is not None:
+                if type(continuous_watch_enabled) is not bool:
+                    raise ValueError("continuous_watch_enabled 必须是布尔值。")
+                if continuous_watch_enabled and not self.screen_vision_enabled:
+                    # Turning on continuous watch requires master switch enabled
+                    self.screen_vision_enabled = True
+                self.continuous_watch_enabled = continuous_watch_enabled
+                if self.continuous_watch_enabled:
+                    self.reset_dedupe()
+            if default_scope is not None:
+                sc = str(default_scope).strip().lower()
+                if sc not in SUPPORTED_CAPTURE_SCOPES:
+                    raise ValueError(f"不支持的截取范围：{default_scope}（可选 window 或 screen）")
+                if sc != self.default_scope:
+                    self.default_scope = sc
+                    self.reset_dedupe()
+            if max_width is not None:
+                mw = int(max_width)
+                if mw < 320 or mw > 3840:
+                    raise ValueError("max_width 须在 320 至 3840 之间。")
+                self.max_width = mw
+            if jpeg_quality is not None:
+                jq = int(jpeg_quality)
+                if jq < 30 or jq > 95:
+                    raise ValueError("jpeg_quality 须在 30 至 95 之间。")
+                self.jpeg_quality = jq
+            if watch_interval_s is not None:
+                wi = float(watch_interval_s)
+                if wi < MIN_WATCH_INTERVAL_S or wi > MAX_WATCH_INTERVAL_S:
+                    raise ValueError(f"watch_interval_s 须在 {MIN_WATCH_INTERVAL_S} 至 {MAX_WATCH_INTERVAL_S} 秒之间。")
+                self.watch_interval_s = round(wi, 2)
+            if sensitive_keywords is not None:
+                if isinstance(sensitive_keywords, str):
+                    parts = [p.strip() for p in sensitive_keywords.replace("，", ",").replace("\n", ",").split(",")]
+                    self.sensitive_keywords = normalize_sensitive_keywords(parts)
+                elif isinstance(sensitive_keywords, (list, tuple)):
+                    self.sensitive_keywords = normalize_sensitive_keywords(sensitive_keywords)
+                else:
+                    raise ValueError("sensitive_keywords 必须是字符串列表或逗号分隔文本。")
+            self._save()
+            return self.snapshot()
+
+    def _current_self_hwnds(self) -> List[int]:
+        if self._get_self_hwnds is None:
+            return []
+        try:
+            return [int(h) for h in (self._get_self_hwnds() or []) if h]
+        except Exception:
+            return []
+
+    def capture(
+        self,
+        *,
+        scope: Optional[str] = None,
+        dedupe: bool = False,
+        trigger: str = "tool_look_at_screen",
+        focus: str = "",
+        emit_dedupe_event: bool = False,
+    ) -> Dict[str, Any]:
+        """Execute a policy-checked, in-memory screen frame capture."""
+        with self._lock:
+            enabled = self.screen_vision_enabled
+            eff_scope = normalize_scope(scope, default=self.default_scope)
+            mw = self.max_width
+            jq = self.jpeg_quality
+            kws = list(self.sensitive_keywords)
+
+        if not enabled:
+            with self._lock:
+                self._disabled_intercept_count += 1
+            res = {
+                "ok": False,
+                "blocked": True,
+                "deduped": False,
+                "error_code": "screen_vision_disabled",
+                "scope": eff_scope,
+                "error": "屏幕视觉总开关已关闭，已拦截本次看屏请求。",
+                "jpeg_bytes": None,
+            }
+            self._emit_event(
+                {
+                    "status": "disabled",
+                    "trigger": trigger,
+                    "scope": eff_scope,
+                    "error_code": "screen_vision_disabled",
+                    "summary": "已拦截：屏幕视觉总开关已关闭",
+                }
+            )
+            return res
+
+        with self._lock:
+            res = capture_frame_detailed(
+                scope=eff_scope,
+                max_width=mw,
+                quality=jq,
+                dedupe=dedupe,
+                grabber=self._grabber,
+                window_provider=self._window_provider,
+                sensitive_keywords=kws,
+                self_pid=self._self_pid,
+                self_hwnds=self._current_self_hwnds(),
+                dedupe_state=self._dedupe_state,
+            )
+
+        if res.get("blocked") and res.get("error_code") == "blocked_sensitive_window":
+            with self._lock:
+                self._blocked_sensitive_count += 1
+                self._last_capture_ms = res.get("elapsed_ms")
+            self._emit_event(
+                {
+                    "status": "blocked",
+                    "trigger": trigger,
+                    "scope": res.get("scope", eff_scope),
+                    "error_code": "blocked_sensitive_window",
+                    "matched_keyword": res.get("matched_keyword", ""),
+                    "window_title": str(res.get("window_title") or "")[:80],
+                    "elapsed_ms": res.get("elapsed_ms"),
+                    "summary": f"隐私拦截：命中敏感窗口黑名单（{res.get('matched_keyword', '')}）",
+                }
+            )
+            return res
+
+        if not res.get("ok"):
+            self._emit_event(
+                {
+                    "status": "error",
+                    "trigger": trigger,
+                    "scope": res.get("scope", eff_scope),
+                    "error_code": str(res.get("error_code") or "capture_failed"),
+                    "elapsed_ms": res.get("elapsed_ms"),
+                    "summary": str(res.get("error") or "截帧失败")[:120],
+                }
+            )
+            return res
+
+        if res.get("deduped"):
+            with self._lock:
+                self._frames_deduped += 1
+                self._last_capture_ms = res.get("elapsed_ms")
+            if emit_dedupe_event:
+                self._emit_event(
+                    {
+                        "status": "deduped",
+                        "trigger": trigger,
+                        "scope": res.get("scope", eff_scope),
+                        "window_title": str(res.get("window_title") or "")[:80],
+                        "elapsed_ms": res.get("elapsed_ms"),
+                        "summary": "画面静止未变化，已跳过重复发帧",
+                    }
+                )
+            return res
+
+        with self._lock:
+            self._frames_captured += 1
+            self._last_capture_ms = res.get("elapsed_ms")
+            self._last_frame_bytes = int(res.get("bytes") or 0)
+            self._last_frame_size = [int(res.get("width") or 0), int(res.get("height") or 0)]
+            self._last_window_title = str(res.get("window_title") or "")[:100]
+            self._last_scope = str(res.get("scope") or eff_scope)
+            self._last_capture_at = round(time.time(), 3)
+
+        if focus:
+            res["focus"] = str(focus)[:120]
+        return res
+
+    def mark_frame_sent(
+        self,
+        capture_res: Dict[str, Any],
+        *,
+        trigger: str = "tool_look_at_screen",
+    ) -> Dict[str, Any]:
+        """Record metadata after a captured frame is successfully pushed over Gemini Live WS."""
+        with self._lock:
+            self._frames_sent += 1
+            total_sent = self._frames_sent
+        scope_label = "活动窗口" if capture_res.get("scope") == "window" else "全屏"
+        title = str(capture_res.get("window_title") or scope_label)[:60]
+        size_kb = round((int(capture_res.get("bytes") or 0)) / 1024.0, 1)
+        w = int(capture_res.get("width") or 0)
+        h = int(capture_res.get("height") or 0)
+        evt = {
+            "status": "sent",
+            "trigger": trigger,
+            "scope": capture_res.get("scope", self.default_scope),
+            "window_title": title,
+            "bytes": int(capture_res.get("bytes") or 0),
+            "width": w,
+            "height": h,
+            "elapsed_ms": capture_res.get("elapsed_ms"),
+            "frames_sent": total_sent,
+            "summary": f"已发帧（{scope_label} · {title} · {w}×{h} · {size_kb}KB）",
+        }
+        self._emit_event(evt)
+        return evt
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "ready": Image is not None and ImageGrab is not None,
+                "version": SCREEN_VISION_VERSION,
+                "tools": list(SCREEN_VISION_TOOL_NAMES),
+                "screen_vision_enabled": self.screen_vision_enabled,
+                "continuous_watch_enabled": self.continuous_watch_enabled,
+                "continuous_watch_running": self._watch_running,
+                "default_scope": self.default_scope,
+                "supported_scopes": list(SUPPORTED_CAPTURE_SCOPES),
+                "max_width": self.max_width,
+                "jpeg_quality": self.jpeg_quality,
+                "watch_interval_s": self.watch_interval_s,
+                "sensitive_keywords": list(self.sensitive_keywords),
+                "frames_captured": self._frames_captured,
+                "frames_sent": self._frames_sent,
+                "frames_deduped": self._frames_deduped,
+                "blocked_sensitive_count": self._blocked_sensitive_count,
+                "disabled_intercept_count": self._disabled_intercept_count,
+                "last_capture_ms": self._last_capture_ms,
+                "last_frame_bytes": self._last_frame_bytes,
+                "last_frame_size": list(self._last_frame_size) if self._last_frame_size else None,
+                "last_window_title": self._last_window_title,
+                "last_scope": self._last_scope,
+                "last_capture_at": self._last_capture_at,
+                "in_memory_only": True,
+                "disk_persisted_frames": 0,
+                "free_tier_notice": "截帧仅在内存流转、绝不落盘；Google Gemini 免费层数据可能用于改进服务，处理敏感内容建议切付费层或关闭看屏。",
+                "last_event": dict(self._last_event) if self._last_event else None,
+                "recent_events": list(self._audit_log)[-8:],
+            }

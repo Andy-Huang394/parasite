@@ -1,0 +1,2850 @@
+"""Local Desktop Computer Use ("Fast-Hand") tools with three-tier safety guardrails.
+
+Designed for parasite v34 (backend_version=34) Gemini Live full-duplex mode:
+  - Uses ONLY Python standard library (`ctypes` / Win32 API / `webbrowser` / `urllib.parse` / `winreg`).
+  - Zero third-party dependencies, zero `shell=True`, zero `TerminateProcess` / `taskkill /F`.
+  - Independent config persistence at `%LOCALAPPDATA%\\Orca Voice Companion\\desktop-control.json`.
+  - Clean executor injection (`DesktopExecutor` / `MockDesktopExecutor`) so isolated tests never
+    touch real desktop windows, clipboard, keyboard/mouse, or launch real processes.
+
+Three-tier safety guardrails:
+  1. Master Switch (`desktop_control_enabled`, default True):
+     When disabled, intercepts ALL 7 desktop tools and returns `desktop_control_disabled`.
+  2. High-Risk Confirmation (`confirm_high_risk`, default True):
+     Low-risk single-step tools (including `desktop_window_action`) execute directly in milliseconds;
+     high-risk tools (`desktop_close_window`, `desktop_type_text(..., press_enter=True)`) require a
+     short-lived single-use `confirmation_token` (30s TTL) after verbal user confirmation.
+  3. Emergency Stop (`emergency_stop()`):
+     Sets abort flag, increments abort epoch, immediately clears all pending confirmation tokens,
+     and aborts queued / in-flight desktop actions. Bound to Esc, Stop, and interrupt events.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import threading
+import time
+from typing import Any, Callable, Deque, Dict, List, Optional, Protocol, Sequence, Tuple
+from urllib.parse import quote, quote_plus
+import uuid
+import webbrowser
+
+try:
+    import winreg  # type: ignore
+except ImportError:  # pragma: no cover - Windows stdlib
+    winreg = None
+
+
+DESKTOP_CONTROL_VERSION = 34
+CONFIRMATION_TOKEN_TTL_S = 30.0
+MAX_AUDIT_LOG = 30
+MAX_LIST_WINDOWS = 40
+MAX_TYPE_TEXT_CHARS = 4000
+
+DESKTOP_TOOL_NAMES: Tuple[str, ...] = (
+    "desktop_open_app",
+    "desktop_list_windows",
+    "desktop_focus_window",
+    "desktop_window_action",
+    "desktop_web_search",
+    "desktop_type_text",
+    "desktop_close_window",
+)
+
+WINDOW_ACTIONS: Tuple[str, ...] = (
+    "minimize",
+    "maximize",
+    "restore",
+    "snap_left",
+    "snap_right",
+    "center",
+    "show_desktop",
+)
+
+_WINDOW_ACTION_LABELS: Dict[str, str] = {
+    "minimize": "最小化",
+    "maximize": "最大化",
+    "restore": "还原",
+    "snap_left": "左半屏",
+    "snap_right": "右半屏",
+    "center": "屏幕居中",
+    "show_desktop": "显示桌面",
+}
+
+_WINDOW_ACTION_ALIASES: Dict[str, str] = {
+    "minimize": "minimize",
+    "min": "minimize",
+    "最小化": "minimize",
+    "收起": "minimize",
+    "maximize": "maximize",
+    "max": "maximize",
+    "最大化": "maximize",
+    "全屏放大": "maximize",
+    "restore": "restore",
+    "还原": "restore",
+    "恢复": "restore",
+    "snap_left": "snap_left",
+    "left": "snap_left",
+    "左半屏": "snap_left",
+    "左分屏": "snap_left",
+    "靠左分屏": "snap_left",
+    "snap_right": "snap_right",
+    "right": "snap_right",
+    "右半屏": "snap_right",
+    "右分屏": "snap_right",
+    "靠右分屏": "snap_right",
+    "center": "center",
+    "居中": "center",
+    "屏幕居中": "center",
+    "show_desktop": "show_desktop",
+    "desktop": "show_desktop",
+    "显示桌面": "show_desktop",
+    "全部最小化": "show_desktop",
+    "最小化全部": "show_desktop",
+}
+
+
+def local_desktop_control_config_path() -> Optional[Path]:
+    root = (os.environ.get("LOCALAPPDATA") or "").strip()
+    return Path(root) / "Orca Voice Companion" / "desktop-control.json" if root else None
+
+
+# ── Safety Blocklists & Protected Targets ────────────────────────────────────────
+
+# Explicitly forbidden destructive / shell / admin commands for desktop_open_app
+DANGEROUS_APP_TOKENS = frozenset(
+    {
+        "format",
+        "diskpart",
+        "shutdown",
+        "reboot",
+        "restart",
+        "logoff",
+        "regedit",
+        "reg",
+        "bcdedit",
+        "del",
+        "erase",
+        "rd",
+        "rmdir",
+        "rm",
+        "powershell",
+        "pwsh",
+        "cmd",
+        "wscript",
+        "cscript",
+        "mshta",
+        "certutil",
+        "bitsadmin",
+        "netsh",
+        "sc",
+        "schtasks",
+        "taskkill",
+        "tskill",
+        "wmic",
+        "icacls",
+        "takeown",
+        "cipher",
+        "vssadmin",
+        "sfc",
+        "dism",
+        "bash",
+        "sh",
+        "wsl",
+        "rundll32",
+        "regsvr32",
+        "msiexec",
+        "net",
+        "net1",
+        "attrib",
+        "mountvol",
+        "chkdsk",
+        "fsutil",
+        "bootrec",
+    }
+)
+
+# Shell metacharacters / command injection patterns strictly blocked in app_name
+SHELL_INJECTION_RE = re.compile(
+    r"(?:[;&|`$><\r\n]|&&|\|\||\$\(|%COMSPEC%|/c\b|-enc(?:odedcommand)?\b|"
+    r"\biex\b|invoke-expression|start-process|\.\.[\\/]|^\\\\)",
+    re.I,
+)
+
+# Forbidden script extensions that must never be launched by desktop_open_app
+FORBIDDEN_EXTENSIONS = frozenset(
+    {".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".scr", ".msi", ".reg", ".com", ".pif"}
+)
+
+# Critical system & self processes that MUST NEVER be closed via desktop_close_window
+PROTECTED_CLOSE_PROCESSES = frozenset(
+    {
+        "orca.exe",
+        "breeze-server.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "winlogon.exe",
+        "lsass.exe",
+        "services.exe",
+        "smss.exe",
+        "dwm.exe",
+        "svchost.exe",
+        "system",
+        "ntoskrnl.exe",
+        "registry",
+        "shellexperiencehost.exe",
+        "startmenuexperiencehost.exe",
+        "searchhost.exe",
+        "searchapp.exe",
+        "taskhostw.exe",
+        "sihost.exe",
+        "ctfmon.exe",
+        "fontdrvhost.exe",
+        "runtimebroker.exe",
+        "applicationframehost.exe",
+        "textinputhost.exe",
+        "lockapp.exe",
+        "securityhealthsystray.exe",
+    }
+)
+
+# Desktop / taskbar shell window classes protected from both focus hijacking and closing
+PROTECTED_SHELL_CLASSES = frozenset(
+    {
+        "progman",
+        "workerw",
+        "shell_traywnd",
+        "shell_secondarytraywnd",
+        "windows.ui.core.corewindow",
+        "dv2controlhost",
+        "ms_candidateswindow",
+    }
+)
+
+PROTECTED_SHELL_TITLES = frozenset(
+    {
+        "program manager",
+        "windows input experience",
+        "microsoft text input application",
+        "start",
+        "开始",
+        "任务栏",
+        "desktop",
+        "桌面",
+    }
+)
+
+# Built-in safe application alias map: canonical key -> metadata
+SAFE_APP_SPECS: Dict[str, Dict[str, Any]] = {
+    "chrome": {
+        "aliases": ("chrome", "google chrome", "谷歌浏览器", "谷歌"),
+        "exes": ("chrome.exe",),
+        "shortcut_hints": ("google chrome", "chrome"),
+        "known_paths": (
+            r"%PROGRAMFILES%\Google\Chrome\Application\chrome.exe",
+            r"%PROGRAMFILES(X86)%\Google\Chrome\Application\chrome.exe",
+            r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe",
+        ),
+        "display_name": "Google Chrome",
+    },
+    "edge": {
+        "aliases": ("edge", "msedge", "microsoft edge", "微软浏览器", "浏览器"),
+        "exes": ("msedge.exe",),
+        "shortcut_hints": ("microsoft edge", "edge"),
+        "known_paths": (
+            r"%PROGRAMFILES(X86)%\Microsoft\Edge\Application\msedge.exe",
+            r"%PROGRAMFILES%\Microsoft\Edge\Application\msedge.exe",
+        ),
+        "display_name": "Microsoft Edge",
+    },
+    "notepad": {
+        "aliases": ("notepad", "记事本"),
+        "exes": ("notepad.exe",),
+        "shortcut_hints": ("notepad", "记事本"),
+        "known_paths": (r"%WINDIR%\System32\notepad.exe",),
+        "display_name": "记事本",
+    },
+    "calc": {
+        "aliases": ("calc", "calculator", "计算器"),
+        "exes": ("calc.exe",),
+        "shortcut_hints": ("calculator", "计算器"),
+        "known_paths": (r"%WINDIR%\System32\calc.exe",),
+        "display_name": "计算器",
+    },
+    "explorer": {
+        "aliases": ("explorer", "文件资源管理器", "资源管理器", "我的电脑", "此电脑"),
+        "exes": ("explorer.exe",),
+        "shortcut_hints": ("file explorer", "文件资源管理器"),
+        "known_paths": (r"%WINDIR%\explorer.exe",),
+        "display_name": "文件资源管理器",
+    },
+    "vscode": {
+        "aliases": ("vscode", "code", "vs code", "visual studio code"),
+        "exes": ("Code.exe",),
+        "shortcut_hints": ("visual studio code", "vscode"),
+        "known_paths": (
+            r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe",
+            r"%PROGRAMFILES%\Microsoft VS Code\Code.exe",
+        ),
+        "display_name": "Visual Studio Code",
+    },
+    "wechat": {
+        "aliases": ("wechat", "weixin", "微信"),
+        "exes": ("Weixin.exe", "WeChat.exe"),
+        "shortcut_hints": ("weixin", "wechat", "微信"),
+        "known_paths": (
+            r"%PROGRAMFILES%\Tencent\Weixin\Weixin.exe",
+            r"%PROGRAMFILES%\Tencent\WeChat\WeChat.exe",
+            r"%PROGRAMFILES(X86)%\Tencent\WeChat\WeChat.exe",
+        ),
+        "display_name": "微信",
+    },
+    "qq": {
+        "aliases": ("qq", "腾讯qq"),
+        "exes": ("QQ.exe",),
+        "shortcut_hints": ("qq", "腾讯qq"),
+        "known_paths": (
+            r"%PROGRAMFILES%\Tencent\QQNT\QQ.exe",
+            r"%PROGRAMFILES(X86)%\Tencent\QQ\Bin\QQ.exe",
+        ),
+        "display_name": "QQ",
+    },
+    "feishu": {
+        "aliases": ("feishu", "lark", "飞书"),
+        "exes": ("Feishu.exe", "Lark.exe"),
+        "shortcut_hints": ("feishu", "飞书", "lark"),
+        "known_paths": (
+            r"%LOCALAPPDATA%\Feishu\Feishu.exe",
+            r"%PROGRAMFILES%\Feishu\Feishu.exe",
+        ),
+        "display_name": "飞书",
+    },
+    "dingtalk": {
+        "aliases": ("dingtalk", "钉钉"),
+        "exes": ("DingTalkLauncher.exe", "DingTalk.exe"),
+        "shortcut_hints": ("dingtalk", "钉钉"),
+        "known_paths": (
+            r"%PROGRAMFILES(X86)%\DingDing\DingtalkLauncher.exe",
+            r"%PROGRAMFILES%\DingDing\DingtalkLauncher.exe",
+        ),
+        "display_name": "钉钉",
+    },
+    "notion": {
+        "aliases": ("notion",),
+        "exes": ("Notion.exe",),
+        "shortcut_hints": ("notion",),
+        "known_paths": (r"%LOCALAPPDATA%\Programs\Notion\Notion.exe",),
+        "display_name": "Notion",
+    },
+    "obsidian": {
+        "aliases": ("obsidian",),
+        "exes": ("Obsidian.exe",),
+        "shortcut_hints": ("obsidian",),
+        "known_paths": (
+            r"%LOCALAPPDATA%\Programs\obsidian\Obsidian.exe",
+            r"%LOCALAPPDATA%\Obsidian\Obsidian.exe",
+        ),
+        "display_name": "Obsidian",
+    },
+    "settings": {
+        "aliases": ("settings", "windows settings", "系统设置", "设置"),
+        "uri": "ms-settings:",
+        "exes": (),
+        "shortcut_hints": (),
+        "known_paths": (),
+        "display_name": "Windows 设置",
+    },
+    "taskmgr": {
+        "aliases": ("taskmgr", "task manager", "任务管理器"),
+        "exes": ("Taskmgr.exe",),
+        "shortcut_hints": ("task manager", "任务管理器"),
+        "known_paths": (r"%WINDIR%\System32\Taskmgr.exe",),
+        "display_name": "任务管理器",
+    },
+    "orca": {
+        "aliases": ("orca", "欧卡"),
+        "exes": ("Orca.exe",),
+        "shortcut_hints": ("orca",),
+        "known_paths": (
+            r"%LOCALAPPDATA%\Programs\orca\Orca.exe",
+            r"%PROGRAMFILES%\Orca\Orca.exe",
+        ),
+        "display_name": "Orca",
+    },
+    "qqmusic": {
+        "aliases": ("qqmusic", "qq music", "qq音乐", "qq 音乐", "腾讯音乐"),
+        "exes": ("QQMusic.exe",),
+        "shortcut_hints": ("qq音乐", "qqmusic", "qq music"),
+        "known_paths": (
+            r"%PROGRAMFILES(X86)%\Tencent\QQMusic\QQMusic.exe",
+            r"%PROGRAMFILES%\Tencent\QQMusic\QQMusic.exe",
+            r"%LOCALAPPDATA%\Tencent\QQMusic\QQMusic.exe",
+        ),
+        "display_name": "QQ音乐",
+    },
+    "cloudmusic": {
+        "aliases": ("cloudmusic", "netease cloud music", "netease music", "网易云音乐", "网易云"),
+        "exes": ("cloudmusic.exe",),
+        "shortcut_hints": ("网易云音乐", "cloudmusic", "netease cloud music"),
+        "known_paths": (
+            r"%PROGRAMFILES(X86)%\Netease\CloudMusic\cloudmusic.exe",
+            r"%PROGRAMFILES%\Netease\CloudMusic\cloudmusic.exe",
+            r"%LOCALAPPDATA%\Netease\CloudMusic\cloudmusic.exe",
+        ),
+        "display_name": "网易云音乐",
+    },
+    "bilibili": {
+        "aliases": ("bilibili", "b站", "哔哩哔哩", "bili"),
+        "exes": ("哔哩哔哩.exe", "bilibili.exe"),
+        "shortcut_hints": ("哔哩哔哩", "bilibili", "b站"),
+        "known_paths": (
+            r"%PROGRAMFILES%\bilibili\哔哩哔哩.exe",
+            r"%PROGRAMFILES(X86)%\bilibili\哔哩哔哩.exe",
+            r"%LOCALAPPDATA%\Programs\bilibili\哔哩哔哩.exe",
+        ),
+        "display_name": "哔哩哔哩",
+    },
+    "wps": {
+        "aliases": ("wps", "wps office", "金山文档", "wps文字", "wps表格"),
+        "exes": ("ksolaunch.exe", "wps.exe"),
+        "shortcut_hints": ("wps office", "wps"),
+        "known_paths": (
+            r"%LOCALAPPDATA%\Kingsoft\WPS Office\ksolaunch.exe",
+            r"%PROGRAMFILES(X86)%\Kingsoft\WPS Office\ksolaunch.exe",
+            r"%PROGRAMFILES%\Kingsoft\WPS Office\ksolaunch.exe",
+        ),
+        "display_name": "WPS Office",
+    },
+    "steam": {
+        "aliases": ("steam", "蒸汽平台"),
+        "exes": ("steam.exe",),
+        "shortcut_hints": ("steam",),
+        "known_paths": (
+            r"%PROGRAMFILES(X86)%\Steam\steam.exe",
+            r"%PROGRAMFILES%\Steam\steam.exe",
+        ),
+        "display_name": "Steam",
+    },
+    "discord": {
+        "aliases": ("discord",),
+        "exes": ("Discord.exe",),
+        "shortcut_hints": ("discord",),
+        "known_paths": (
+            r"%LOCALAPPDATA%\Discord\Discord.exe",
+        ),
+        "display_name": "Discord",
+    },
+    "telegram": {
+        "aliases": ("telegram", "tg", "电报", "telegram desktop"),
+        "exes": ("Telegram.exe",),
+        "shortcut_hints": ("telegram", "telegram desktop"),
+        "known_paths": (
+            r"%APPDATA%\Telegram Desktop\Telegram.exe",
+            r"%LOCALAPPDATA%\Telegram Desktop\Telegram.exe",
+            r"%PROGRAMFILES%\Telegram Desktop\Telegram.exe",
+        ),
+        "display_name": "Telegram",
+    },
+    "spotify": {
+        "aliases": ("spotify", "声田"),
+        "exes": ("Spotify.exe",),
+        "shortcut_hints": ("spotify",),
+        "known_paths": (
+            r"%APPDATA%\Spotify\Spotify.exe",
+            r"%LOCALAPPDATA%\Microsoft\WindowsApps\Spotify.exe",
+        ),
+        "display_name": "Spotify",
+    },
+    "typora": {
+        "aliases": ("typora",),
+        "exes": ("Typora.exe",),
+        "shortcut_hints": ("typora",),
+        "known_paths": (
+            r"%PROGRAMFILES%\Typora\Typora.exe",
+            r"%PROGRAMFILES(X86)%\Typora\Typora.exe",
+            r"%LOCALAPPDATA%\Programs\Typora\Typora.exe",
+        ),
+        "display_name": "Typora",
+    },
+    "cursor": {
+        "aliases": ("cursor", "cursor ide"),
+        "exes": ("Cursor.exe",),
+        "shortcut_hints": ("cursor",),
+        "known_paths": (
+            r"%LOCALAPPDATA%\Programs\cursor\Cursor.exe",
+            r"%PROGRAMFILES%\Cursor\Cursor.exe",
+        ),
+        "display_name": "Cursor",
+    },
+}
+
+_ALIAS_TO_CANONICAL: Dict[str, str] = {}
+for _canon, _spec in SAFE_APP_SPECS.items():
+    for _al in _spec.get("aliases", ()):
+        _ALIAS_TO_CANONICAL[_al.lower()] = _canon
+
+# Search engine URL templates
+SEARCH_ENGINES: Dict[str, Tuple[str, str]] = {
+    "google": ("https://www.google.com/search?q={q_plus}", "Google"),
+    "bing": ("https://www.bing.com/search?q={q_plus}", "Bing"),
+    "baidu": ("https://www.baidu.com/s?wd={q_plus}", "百度"),
+    "github": ("https://github.com/search?q={q_plus}", "GitHub"),
+    "bilibili": ("https://search.bilibili.com/all?keyword={q_plus}", "Bilibili"),
+    "youtube": ("https://www.youtube.com/results?search_query={q_plus}", "YouTube"),
+    "zhihu": ("https://www.zhihu.com/search?type=content&q={q_plus}", "知乎"),
+    "douyin": ("https://www.douyin.com/search/{q_path}", "抖音"),
+}
+
+_SEARCH_ENGINE_ALIASES: Dict[str, str] = {
+    "google": "google",
+    "谷歌": "google",
+    "bing": "bing",
+    "必应": "bing",
+    "baidu": "baidu",
+    "百度": "baidu",
+    "github": "github",
+    "bilibili": "bilibili",
+    "b站": "bilibili",
+    "哔哩哔哩": "bilibili",
+    "youtube": "youtube",
+    "油管": "youtube",
+    "zhihu": "zhihu",
+    "知乎": "zhihu",
+    "douyin": "douyin",
+    "抖音": "douyin",
+}
+
+# Window query fuzzy aliases (e.g. Chinese app name -> process/title hints)
+WINDOW_QUERY_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "微信": ("weixin", "wechat", "微信"),
+    "wechat": ("weixin", "wechat", "微信"),
+    "weixin": ("weixin", "wechat", "微信"),
+    "谷歌浏览器": ("chrome", "google chrome"),
+    "chrome": ("chrome", "google chrome"),
+    "微软浏览器": ("msedge", "edge"),
+    "edge": ("msedge", "edge"),
+    "记事本": ("notepad", "记事本"),
+    "notepad": ("notepad", "记事本"),
+    "计算器": ("calc", "calculator", "计算器"),
+    "vscode": ("code", "visual studio code", "vscode"),
+    "飞书": ("feishu", "lark", "飞书"),
+    "钉钉": ("dingtalk", "钉钉"),
+    "资源管理器": ("explorer", "文件资源管理器"),
+    "任务管理器": ("taskmgr", "任务管理器"),
+    "欧卡": ("orca",),
+    "qq音乐": ("qqmusic", "qq音乐", "qq 音乐"),
+    "qqmusic": ("qqmusic", "qq音乐", "qq 音乐"),
+    "qq 音乐": ("qqmusic", "qq音乐", "qq 音乐"),
+    "腾讯音乐": ("qqmusic", "qq音乐", "qq 音乐"),
+    "网易云音乐": ("cloudmusic", "网易云音乐", "网易云"),
+    "网易云": ("cloudmusic", "网易云音乐", "网易云"),
+    "cloudmusic": ("cloudmusic", "网易云音乐", "网易云"),
+    "b站": ("bilibili", "哔哩哔哩", "b站"),
+    "哔哩哔哩": ("bilibili", "哔哩哔哩", "b站"),
+    "bilibili": ("bilibili", "哔哩哔哩", "b站"),
+    "wps": ("wps", "ksolaunch", "wps office"),
+    "wps office": ("wps", "ksolaunch", "wps office"),
+    "steam": ("steam",),
+    "discord": ("discord",),
+    "telegram": ("telegram",),
+    "tg": ("telegram",),
+    "电报": ("telegram",),
+    "spotify": ("spotify",),
+    "typora": ("typora",),
+    "cursor": ("cursor",),
+    "qq": ("qq", "腾讯qq"),
+    "腾讯qq": ("qq", "腾讯qq"),
+    "obsidian": ("obsidian",),
+    "notion": ("notion",),
+}
+
+
+def build_desktop_tool_declarations() -> List[Dict[str, Any]]:
+    """Return the 7 Gemini Live native Function Calling declarations for fast-hand Computer Use."""
+    return [
+        {
+            "name": "desktop_open_app",
+            "description": (
+                "【低风险直做】快速打开本机常用桌面应用（如 chrome/edge/notepad/calc/explorer/vscode/"
+                "wechat/weixin/qq/qqmusic/QQ音乐/cloudmusic/网易云音乐/bilibili/B站/wps/steam/discord/"
+                "telegram/spotify/typora/cursor/feishu/dingtalk/notion/obsidian/settings/taskmgr/orca 等）。"
+                "结合安全别名表、App Paths 与开始菜单快捷方式查找，仅用于单步打开应用，严禁执行危险系统命令。"
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "app_name": {
+                        "type": "STRING",
+                        "description": "要打开的应用名称或常用别名，例如 QQ音乐、网易云音乐、B站、wps、steam、cursor、notepad、chrome、wechat、obsidian。",
+                    },
+                },
+                "required": ["app_name"],
+            },
+        },
+        {
+            "name": "desktop_list_windows",
+            "description": (
+                "【低风险只读】枚举当前桌面可见的顶层窗口列表（返回标题、进程名、hwnd），"
+                "用于在切换、缩放、输入或关闭窗口前准确确认目标窗口。"
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "filter_text": {
+                        "type": "STRING",
+                        "description": "可选的窗口标题或进程名过滤关键词；留空则返回全部可见顶层窗口。",
+                    },
+                },
+            },
+        },
+        {
+            "name": "desktop_focus_window",
+            "description": (
+                "【低风险直做】按窗口标题或进程名模糊匹配顶层窗口并切到前台激活（若最小化则自动还原）。"
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "query": {
+                        "type": "STRING",
+                        "description": "目标窗口的标题关键词或进程名（如 QQ音乐、微信、记事本、Chrome、VS Code）。",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+        {
+            "name": "desktop_window_action",
+            "description": (
+                "【低风险直做】通用窗口布局与状态操控工具：支持最小化（minimize）、最大化（maximize）、"
+                "还原（restore）、左半屏（snap_left）、右半屏（snap_right）、屏幕居中（center）与显示桌面（show_desktop）。"
+                "当 query 留空（且非 show_desktop）时，按 Z-order 自动定位最靠前的可见非 parasite 业务窗口；"
+                "严禁最小化或缩放 parasite 自身及系统桌面壳（Progman/WorkerW/Shell_TrayWnd）。"
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "action": {
+                        "type": "STRING",
+                        "enum": [
+                            "minimize",
+                            "maximize",
+                            "restore",
+                            "snap_left",
+                            "snap_right",
+                            "center",
+                            "show_desktop",
+                        ],
+                        "description": "要执行的窗口动作：minimize/maximize/restore/snap_left/snap_right/center/show_desktop。",
+                    },
+                    "query": {
+                        "type": "STRING",
+                        "description": "可选的目标窗口标题或进程名关键词（如 QQ音乐、Chrome、微信）；留空则自动选择最靠前的非 parasite 业务窗口，show_desktop 时无需填写。",
+                    },
+                },
+                "required": ["action"],
+            },
+        },
+        {
+            "name": "desktop_web_search",
+            "description": (
+                "【低风险直做】在默认浏览器中直接打开指定搜索引擎的搜索结果页。"
+                "支持 google、bing、baidu、github、bilibili、youtube、zhihu、douyin。"
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "query": {
+                        "type": "STRING",
+                        "description": "要搜索的关键词内容。",
+                    },
+                    "engine": {
+                        "type": "STRING",
+                        "enum": ["google", "bing", "baidu", "github", "bilibili", "youtube", "zhihu", "douyin"],
+                        "description": "搜索引擎，默认 google。",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+        {
+            "name": "desktop_type_text",
+            "description": (
+                "向当前活动窗口或指定窗口输入中英文文本（通过剪贴板安全粘贴并恢复原剪贴板）。"
+                "当 press_enter=false 时为低风险直做；当 press_enter=true（会立即回车发送/提交）时为高风险动作，"
+                "必须先拿到 requires_confirmation 返回的 confirmation_token 并口头征得用户明确同意后，"
+                "再携带 confirmed=true 与 confirmation_token 调用执行。"
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "text": {
+                        "type": "STRING",
+                        "description": "要输入到目标窗口的文本内容。",
+                    },
+                    "target_window": {
+                        "type": "STRING",
+                        "description": "可选：先切换并聚焦的目标窗口标题或进程名；留空则直接输入当前前台窗口。",
+                    },
+                    "press_enter": {
+                        "type": "BOOLEAN",
+                        "description": "输入后是否按下回车键（true 属于高风险动作，须先口头确认）。默认 false。",
+                    },
+                    "confirmed": {
+                        "type": "BOOLEAN",
+                        "description": "仅在用户明确口头同意执行高风险动作后设为 true。",
+                    },
+                    "confirmation_token": {
+                        "type": "STRING",
+                        "description": "上一次高风险调用返回的短期确认令牌（30 秒有效）。",
+                    },
+                },
+                "required": ["text"],
+            },
+        },
+        {
+            "name": "desktop_close_window",
+            "description": (
+                "【高风险必确认】向指定顶层窗口发送优雅关闭消息（WM_CLOSE）。"
+                "禁止关闭 parasite 自身、Orca、桌面壳及关键系统进程。"
+                "首次调用会返回 requires_confirmation=true 与 confirmation_token；"
+                "必须先向用户口头确认，用户明确同意后再携带 confirmed=true 与 confirmation_token 再次调用。"
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "query": {
+                        "type": "STRING",
+                        "description": "要关闭的窗口标题关键词或进程名。",
+                    },
+                    "confirmed": {
+                        "type": "BOOLEAN",
+                        "description": "仅在用户明确口头同意关闭该窗口后设为 true。",
+                    },
+                    "confirmation_token": {
+                        "type": "STRING",
+                        "description": "上一次调用返回的短期确认令牌（30 秒有效）。",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    ]
+
+
+# ── Pure Validation & Classification Helpers ─────────────────────────────────────
+
+
+def is_dangerous_app_request(app_name: str) -> Tuple[bool, str]:
+    """Validate `app_name` against shell injection, script execution, and dangerous system commands."""
+    raw = (app_name or "").strip()
+    if not raw:
+        return True, "应用名称不能为空。"
+    if len(raw) > 160:
+        return True, "应用名称过长，已拒绝。"
+    if SHELL_INJECTION_RE.search(raw):
+        return True, "检测到命令注入或 Shell 元字符，已拒绝执行。"
+
+    lowered = raw.lower().strip().strip('"').strip("'")
+    # Split on whitespace / slashes to inspect command tokens
+    parts = [p for p in re.split(r"[\s/\\]+", lowered) if p]
+    if not parts:
+        return True, "应用名称无效。"
+
+    for part in parts:
+        stem = part[:-4] if part.endswith(".exe") else part
+        if stem in DANGEROUS_APP_TOKENS or part in DANGEROUS_APP_TOKENS:
+            return True, f"出于安全策略，已显式拒绝危险系统命令：{part}"
+        suffix = Path(part).suffix.lower()
+        if suffix in FORBIDDEN_EXTENSIONS:
+            return True, f"出于安全策略，禁止直接运行脚本或安装包类型：{suffix}"
+
+    # Also block extra CLI arguments like "notepad foo.txt" or "chrome --remote-debugging-port=9222"
+    if re.search(r"\s--?[a-zA-Z0-9]", raw):
+        return True, "禁止携带命令行开关参数，已拒绝执行。"
+
+    return False, ""
+
+
+def is_protected_shell_window(win: Dict[str, Any]) -> bool:
+    """Return True if window is the Windows desktop shell / taskbar / system overlay."""
+    cls = str(win.get("class_name") or "").strip().lower()
+    title = str(win.get("title") or "").strip().lower()
+    proc = str(win.get("process_name") or "").strip().lower()
+    if cls in PROTECTED_SHELL_CLASSES:
+        return True
+    if title in PROTECTED_SHELL_TITLES:
+        return True
+    if proc == "explorer.exe" and (not title or title in PROTECTED_SHELL_TITLES or cls in PROTECTED_SHELL_CLASSES):
+        return True
+    return False
+
+
+def is_self_parasite_window(
+    win: Dict[str, Any],
+    *,
+    self_pid: Optional[int] = None,
+) -> bool:
+    """Return True if `win` belongs to parasite itself (by PID, title, or host class)."""
+    cur_pid = os.getpid() if self_pid is None else int(self_pid)
+    try:
+        win_pid = int(win.get("pid") or 0)
+    except (TypeError, ValueError):
+        win_pid = 0
+    if win_pid and win_pid == cur_pid:
+        return True
+    title_l = str(win.get("title") or "").strip().lower()
+    cls_l = str(win.get("class_name") or "").strip().lower()
+    if "parasite" in title_l or "orca voice companion" in title_l:
+        return True
+    if "parasite" in cls_l:
+        return True
+    return False
+
+
+def is_protected_window_action_target(
+    win: Dict[str, Any],
+    *,
+    self_pid: Optional[int] = None,
+) -> Tuple[bool, str]:
+    """Return `(True, reason)` if `win` must never be minimized/resized/snapped by `desktop_window_action`."""
+    if is_self_parasite_window(win, self_pid=self_pid):
+        return True, "禁止最小化或缩放 parasite 自身窗口。"
+    if is_protected_shell_window(win):
+        return True, "禁止最小化或缩放 Windows 系统桌面壳或任务栏窗口。"
+    return False, ""
+
+
+def normalize_window_action(action: str) -> Optional[str]:
+    key = (action or "").strip().lower()
+    return _WINDOW_ACTION_ALIASES.get(key)
+
+
+def compute_window_layout_rect(
+    action: str,
+    work_area: Tuple[int, int, int, int],
+    current_rect: Optional[Tuple[int, int, int, int]] = None,
+) -> Tuple[int, int, int, int]:
+    """Compute `(x, y, width, height)` inside monitor `rcWork` for snap_left/snap_right/center.
+
+    Strictly guarantees the returned rect stays within `[work_left, work_right] x [work_top, work_bottom]`,
+    including multi-monitor setups with negative coordinates and high-DPI displays.
+    """
+    wl, wt, wr, wb = int(work_area[0]), int(work_area[1]), int(work_area[2]), int(work_area[3])
+    work_w = max(1, wr - wl)
+    work_h = max(1, wb - wt)
+
+    if action == "snap_left":
+        w = max(1, work_w // 2)
+        return (wl, wt, w, work_h)
+    if action == "snap_right":
+        left_w = work_w // 2
+        w = max(1, work_w - left_w)
+        return (wl + left_w, wt, w, work_h)
+    if action == "center":
+        min_w = min(320, work_w)
+        min_h = min(240, work_h)
+        w = max(min_w, int(round(work_w * 0.72)))
+        h = max(min_h, int(round(work_h * 0.76)))
+        if current_rect is not None and len(current_rect) == 4:
+            cur_w = int(current_rect[2]) - int(current_rect[0])
+            cur_h = int(current_rect[3]) - int(current_rect[1])
+            if cur_w >= 200 and cur_h >= 160:
+                if cur_w >= work_w - 8 and cur_h >= work_h - 8:
+                    w = max(min_w, int(round(work_w * 0.76)))
+                    h = max(min_h, int(round(work_h * 0.80)))
+                else:
+                    w = max(min_w, min(cur_w, work_w))
+                    h = max(min_h, min(cur_h, work_h))
+        w = max(1, min(w, work_w))
+        h = max(1, min(h, work_h))
+        x = wl + max(0, (work_w - w) // 2)
+        y = wt + max(0, (work_h - h) // 2)
+        if x + w > wr:
+            x = max(wl, wr - w)
+        if y + h > wb:
+            y = max(wt, wb - h)
+        return (x, y, w, h)
+    raise ValueError(f"Unsupported layout action: {action}")
+
+
+def is_protected_close_window(
+    win: Dict[str, Any],
+    *,
+    self_pid: Optional[int] = None,
+) -> Tuple[bool, str]:
+    """Return `(True, reason)` if closing `win` is strictly forbidden."""
+    cur_pid = os.getpid() if self_pid is None else int(self_pid)
+    try:
+        win_pid = int(win.get("pid") or 0)
+    except (TypeError, ValueError):
+        win_pid = 0
+    title = str(win.get("title") or "").strip()
+    title_l = title.lower()
+    proc = str(win.get("process_name") or "").strip().lower()
+    cls = str(win.get("class_name") or "").strip().lower()
+
+    if win_pid and win_pid == cur_pid:
+        return True, "禁止关闭 parasite 自身进程窗口。"
+    if "parasite" in title_l or "orca voice companion" in title_l:
+        return True, "禁止关闭 parasite 自身窗口。"
+    if proc == "orca.exe" or title_l == "orca" or title_l.startswith("orca ") or title_l.endswith(" - orca") or "onorca" in title_l:
+        return True, "禁止关闭 Orca 主窗口。"
+    if is_protected_shell_window(win) or (proc == "explorer.exe" and cls in ("progman", "workerw", "shell_traywnd", "shell_secondarytraywnd", "")):
+        return True, "禁止关闭 Windows explorer 桌面壳或任务栏。"
+    if proc in PROTECTED_CLOSE_PROCESSES:
+        return True, f"禁止关闭受保护的系统或核心服务进程（{proc}）。"
+    return False, ""
+
+
+def build_search_url(query: str, engine: str = "google") -> Tuple[str, str, str]:
+    """Return `(canonical_engine, display_name, https_url)` or raise `ValueError`."""
+    clean_q = (query or "").strip()
+    if not clean_q:
+        raise ValueError("搜索关键词不能为空。")
+    if len(clean_q) > 500:
+        clean_q = clean_q[:500]
+    eng_raw = (engine or "google").strip().lower()
+    canon = _SEARCH_ENGINE_ALIASES.get(eng_raw)
+    if not canon or canon not in SEARCH_ENGINES:
+        supported = ", ".join(SEARCH_ENGINES.keys())
+        raise ValueError(f"不支持的搜索引擎「{engine}」，可选：{supported}")
+    template, label = SEARCH_ENGINES[canon]
+    url = template.format(
+        q_plus=quote_plus(clean_q),
+        q_path=quote(clean_q, safe=""),
+    )
+    if not url.startswith("https://"):
+        raise ValueError("生成的搜索地址协议不安全。")
+    return canon, label, url
+
+
+def _score_window_match(win: Dict[str, Any], query: str) -> int:
+    q = (query or "").strip().lower()
+    if not q:
+        return 0
+    title = str(win.get("title") or "").strip().lower()
+    proc = str(win.get("process_name") or "").strip().lower()
+    proc_stem = proc[:-4] if proc.endswith(".exe") else proc
+
+    candidates = [q]
+    if q in WINDOW_QUERY_ALIASES:
+        candidates.extend(WINDOW_QUERY_ALIASES[q])
+    else:
+        for k, vals in WINDOW_QUERY_ALIASES.items():
+            if q == k or q in vals:
+                candidates.extend(vals)
+                candidates.append(k)
+                break
+
+    best = 0
+    for term in dict.fromkeys(candidates):
+        if not term:
+            continue
+        if title == term or proc == term or proc_stem == term:
+            best = max(best, 100)
+        elif proc_stem.startswith(term) or title.startswith(term):
+            best = max(best, 80)
+        elif term in title:
+            best = max(best, 65)
+        elif term in proc:
+            best = max(best, 55)
+    return best
+
+
+def find_best_matching_window(
+    windows: Sequence[Dict[str, Any]],
+    query: str,
+    *,
+    skip_shell: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Fuzzy-match top-level window by title or process_name."""
+    scored: List[Tuple[int, int, Dict[str, Any]]] = []
+    for idx, win in enumerate(windows):
+        if not isinstance(win, dict):
+            continue
+        if skip_shell and is_protected_shell_window(win):
+            continue
+        score = _score_window_match(win, query)
+        if score > 0:
+            scored.append((score, -idx, win))
+    if not scored:
+        return None
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return dict(scored[0][2])
+
+
+# ── Executor Interface (Real Win32 vs Isolated Mock/Blocked) ─────────────────────
+
+
+class DesktopExecutor(Protocol):
+    def open_app(self, app_name: str, *, is_aborted: Callable[[], bool]) -> Dict[str, Any]: ...
+    def list_windows(self, filter_text: str = "") -> List[Dict[str, Any]]: ...
+    def focus_window(self, hwnd: int, window_info: Dict[str, Any], *, is_aborted: Callable[[], bool]) -> Dict[str, Any]: ...
+    def window_action(
+        self,
+        action: str,
+        hwnd: int,
+        window_info: Dict[str, Any],
+        *,
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]: ...
+    def open_url(self, url: str, *, is_aborted: Callable[[], bool]) -> Dict[str, Any]: ...
+    def type_text(
+        self,
+        text: str,
+        *,
+        press_enter: bool = False,
+        target_window: Optional[Dict[str, Any]] = None,
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]: ...
+    def close_window_graceful(
+        self,
+        hwnd: int,
+        window_info: Dict[str, Any],
+        *,
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]: ...
+
+
+class NullBlockedDesktopExecutor:
+    """Fail-closed default executor for isolated `--fake-mic` mode when no mock is injected.
+
+    Guarantees ZERO real Win32 / clipboard / browser / process side effects in tests.
+    """
+
+    def open_app(self, app_name: str, *, is_aborted: Callable[[], bool]) -> Dict[str, Any]:
+        return {"ok": False, "error_code": "isolated_executor_blocked", "error": "隔离测试模式禁止真实桌面操控。"}
+
+    def list_windows(self, filter_text: str = "") -> List[Dict[str, Any]]:
+        return []
+
+    def focus_window(self, hwnd: int, window_info: Dict[str, Any], *, is_aborted: Callable[[], bool]) -> Dict[str, Any]:
+        return {"ok": False, "error_code": "isolated_executor_blocked", "error": "隔离测试模式禁止真实切窗。"}
+
+    def window_action(
+        self,
+        action: str,
+        hwnd: int,
+        window_info: Dict[str, Any],
+        *,
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]:
+        return {"ok": False, "error_code": "isolated_executor_blocked", "error": "隔离测试模式禁止真实窗口缩放与最小化。"}
+
+    def open_url(self, url: str, *, is_aborted: Callable[[], bool]) -> Dict[str, Any]:
+        return {"ok": False, "error_code": "isolated_executor_blocked", "error": "隔离测试模式禁止打开真实浏览器。"}
+
+    def type_text(
+        self,
+        text: str,
+        *,
+        press_enter: bool = False,
+        target_window: Optional[Dict[str, Any]] = None,
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]:
+        return {"ok": False, "error_code": "isolated_executor_blocked", "error": "隔离测试模式禁止真实键鼠输入。"}
+
+    def close_window_graceful(
+        self,
+        hwnd: int,
+        window_info: Dict[str, Any],
+        *,
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]:
+        return {"ok": False, "error_code": "isolated_executor_blocked", "error": "隔离测试模式禁止关闭真实窗口。"}
+
+
+# ── Real Windows ctypes / Win32 Executor ─────────────────────────────────────────
+
+if os.name == "nt":
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    _SW_MAXIMIZE = 3
+    _SW_SHOW = 5
+    _SW_MINIMIZE = 6
+    _SW_RESTORE = 9
+    _WM_CLOSE = 0x0010
+    _WM_SYSCOMMAND = 0x0112
+    _SC_MINIMIZE = 0xF020
+    _MONITOR_DEFAULTTONEAREST = 2
+    _SWP_NOZORDER = 0x0004
+    _SWP_SHOWWINDOW = 0x0040
+    _CF_UNICODETEXT = 13
+    _GMEM_MOVEABLE = 0x0002
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    _INPUT_KEYBOARD = 1
+    _KEYEVENTF_KEYUP = 0x0002
+    _VK_CONTROL = 0x11
+    _VK_V = 0x56
+    _VK_RETURN = 0x0D
+
+    _ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+    class _RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", wintypes.LONG),
+            ("top", wintypes.LONG),
+            ("right", wintypes.LONG),
+            ("bottom", wintypes.LONG),
+        ]
+
+    class _MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", _RECT),
+            ("rcWork", _RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    class _MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ("dx", wintypes.LONG),
+            ("dy", wintypes.LONG),
+            ("mouseData", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", _ULONG_PTR),
+        ]
+
+    class _KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", wintypes.WORD),
+            ("wScan", wintypes.WORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", _ULONG_PTR),
+        ]
+
+    class _HARDWAREINPUT(ctypes.Structure):
+        _fields_ = [
+            ("uMsg", wintypes.DWORD),
+            ("wParamL", wintypes.WORD),
+            ("wParamH", wintypes.WORD),
+        ]
+
+    class _INPUT_UNION(ctypes.Union):
+        _fields_ = [
+            ("mi", _MOUSEINPUT),
+            ("ki", _KEYBDINPUT),
+            ("hi", _HARDWAREINPUT),
+        ]
+
+    class _INPUT(ctypes.Structure):
+        _fields_ = [
+            ("type", wintypes.DWORD),
+            ("union", _INPUT_UNION),
+        ]
+
+    _kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    _kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    _kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    _kernel32.GlobalLock.restype = wintypes.LPVOID
+    _kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    _kernel32.GlobalUnlock.restype = wintypes.BOOL
+    _kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    _kernel32.GlobalFree.restype = wintypes.HGLOBAL
+    _user32.OpenClipboard.argtypes = [wintypes.HWND]
+    _user32.OpenClipboard.restype = wintypes.BOOL
+    _user32.CloseClipboard.argtypes = []
+    _user32.CloseClipboard.restype = wintypes.BOOL
+    _user32.EmptyClipboard.argtypes = []
+    _user32.EmptyClipboard.restype = wintypes.BOOL
+    _user32.GetClipboardData.argtypes = [wintypes.UINT]
+    _user32.GetClipboardData.restype = wintypes.HANDLE
+    _user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    _user32.SetClipboardData.restype = wintypes.HANDLE
+    _user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    _user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+    _user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
+    _user32.SendInput.restype = wintypes.UINT
+    _user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    _user32.PostMessageW.restype = wintypes.BOOL
+    _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.ShowWindow.restype = wintypes.BOOL
+    _user32.IsIconic.argtypes = [wintypes.HWND]
+    _user32.IsIconic.restype = wintypes.BOOL
+    _user32.IsZoomed.argtypes = [wintypes.HWND]
+    _user32.IsZoomed.restype = wintypes.BOOL
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _user32.IsWindowVisible.restype = wintypes.BOOL
+    _user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    _user32.MonitorFromWindow.restype = wintypes.HMONITOR
+    _user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+    _user32.GetMonitorInfoW.restype = wintypes.BOOL
+    _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(_RECT)]
+    _user32.GetWindowRect.restype = wintypes.BOOL
+    _user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    _user32.SetWindowPos.restype = wintypes.BOOL
+
+
+class Win32DesktopExecutor:
+    """Real Windows stdlib-only desktop executor (`ctypes` Win32 + `webbrowser` + `winreg`)."""
+
+    _SHORTCUT_IGNORE_TOKENS = ("卸载", "uninstall", "uninst", "修复", "repair", "readme", "帮助")
+
+    def _lookup_app_paths_registry(self, exe_name: str) -> Optional[str]:
+        if winreg is None or not exe_name:
+            return None
+        key_sub = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
+        view_flags = [winreg.KEY_READ]
+        for flag_name in ("KEY_WOW64_64KEY", "KEY_WOW64_32KEY"):
+            flag_val = getattr(winreg, flag_name, 0)
+            if flag_val:
+                view_flags.append(winreg.KEY_READ | flag_val)
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            for access in view_flags:
+                try:
+                    with winreg.OpenKey(hive, key_sub, 0, access) as k:
+                        val, _ = winreg.QueryValueEx(k, None)
+                        cand = os.path.expandvars(str(val or "").strip().strip('"'))
+                        if cand and Path(cand).is_file() and Path(cand).suffix.lower() == ".exe":
+                            return cand
+                except OSError:
+                    continue
+        return None
+
+    def _lookup_start_menu_shortcut(self, hints: Sequence[str]) -> Optional[str]:
+        clean_hints = [h.strip().lower() for h in hints if h and h.strip()]
+        if not clean_hints:
+            return None
+        roots: List[Path] = []
+        for env_key in ("APPDATA", "PROGRAMDATA"):
+            base = (os.environ.get(env_key) or "").strip()
+            if base:
+                p = Path(base) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+                if p.is_dir():
+                    roots.append(p)
+        exact_match: Optional[Path] = None
+        sub_match: Optional[Path] = None
+        for root in roots:
+            try:
+                for entry in root.rglob("*.lnk"):
+                    if not entry.is_file():
+                        continue
+                    stem = entry.stem.lower()
+                    if any(tok in stem for tok in self._SHORTCUT_IGNORE_TOKENS):
+                        continue
+                    for h in clean_hints:
+                        if stem == h:
+                            exact_match = entry
+                            break
+                        if len(h) >= 2 and h in stem and sub_match is None:
+                            sub_match = entry
+                    if exact_match is not None:
+                        return str(exact_match)
+            except OSError:
+                continue
+        return str(sub_match) if sub_match is not None else None
+
+    def resolve_app_target(self, app_name: str) -> Optional[Dict[str, str]]:
+        raw = (app_name or "").strip()
+        lower = raw.lower()
+        canon = _ALIAS_TO_CANONICAL.get(lower)
+        spec = SAFE_APP_SPECS.get(canon) if canon else None
+
+        if spec is not None:
+            if spec.get("uri"):
+                return {
+                    "kind": "uri",
+                    "target": str(spec["uri"]),
+                    "canonical": canon or lower,
+                    "display_name": str(spec.get("display_name") or raw),
+                    "source": "safe_uri_alias",
+                }
+            for exe in spec.get("exes", ()):
+                reg_hit = self._lookup_app_paths_registry(exe)
+                if reg_hit:
+                    return {
+                        "kind": "exe",
+                        "target": reg_hit,
+                        "canonical": canon or lower,
+                        "display_name": str(spec.get("display_name") or raw),
+                        "source": "app_paths_registry",
+                    }
+            for p_tmpl in spec.get("known_paths", ()):
+                cand = os.path.expandvars(p_tmpl)
+                if cand and Path(cand).is_file():
+                    return {
+                        "kind": "exe",
+                        "target": cand,
+                        "canonical": canon or lower,
+                        "display_name": str(spec.get("display_name") or raw),
+                        "source": "known_path",
+                    }
+            for exe in spec.get("exes", ()):
+                which_hit = shutil.which(exe)
+                if which_hit and Path(which_hit).suffix.lower() == ".exe":
+                    return {
+                        "kind": "exe",
+                        "target": which_hit,
+                        "canonical": canon or lower,
+                        "display_name": str(spec.get("display_name") or raw),
+                        "source": "path_which",
+                    }
+            lnk = self._lookup_start_menu_shortcut(spec.get("shortcut_hints", ()))
+            if lnk:
+                return {
+                    "kind": "shortcut",
+                    "target": lnk,
+                    "canonical": canon or lower,
+                    "display_name": str(spec.get("display_name") or raw),
+                    "source": "start_menu_shortcut",
+                }
+            return None
+
+        # Non-builtin safe lookup: App Paths registry (.exe) -> Start Menu (.lnk)
+        exe_candidate = raw if lower.endswith(".exe") else f"{raw}.exe"
+        reg_hit = self._lookup_app_paths_registry(exe_candidate)
+        if reg_hit:
+            return {
+                "kind": "exe",
+                "target": reg_hit,
+                "canonical": lower,
+                "display_name": raw,
+                "source": "app_paths_registry",
+            }
+        lnk = self._lookup_start_menu_shortcut([raw])
+        if lnk:
+            return {
+                "kind": "shortcut",
+                "target": lnk,
+                "canonical": lower,
+                "display_name": raw,
+                "source": "start_menu_shortcut",
+            }
+        return None
+
+    def open_app(self, app_name: str, *, is_aborted: Callable[[], bool]) -> Dict[str, Any]:
+        if is_aborted():
+            return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+        resolved = self.resolve_app_target(app_name)
+        if resolved is None:
+            return {
+                "ok": False,
+                "error_code": "app_not_found",
+                "error": f"未在本机常用应用列表、App Paths 或开始菜单中找到「{app_name}」。",
+            }
+        if is_aborted():
+            return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+        kind = resolved["kind"]
+        target = resolved["target"]
+        try:
+            if kind == "exe":
+                # Strict shell=False launch
+                creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                proc = subprocess.Popen(
+                    [target],
+                    shell=False,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creation_flags,
+                )
+                return {
+                    "ok": True,
+                    "app_name": resolved["display_name"],
+                    "canonical": resolved["canonical"],
+                    "resolved_path": target,
+                    "source": resolved["source"],
+                    "pid": proc.pid,
+                }
+            if kind in ("uri", "shortcut"):
+                os.startfile(target)  # type: ignore[attr-defined]
+                return {
+                    "ok": True,
+                    "app_name": resolved["display_name"],
+                    "canonical": resolved["canonical"],
+                    "resolved_path": target,
+                    "source": resolved["source"],
+                }
+            return {"ok": False, "error_code": "unsupported_target", "error": f"不支持的启动目标类型：{kind}"}
+        except Exception as exc:
+            return {"ok": False, "error_code": "launch_failed", "error": f"启动应用失败：{exc}"}
+
+    @staticmethod
+    def _query_process_name(pid: int) -> str:
+        if os.name != "nt" or not pid:
+            return ""
+        handle = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return ""
+        try:
+            buf_len = wintypes.DWORD(512)
+            buf = ctypes.create_unicode_buffer(512)
+            ok = _kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len))
+            if ok and buf.value:
+                return Path(buf.value).name
+            return ""
+        finally:
+            _kernel32.CloseHandle(handle)
+
+    def list_windows(self, filter_text: str = "") -> List[Dict[str, Any]]:
+        if os.name != "nt":
+            return []
+        out: List[Dict[str, Any]] = []
+        ft = (filter_text or "").strip().lower()
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _enum_cb(hwnd: int, _lparam: int) -> bool:
+            try:
+                if not _user32.IsWindowVisible(hwnd):
+                    return True
+                length = _user32.GetWindowTextLengthW(hwnd)
+                if length <= 0:
+                    return True
+                title_buf = ctypes.create_unicode_buffer(length + 1)
+                _user32.GetWindowTextW(hwnd, title_buf, length + 1)
+                title = title_buf.value.strip()
+                if not title:
+                    return True
+                cls_buf = ctypes.create_unicode_buffer(256)
+                _user32.GetClassNameW(hwnd, cls_buf, 256)
+                cls_name = cls_buf.value.strip()
+                pid_val = wintypes.DWORD(0)
+                _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+                pid = int(pid_val.value)
+                proc_name = self._query_process_name(pid)
+                minimized = bool(_user32.IsIconic(hwnd))
+                maximized = bool(_user32.IsZoomed(hwnd))
+                entry = {
+                    "hwnd": int(hwnd),
+                    "title": title,
+                    "process_name": proc_name,
+                    "class_name": cls_name,
+                    "pid": pid,
+                    "minimized": minimized,
+                    "maximized": maximized,
+                }
+                if is_protected_shell_window(entry):
+                    return True
+                if ft:
+                    if ft not in title.lower() and ft not in proc_name.lower():
+                        return True
+                out.append(entry)
+                return len(out) < MAX_LIST_WINDOWS
+            except Exception:
+                return True
+
+        _user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+        return out
+
+    def focus_window(self, hwnd: int, window_info: Dict[str, Any], *, is_aborted: Callable[[], bool]) -> Dict[str, Any]:
+        if os.name != "nt":
+            return {"ok": False, "error_code": "unsupported_os", "error": "仅支持 Windows 桌面。"}
+        if is_aborted():
+            return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+        try:
+            restored = False
+            if _user32.IsIconic(hwnd):
+                _user32.ShowWindow(hwnd, _SW_RESTORE)
+                restored = True
+            else:
+                _user32.ShowWindow(hwnd, _SW_SHOW)
+
+            fg_hwnd = _user32.GetForegroundWindow()
+            cur_tid = _kernel32.GetCurrentThreadId()
+            fg_tid = _user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+            tgt_tid = _user32.GetWindowThreadProcessId(hwnd, None)
+            attached_fg = False
+            attached_tgt = False
+            try:
+                if fg_tid and fg_tid != cur_tid:
+                    attached_fg = bool(_user32.AttachThreadInput(cur_tid, fg_tid, True))
+                if tgt_tid and tgt_tid != cur_tid:
+                    attached_tgt = bool(_user32.AttachThreadInput(cur_tid, tgt_tid, True))
+                _user32.BringWindowToTop(hwnd)
+                _user32.SetForegroundWindow(hwnd)
+            finally:
+                if attached_tgt:
+                    _user32.AttachThreadInput(cur_tid, tgt_tid, False)
+                if attached_fg:
+                    _user32.AttachThreadInput(cur_tid, fg_tid, False)
+            return {
+                "ok": True,
+                "hwnd": int(hwnd),
+                "title": window_info.get("title", ""),
+                "process_name": window_info.get("process_name", ""),
+                "restored": restored,
+            }
+        except Exception as exc:
+            return {"ok": False, "error_code": "focus_failed", "error": f"切换窗口失败：{exc}"}
+
+    def window_action(
+        self,
+        action: str,
+        hwnd: int,
+        window_info: Dict[str, Any],
+        *,
+        is_aborted: Callable[[], bool],
+        user32_api: Optional[Any] = None,
+        settle_delay_s: float = 0.03,
+    ) -> Dict[str, Any]:
+        if os.name != "nt" and user32_api is None:
+            return {"ok": False, "error_code": "unsupported_os", "error": "仅支持 Windows 桌面。"}
+        if is_aborted():
+            return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+        api = user32_api if user32_api is not None else _user32
+        hwnd_i = int(hwnd)
+        title = str(window_info.get("title") or "")
+        proc_name = str(window_info.get("process_name") or "")
+
+        try:
+            if action == "minimize":
+                api.ShowWindow(hwnd_i, _SW_MINIMIZE)
+                fallback_used = False
+                method = "SW_MINIMIZE"
+                still_visible = bool(api.IsWindowVisible(hwnd_i))
+                is_min = bool(api.IsIconic(hwnd_i))
+                if still_visible and not is_min:
+                    if settle_delay_s > 0:
+                        time.sleep(settle_delay_s)
+                    still_visible = bool(api.IsWindowVisible(hwnd_i))
+                    is_min = bool(api.IsIconic(hwnd_i))
+                    if still_visible and not is_min:
+                        api.PostMessageW(hwnd_i, _WM_SYSCOMMAND, _SC_MINIMIZE, 0)
+                        fallback_used = True
+                        method = "SW_MINIMIZE+WM_SYSCOMMAND_SC_MINIMIZE"
+                return {
+                    "ok": True,
+                    "action": "minimize",
+                    "hwnd": hwnd_i,
+                    "title": title,
+                    "process_name": proc_name,
+                    "method": method,
+                    "fallback_used": fallback_used,
+                }
+
+            if action == "maximize":
+                if api.IsIconic(hwnd_i):
+                    api.ShowWindow(hwnd_i, _SW_RESTORE)
+                api.ShowWindow(hwnd_i, _SW_MAXIMIZE)
+                return {
+                    "ok": True,
+                    "action": "maximize",
+                    "hwnd": hwnd_i,
+                    "title": title,
+                    "process_name": proc_name,
+                    "method": "SW_MAXIMIZE",
+                }
+
+            if action == "restore":
+                api.ShowWindow(hwnd_i, _SW_RESTORE)
+                return {
+                    "ok": True,
+                    "action": "restore",
+                    "hwnd": hwnd_i,
+                    "title": title,
+                    "process_name": proc_name,
+                    "method": "SW_RESTORE",
+                }
+
+            if action in ("snap_left", "snap_right", "center"):
+                hmon = api.MonitorFromWindow(hwnd_i, _MONITOR_DEFAULTTONEAREST)
+                if not hmon:
+                    return {"ok": False, "error_code": "monitor_info_failed", "error": "无法定位目标窗口所在显示器。"}
+                mi = _MONITORINFO()
+                mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                if not api.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    return {"ok": False, "error_code": "monitor_info_failed", "error": "无法获取显示器工作区信息。"}
+                work_area = (
+                    int(mi.rcWork.left),
+                    int(mi.rcWork.top),
+                    int(mi.rcWork.right),
+                    int(mi.rcWork.bottom),
+                )
+
+                was_maximized = bool(api.IsZoomed(hwnd_i))
+                was_minimized = bool(api.IsIconic(hwnd_i))
+                if was_maximized or was_minimized:
+                    api.ShowWindow(hwnd_i, _SW_RESTORE)
+                    if settle_delay_s > 0:
+                        time.sleep(settle_delay_s)
+
+                cur_rect_tuple: Optional[Tuple[int, int, int, int]] = None
+                cur_rc = _RECT()
+                if api.GetWindowRect(hwnd_i, ctypes.byref(cur_rc)):
+                    cur_rect_tuple = (
+                        int(cur_rc.left),
+                        int(cur_rc.top),
+                        int(cur_rc.right),
+                        int(cur_rc.bottom),
+                    )
+
+                x, y, w, h = compute_window_layout_rect(action, work_area, cur_rect_tuple)
+                if is_aborted():
+                    return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+                ok = bool(api.SetWindowPos(hwnd_i, 0, x, y, w, h, _SWP_NOZORDER | _SWP_SHOWWINDOW))
+                if not ok:
+                    return {"ok": False, "error_code": "set_window_pos_failed", "error": "调整窗口位置与尺寸失败。"}
+                return {
+                    "ok": True,
+                    "action": action,
+                    "hwnd": hwnd_i,
+                    "title": title,
+                    "process_name": proc_name,
+                    "method": "SetWindowPos",
+                    "restored_from_maximized": was_maximized,
+                    "work_area": list(work_area),
+                    "rect": {"x": x, "y": y, "width": w, "height": h},
+                }
+
+            return {"ok": False, "error_code": "invalid_window_action", "error": f"不支持的窗口动作：{action}"}
+        except Exception as exc:
+            return {"ok": False, "error_code": "window_action_failed", "error": f"执行窗口动作失败：{exc}"}
+
+    def open_url(self, url: str, *, is_aborted: Callable[[], bool]) -> Dict[str, Any]:
+        if is_aborted():
+            return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+        try:
+            opened = bool(webbrowser.open(url, new=2))
+            return {"ok": opened, "url": url}
+        except Exception as exc:
+            return {"ok": False, "error_code": "browser_open_failed", "error": f"打开浏览器失败：{exc}"}
+
+    @staticmethod
+    def _get_clipboard_text() -> Tuple[bool, Optional[str]]:
+        if os.name != "nt":
+            return False, None
+        for _ in range(5):
+            if _user32.OpenClipboard(None):
+                try:
+                    if not _user32.IsClipboardFormatAvailable(_CF_UNICODETEXT):
+                        return True, None
+                    handle = _user32.GetClipboardData(_CF_UNICODETEXT)
+                    if not handle:
+                        return True, None
+                    ptr = _kernel32.GlobalLock(handle)
+                    if not ptr:
+                        return True, None
+                    try:
+                        return True, ctypes.wstring_at(ptr)
+                    finally:
+                        _kernel32.GlobalUnlock(handle)
+                finally:
+                    _user32.CloseClipboard()
+            time.sleep(0.015)
+        return False, None
+
+    @staticmethod
+    def _set_clipboard_text(text: str) -> bool:
+        if os.name != "nt":
+            return False
+        encoded = (text + "\x00").encode("utf-16-le")
+        for _ in range(5):
+            if _user32.OpenClipboard(None):
+                hmem = None
+                try:
+                    _user32.EmptyClipboard()
+                    hmem = _kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(encoded))
+                    if not hmem:
+                        return False
+                    ptr = _kernel32.GlobalLock(hmem)
+                    if not ptr:
+                        _kernel32.GlobalFree(hmem)
+                        hmem = None
+                        return False
+                    try:
+                        ctypes.memmove(ptr, encoded, len(encoded))
+                    finally:
+                        _kernel32.GlobalUnlock(hmem)
+                    if not _user32.SetClipboardData(_CF_UNICODETEXT, hmem):
+                        _kernel32.GlobalFree(hmem)
+                        hmem = None
+                        return False
+                    # Clipboard now owns hmem
+                    hmem = None
+                    return True
+                finally:
+                    if hmem is not None:
+                        _kernel32.GlobalFree(hmem)
+                    _user32.CloseClipboard()
+            time.sleep(0.015)
+        return False
+
+    @staticmethod
+    def _send_key_combo(keys: Sequence[Tuple[int, int]]) -> int:
+        arr = (_INPUT * len(keys))()
+        for idx, (vk, flags) in enumerate(keys):
+            arr[idx].type = _INPUT_KEYBOARD
+            arr[idx].union.ki = _KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0)
+        return int(_user32.SendInput(len(keys), arr, ctypes.sizeof(_INPUT)))
+
+    def type_text(
+        self,
+        text: str,
+        *,
+        press_enter: bool = False,
+        target_window: Optional[Dict[str, Any]] = None,
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]:
+        if os.name != "nt":
+            return {"ok": False, "error_code": "unsupported_os", "error": "仅支持 Windows 桌面。"}
+        if is_aborted():
+            return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+        if target_window is not None:
+            fres = self.focus_window(int(target_window["hwnd"]), target_window, is_aborted=is_aborted)
+            if not fres.get("ok"):
+                return fres
+            time.sleep(0.08)
+            if is_aborted():
+                return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+
+        had_prev, prev_text = self._get_clipboard_text()
+        if not self._set_clipboard_text(text):
+            return {"ok": False, "error_code": "clipboard_busy", "error": "剪贴板被占用，无法写入文本。"}
+
+        restored_clip = False
+        try:
+            if is_aborted():
+                return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+            self._send_key_combo(
+                [
+                    (_VK_CONTROL, 0),
+                    (_VK_V, 0),
+                    (_VK_V, _KEYEVENTF_KEYUP),
+                    (_VK_CONTROL, _KEYEVENTF_KEYUP),
+                ]
+            )
+            time.sleep(0.06)
+            if press_enter and not is_aborted():
+                self._send_key_combo([(_VK_RETURN, 0), (_VK_RETURN, _KEYEVENTF_KEYUP)])
+                time.sleep(0.04)
+            return {
+                "ok": True,
+                "chars": len(text),
+                "press_enter": bool(press_enter),
+                "target_window": target_window.get("title") if isinstance(target_window, dict) else "",
+                "clipboard_restored": True,
+            }
+        finally:
+            time.sleep(0.06)
+            if had_prev and prev_text is not None:
+                restored_clip = self._set_clipboard_text(prev_text)
+            elif had_prev:
+                # Previous clipboard had no text; clear our temporary text
+                if _user32.OpenClipboard(None):
+                    try:
+                        _user32.EmptyClipboard()
+                        restored_clip = True
+                    finally:
+                        _user32.CloseClipboard()
+            _ = restored_clip
+
+    def close_window_graceful(
+        self,
+        hwnd: int,
+        window_info: Dict[str, Any],
+        *,
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]:
+        if os.name != "nt":
+            return {"ok": False, "error_code": "unsupported_os", "error": "仅支持 Windows 桌面。"}
+        if is_aborted():
+            return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+        ok = bool(_user32.PostMessageW(int(hwnd), _WM_CLOSE, 0, 0))
+        if not ok:
+            return {"ok": False, "error_code": "wm_close_failed", "error": "发送 WM_CLOSE 失败。"}
+        return {
+            "ok": True,
+            "method": "WM_CLOSE",
+            "hwnd": int(hwnd),
+            "title": window_info.get("title", ""),
+            "process_name": window_info.get("process_name", ""),
+        }
+
+
+# ── Pending Confirmation Token & Manager ─────────────────────────────────────────
+
+
+@dataclass
+class PendingConfirmation:
+    token: str
+    tool_name: str
+    fingerprint: str
+    summary: str
+    created_at: float
+    expires_at: float
+    meta: Dict[str, Any] = field(default_factory=dict)
+
+    def public_dict(self, now: Optional[float] = None) -> Dict[str, Any]:
+        cur = time.monotonic() if now is None else now
+        return {
+            "token": self.token,
+            "tool": self.tool_name,
+            "summary": self.summary,
+            "remaining_s": round(max(0.0, self.expires_at - cur), 1),
+            "meta": dict(self.meta),
+        }
+
+
+class DesktopActionManager:
+    """Thread-safe coordinator for desktop Computer Use tools and three-tier safety guardrails."""
+
+    def __init__(
+        self,
+        *,
+        config_path: Optional[Path] = None,
+        executor: Optional[DesktopExecutor] = None,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        confirmation_ttl_s: float = CONFIRMATION_TOKEN_TTL_S,
+        self_pid: Optional[int] = None,
+    ):
+        self.config_path = Path(config_path) if config_path is not None else None
+        self._executor: DesktopExecutor = executor if executor is not None else Win32DesktopExecutor()
+        self._on_event = on_event
+        self._confirmation_ttl_s = max(0.05, float(confirmation_ttl_s))
+        self._self_pid = self_pid
+
+        self._state_lock = threading.RLock()
+        self._exec_lock = threading.Lock()
+
+        self.desktop_control_enabled: bool = True
+        self.confirm_high_risk: bool = True
+
+        self._abort_flag = threading.Event()
+        self._abort_epoch: int = 0
+        self._emergency_stop_count: int = 0
+        self._last_emergency_stop_reason: str = ""
+        self._last_emergency_stop_at: Optional[float] = None
+        self._queued_actions: int = 0
+        self._running_tool: str = ""
+
+        self._pending_tokens: Dict[str, PendingConfirmation] = {}
+        self._audit_log: Deque[Dict[str, Any]] = deque(maxlen=MAX_AUDIT_LOG)
+        self._last_event: Optional[Dict[str, Any]] = None
+        self._stats: Dict[str, int] = {
+            "executed": 0,
+            "blocked": 0,
+            "pending_confirmations_issued": 0,
+            "confirmed_executions": 0,
+            "aborted": 0,
+            "errors": 0,
+        }
+        self._load()
+
+    def _load(self) -> None:
+        if self.config_path is None or not self.config_path.is_file():
+            return
+        try:
+            data = json.loads(self.config_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        if isinstance(data.get("desktop_control_enabled"), bool):
+            self.desktop_control_enabled = data["desktop_control_enabled"]
+        if isinstance(data.get("confirm_high_risk"), bool):
+            self.confirm_high_risk = data["confirm_high_risk"]
+
+    def _save(self) -> None:
+        if self.config_path is None:
+            return
+        payload = {
+            "desktop_control_enabled": bool(self.desktop_control_enabled),
+            "confirm_high_risk": bool(self.confirm_high_risk),
+            "version": DESKTOP_CONTROL_VERSION,
+        }
+        try:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.config_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(self.config_path)
+        except OSError:
+            pass
+
+    def _prune_expired_tokens_locked(self) -> None:
+        now = time.monotonic()
+        expired = [tok for tok, item in self._pending_tokens.items() if now >= item.expires_at]
+        for tok in expired:
+            self._pending_tokens.pop(tok, None)
+
+    def _record_event(
+        self,
+        *,
+        tool: str,
+        status: str,
+        summary: str,
+        risk_level: str = "low",
+        detail: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        evt = {
+            "id": uuid.uuid4().hex[:10],
+            "ts": round(time.time(), 3),
+            "tool": tool,
+            "status": status,  # executed | pending_confirmation | blocked | emergency_stopped | error
+            "risk_level": risk_level,
+            "summary": summary,
+            "detail": dict(detail or {}),
+        }
+        with self._state_lock:
+            self._audit_log.appendleft(evt)
+            self._last_event = evt
+            if status == "executed":
+                self._stats["executed"] += 1
+            elif status == "blocked":
+                self._stats["blocked"] += 1
+            elif status == "pending_confirmation":
+                self._stats["pending_confirmations_issued"] += 1
+            elif status == "emergency_stopped":
+                self._stats["aborted"] += 1
+            elif status == "error":
+                self._stats["errors"] += 1
+        if self._on_event is not None:
+            try:
+                self._on_event(evt)
+            except Exception:
+                pass
+        return evt
+
+    def update_settings(
+        self,
+        *,
+        desktop_control_enabled: Optional[bool] = None,
+        confirm_high_risk: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        with self._state_lock:
+            if desktop_control_enabled is not None:
+                if type(desktop_control_enabled) is not bool:
+                    raise ValueError("desktop_control_enabled 必须为布尔值。")
+                self.desktop_control_enabled = desktop_control_enabled
+                if not desktop_control_enabled:
+                    self._pending_tokens.clear()
+            if confirm_high_risk is not None:
+                if type(confirm_high_risk) is not bool:
+                    raise ValueError("confirm_high_risk 必须为布尔值。")
+                self.confirm_high_risk = confirm_high_risk
+            self._save()
+        return self.snapshot()
+
+    @property
+    def is_emergency_stopped(self) -> bool:
+        return self._abort_flag.is_set()
+
+    def clear_emergency_stop(self) -> None:
+        with self._state_lock:
+            self._abort_flag.clear()
+
+    def emergency_stop(self, reason: str = "manual_emergency_stop") -> Dict[str, Any]:
+        """Set abort flag, immediately clear all pending confirmation tokens, and abort queued actions."""
+        with self._state_lock:
+            self._abort_epoch += 1
+            epoch_now = self._abort_epoch
+            self._abort_flag.set()
+            cleared_tokens = len(self._pending_tokens)
+            self._pending_tokens.clear()
+            queued_snapshot = self._queued_actions
+            running_tool = self._running_tool
+            self._emergency_stop_count += 1
+            self._last_emergency_stop_reason = str(reason or "manual_emergency_stop")
+            self._last_emergency_stop_at = round(time.time(), 3)
+
+        summary = (
+            f"桌面快手急停触发（{reason}）：已清空 {cleared_tokens} 个待确认令牌"
+            + (f"，中止排队动作 {queued_snapshot} 项" if queued_snapshot else "")
+        )
+        self._record_event(
+            tool=running_tool or "emergency_stop",
+            status="emergency_stopped",
+            risk_level="high",
+            summary=summary,
+            detail={
+                "reason": reason,
+                "abort_epoch": epoch_now,
+                "cleared_tokens": cleared_tokens,
+                "aborted_queued_actions": queued_snapshot,
+            },
+        )
+        return {
+            "ok": True,
+            "emergency_stopped": True,
+            "reason": reason,
+            "abort_epoch": epoch_now,
+            "cleared_tokens": cleared_tokens,
+            "aborted_queued_actions": queued_snapshot,
+            "desktop_control": self.snapshot(),
+        }
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._state_lock:
+            self._prune_expired_tokens_locked()
+            now = time.monotonic()
+            pending = [p.public_dict(now) for p in self._pending_tokens.values()]
+            return {
+                "ready": True,
+                "version": DESKTOP_CONTROL_VERSION,
+                "desktop_control_enabled": bool(self.desktop_control_enabled),
+                "confirm_high_risk": bool(self.confirm_high_risk),
+                "abort_flag": bool(self._abort_flag.is_set()),
+                "abort_epoch": self._abort_epoch,
+                "emergency_stop_count": self._emergency_stop_count,
+                "last_emergency_stop_reason": self._last_emergency_stop_reason,
+                "last_emergency_stop_at": self._last_emergency_stop_at,
+                "queued_actions": self._queued_actions,
+                "running_tool": self._running_tool,
+                "pending_confirmations": pending,
+                "pending_confirmation_count": len(pending),
+                "tools": list(DESKTOP_TOOL_NAMES),
+                "last_event": dict(self._last_event) if self._last_event is not None else None,
+                "audit_log": list(self._audit_log),
+                "stats": dict(self._stats),
+            }
+
+    # ── High-Risk Confirmation Token Protocol ────────────────────────────────────
+
+    def _check_or_issue_confirmation(
+        self,
+        *,
+        tool_name: str,
+        fingerprint: str,
+        summary: str,
+        confirmed: bool,
+        confirmation_token: str,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Return None if approved to proceed; otherwise return a confirmation/rejection payload."""
+        with self._state_lock:
+            if not self.confirm_high_risk:
+                return None
+            self._prune_expired_tokens_locked()
+            tok = (confirmation_token or "").strip()
+
+            if confirmed:
+                if not tok:
+                    self._record_event(
+                        tool=tool_name,
+                        status="blocked",
+                        risk_level="high",
+                        summary=f"高风险动作缺少确认令牌，已拦截：{summary}",
+                        detail={"error_code": "missing_confirmation_token"},
+                    )
+                    return {
+                        "ok": False,
+                        "blocked": True,
+                        "requires_confirmation": True,
+                        "error_code": "missing_confirmation_token",
+                        "error": "高风险动作必须携带有效的 confirmation_token；请先发起请求获取令牌并向用户口头确认。",
+                    }
+                pending = self._pending_tokens.get(tok)
+                if pending is None:
+                    self._record_event(
+                        tool=tool_name,
+                        status="blocked",
+                        risk_level="high",
+                        summary=f"确认令牌无效、已过期或已被急停清空：{summary}",
+                        detail={"error_code": "invalid_or_expired_token"},
+                    )
+                    return {
+                        "ok": False,
+                        "blocked": True,
+                        "requires_confirmation": True,
+                        "error_code": "invalid_or_expired_token",
+                        "error": "确认令牌无效、已过期或已被急停清空，请重新发起确认后再执行。",
+                    }
+                if pending.tool_name != tool_name or pending.fingerprint != fingerprint:
+                    self._record_event(
+                        tool=tool_name,
+                        status="blocked",
+                        risk_level="high",
+                        summary=f"确认令牌与目标操作不匹配，已拦截：{summary}",
+                        detail={"error_code": "token_mismatch"},
+                    )
+                    return {
+                        "ok": False,
+                        "blocked": True,
+                        "requires_confirmation": True,
+                        "error_code": "token_mismatch",
+                        "error": "确认令牌与当前操作参数不匹配，请重新向用户口头确认。",
+                    }
+                # Single-use consumption
+                self._pending_tokens.pop(tok, None)
+                self._stats["confirmed_executions"] += 1
+                return None
+
+            # Issue a fresh 30s TTL confirmation token
+            now = time.monotonic()
+            new_token = f"dc_{uuid.uuid4().hex[:12]}"
+            self._pending_tokens[new_token] = PendingConfirmation(
+                token=new_token,
+                tool_name=tool_name,
+                fingerprint=fingerprint,
+                summary=summary,
+                created_at=now,
+                expires_at=now + self._confirmation_ttl_s,
+                meta=dict(meta or {}),
+            )
+
+        self._record_event(
+            tool=tool_name,
+            status="pending_confirmation",
+            risk_level="high",
+            summary=f"等待用户口头确认：{summary}",
+            detail={"confirmation_token": new_token, "expires_in_s": int(self._confirmation_ttl_s), **(meta or {})},
+        )
+        return {
+            "ok": False,
+            "requires_confirmation": True,
+            "confirmation_token": new_token,
+            "expires_in_s": int(self._confirmation_ttl_s),
+            "tool": tool_name,
+            "risk_level": "high",
+            "action_summary": summary,
+            "message": (
+                f"该操作属于高风险动作（{summary}），请先用简短口语向用户确认是否执行；"
+                "得到用户明确同意后，再携带 confirmed=True 与 confirmation_token 调用执行。"
+            ),
+        }
+
+    # ── Serialized Execution Wrapper (with Master Switch & Emergency Stop Guard) ─
+
+    def _run_guarded(
+        self,
+        tool_name: str,
+        risk_level: str,
+        fn: Callable[[Callable[[], bool]], Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        with self._state_lock:
+            if not self.desktop_control_enabled:
+                self._record_event(
+                    tool=tool_name,
+                    status="blocked",
+                    risk_level=risk_level,
+                    summary=f"总开关已关闭，已拦截 {tool_name}",
+                    detail={"error_code": "desktop_control_disabled"},
+                )
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "error_code": "desktop_control_disabled",
+                    "error": "桌面快手操控总开关已关闭（desktop_control_disabled），已拦截本次桌面操作。",
+                }
+            my_epoch = self._abort_epoch
+            self._queued_actions += 1
+
+        try:
+            with self._exec_lock:
+                with self._state_lock:
+                    if not self.desktop_control_enabled:
+                        self._record_event(
+                            tool=tool_name,
+                            status="blocked",
+                            risk_level=risk_level,
+                            summary=f"排队期间总开关关闭，已拦截 {tool_name}",
+                            detail={"error_code": "desktop_control_disabled"},
+                        )
+                        return {
+                            "ok": False,
+                            "blocked": True,
+                            "error_code": "desktop_control_disabled",
+                            "error": "桌面快手操控总开关已关闭（desktop_control_disabled）。",
+                        }
+                    if my_epoch != self._abort_epoch:
+                        self._record_event(
+                            tool=tool_name,
+                            status="emergency_stopped",
+                            risk_level=risk_level,
+                            summary=f"排队动作已因急停中止：{tool_name}",
+                            detail={"error_code": "emergency_stopped", "queued_epoch": my_epoch, "current_epoch": self._abort_epoch},
+                        )
+                        return {
+                            "ok": False,
+                            "aborted": True,
+                            "error_code": "emergency_stopped",
+                            "error": "动作在排队期间已被急停中止。",
+                        }
+                    # Fresh post-stop user-initiated action clears the previous abort latch
+                    self._abort_flag.clear()
+                    self._running_tool = tool_name
+
+                def _is_aborted() -> bool:
+                    with self._state_lock:
+                        return (my_epoch != self._abort_epoch) or (not self.desktop_control_enabled)
+
+                try:
+                    return fn(_is_aborted)
+                finally:
+                    with self._state_lock:
+                        if self._running_tool == tool_name:
+                            self._running_tool = ""
+        finally:
+            with self._state_lock:
+                self._queued_actions = max(0, self._queued_actions - 1)
+
+    # ── Six Desktop Fast-Hand Tool Implementations ───────────────────────────────
+
+    def desktop_open_app(self, app_name: str) -> Dict[str, Any]:
+        clean = str(app_name or "").strip()
+
+        def _exec(is_aborted: Callable[[], bool]) -> Dict[str, Any]:
+            dangerous, reason = is_dangerous_app_request(clean)
+            if dangerous:
+                self._record_event(
+                    tool="desktop_open_app",
+                    status="blocked",
+                    risk_level="high",
+                    summary=f"已拒绝危险命令：{clean[:60]}",
+                    detail={"error_code": "dangerous_command_blocked", "reason": reason},
+                )
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "error_code": "dangerous_command_blocked",
+                    "error": reason,
+                }
+            res = self._executor.open_app(clean, is_aborted=is_aborted)
+            if res.get("ok"):
+                disp = str(res.get("app_name") or clean)
+                self._record_event(
+                    tool="desktop_open_app",
+                    status="executed",
+                    risk_level="low",
+                    summary=f"已打开应用：{disp}",
+                    detail={"app_name": disp, "source": res.get("source", "")},
+                )
+            elif res.get("aborted"):
+                self._record_event(
+                    tool="desktop_open_app",
+                    status="emergency_stopped",
+                    risk_level="low",
+                    summary=f"打开应用已急停中止：{clean}",
+                )
+            else:
+                self._record_event(
+                    tool="desktop_open_app",
+                    status="error",
+                    risk_level="low",
+                    summary=f"打开应用失败：{clean}（{res.get('error', '')}）",
+                    detail={"error_code": res.get("error_code", "open_failed")},
+                )
+            return res
+
+        return self._run_guarded("desktop_open_app", "low", _exec)
+
+    def desktop_list_windows(self, filter_text: str = "") -> Dict[str, Any]:
+        ft = str(filter_text or "").strip()
+
+        def _exec(is_aborted: Callable[[], bool]) -> Dict[str, Any]:
+            if is_aborted():
+                return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+            raw_wins = self._executor.list_windows(ft) or []
+            filtered: List[Dict[str, Any]] = []
+            ft_l = ft.lower()
+            for w in raw_wins:
+                if not isinstance(w, dict):
+                    continue
+                if is_protected_shell_window(w):
+                    continue
+                title = str(w.get("title") or "").strip()
+                proc = str(w.get("process_name") or "").strip()
+                if ft_l and ft_l not in title.lower() and ft_l not in proc.lower():
+                    continue
+                filtered.append(
+                    {
+                        "hwnd": int(w.get("hwnd") or 0),
+                        "title": title,
+                        "process_name": proc,
+                        "minimized": bool(w.get("minimized", False)),
+                    }
+                )
+                if len(filtered) >= MAX_LIST_WINDOWS:
+                    break
+            self._record_event(
+                tool="desktop_list_windows",
+                status="executed",
+                risk_level="low",
+                summary=f"已列出 {len(filtered)} 个可见窗口" + (f"（筛选：{ft}）" if ft else ""),
+                detail={"count": len(filtered), "filter_text": ft},
+            )
+            return {"ok": True, "read_only": True, "count": len(filtered), "windows": filtered}
+
+        return self._run_guarded("desktop_list_windows", "low", _exec)
+
+    def desktop_focus_window(self, query: str) -> Dict[str, Any]:
+        q = str(query or "").strip()
+
+        def _exec(is_aborted: Callable[[], bool]) -> Dict[str, Any]:
+            if not q:
+                return {"ok": False, "error_code": "empty_query", "error": "窗口名称不能为空。"}
+            all_wins = self._executor.list_windows("") or []
+            # First check if query specifically matches a protected shell window only
+            matched = find_best_matching_window(all_wins, q, skip_shell=True)
+            if matched is None:
+                shell_match = find_best_matching_window(all_wins, q, skip_shell=False)
+                if shell_match is not None and is_protected_shell_window(shell_match):
+                    self._record_event(
+                        tool="desktop_focus_window",
+                        status="blocked",
+                        risk_level="low",
+                        summary=f"已保护系统桌面/任务栏窗口，拒绝切窗：{q}",
+                        detail={"error_code": "protected_window"},
+                    )
+                    return {
+                        "ok": False,
+                        "blocked": True,
+                        "error_code": "protected_window",
+                        "error": "受保护的桌面或任务栏系统窗口不允许切窗接管。",
+                    }
+                self._record_event(
+                    tool="desktop_focus_window",
+                    status="error",
+                    risk_level="low",
+                    summary=f"未找到匹配窗口：{q}",
+                    detail={"error_code": "window_not_found"},
+                )
+                return {"ok": False, "error_code": "window_not_found", "error": f"未找到标题或进程匹配「{q}」的可见窗口。"}
+
+            res = self._executor.focus_window(int(matched["hwnd"]), matched, is_aborted=is_aborted)
+            if res.get("ok"):
+                self._record_event(
+                    tool="desktop_focus_window",
+                    status="executed",
+                    risk_level="low",
+                    summary=f"已切换窗口：{matched.get('title', q)}",
+                    detail={"hwnd": matched.get("hwnd"), "title": matched.get("title"), "process_name": matched.get("process_name")},
+                )
+            elif res.get("aborted"):
+                self._record_event(
+                    tool="desktop_focus_window",
+                    status="emergency_stopped",
+                    risk_level="low",
+                    summary=f"切换窗口已急停中止：{q}",
+                )
+            else:
+                self._record_event(
+                    tool="desktop_focus_window",
+                    status="error",
+                    risk_level="low",
+                    summary=f"切换窗口失败：{q}",
+                    detail={"error": res.get("error", "")},
+                )
+            return res
+
+        return self._run_guarded("desktop_focus_window", "low", _exec)
+
+    def desktop_window_action(self, action: str, query: str = "") -> Dict[str, Any]:
+        raw_action = str(action or "").strip()
+        q = str(query or "").strip()
+
+        def _exec(is_aborted: Callable[[], bool]) -> Dict[str, Any]:
+            if is_aborted():
+                return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+
+            canon_action = normalize_window_action(raw_action)
+            if canon_action is None:
+                supported = ", ".join(WINDOW_ACTIONS)
+                self._record_event(
+                    tool="desktop_window_action",
+                    status="error",
+                    risk_level="low",
+                    summary=f"无效窗口动作：{raw_action}",
+                    detail={"error_code": "invalid_window_action"},
+                )
+                return {
+                    "ok": False,
+                    "error_code": "invalid_window_action",
+                    "error": f"不支持的窗口动作「{raw_action}」，可选：{supported}",
+                }
+
+            action_label = _WINDOW_ACTION_LABELS.get(canon_action, canon_action)
+
+            if canon_action == "show_desktop":
+                all_wins = self._executor.list_windows("") or []
+                minimized_wins: List[Dict[str, Any]] = []
+                skipped_protected = 0
+                already_minimized = 0
+                for w in all_wins:
+                    if not isinstance(w, dict):
+                        continue
+                    prot, _ = is_protected_window_action_target(w, self_pid=self._self_pid)
+                    if prot:
+                        skipped_protected += 1
+                        continue
+                    if w.get("minimized"):
+                        already_minimized += 1
+                        continue
+                    if is_aborted():
+                        self._record_event(
+                            tool="desktop_window_action",
+                            status="emergency_stopped",
+                            risk_level="low",
+                            summary="显示桌面动作已急停中止",
+                        )
+                        return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+                    r_min = self._executor.window_action("minimize", int(w.get("hwnd") or 0), w, is_aborted=is_aborted)
+                    if r_min.get("aborted"):
+                        self._record_event(
+                            tool="desktop_window_action",
+                            status="emergency_stopped",
+                            risk_level="low",
+                            summary="显示桌面动作已急停中止",
+                        )
+                        return r_min
+                    if r_min.get("ok"):
+                        minimized_wins.append(
+                            {
+                                "hwnd": int(w.get("hwnd") or 0),
+                                "title": str(w.get("title") or ""),
+                                "process_name": str(w.get("process_name") or ""),
+                                "method": r_min.get("method", "SW_MINIMIZE"),
+                                "fallback_used": bool(r_min.get("fallback_used", False)),
+                            }
+                        )
+                self._record_event(
+                    tool="desktop_window_action",
+                    status="executed",
+                    risk_level="low",
+                    summary=f"已显示桌面：最小化 {len(minimized_wins)} 个业务窗口（已保留 parasite）",
+                    detail={
+                        "action": "show_desktop",
+                        "minimized_count": len(minimized_wins),
+                        "already_minimized_count": already_minimized,
+                        "skipped_protected_count": skipped_protected,
+                    },
+                )
+                return {
+                    "ok": True,
+                    "action": "show_desktop",
+                    "action_label": action_label,
+                    "minimized_count": len(minimized_wins),
+                    "already_minimized_count": already_minimized,
+                    "skipped_protected_count": skipped_protected,
+                    "parasite_preserved": True,
+                    "windows": minimized_wins,
+                }
+
+            all_wins = self._executor.list_windows("") or []
+            auto_selected = False
+            matched: Optional[Dict[str, Any]] = None
+
+            if q:
+                q_l = q.lower()
+                if q_l in (
+                    "parasite",
+                    "orca voice companion",
+                    "progman",
+                    "workerw",
+                    "shell_traywnd",
+                    "shell_secondarytraywnd",
+                    "program manager",
+                    "任务栏",
+                    "桌面",
+                    "desktop",
+                ):
+                    self._record_event(
+                        tool="desktop_window_action",
+                        status="blocked",
+                        risk_level="low",
+                        summary=f"已保护自身/系统壳窗口，拒绝{action_label}：{q}",
+                        detail={"action": canon_action, "error_code": "protected_window"},
+                    )
+                    return {
+                        "ok": False,
+                        "blocked": True,
+                        "error_code": "protected_window",
+                        "error": f"禁止对 parasite 自身或系统桌面壳执行{action_label}：{q}",
+                    }
+
+                eligible = [
+                    w for w in all_wins
+                    if isinstance(w, dict) and not is_protected_window_action_target(w, self_pid=self._self_pid)[0]
+                ]
+                matched = find_best_matching_window(eligible, q, skip_shell=False)
+                if matched is None:
+                    any_match = find_best_matching_window(all_wins, q, skip_shell=False)
+                    if any_match is not None:
+                        prot, prot_reason = is_protected_window_action_target(any_match, self_pid=self._self_pid)
+                        if prot:
+                            self._record_event(
+                                tool="desktop_window_action",
+                                status="blocked",
+                                risk_level="low",
+                                summary=f"自保护拦截窗口操控（{action_label}）：{any_match.get('title') or q}",
+                                detail={"action": canon_action, "error_code": "protected_window", "reason": prot_reason},
+                            )
+                            return {
+                                "ok": False,
+                                "blocked": True,
+                                "error_code": "protected_window",
+                                "error": prot_reason,
+                            }
+                    self._record_event(
+                        tool="desktop_window_action",
+                        status="error",
+                        risk_level="low",
+                        summary=f"未找到待{action_label}的窗口：{q}",
+                        detail={"action": canon_action, "error_code": "window_not_found"},
+                    )
+                    return {
+                        "ok": False,
+                        "error_code": "window_not_found",
+                        "error": f"未找到标题或进程匹配「{q}」的可见窗口。",
+                    }
+            else:
+                auto_selected = True
+                candidates = [
+                    w for w in all_wins
+                    if isinstance(w, dict) and not is_protected_window_action_target(w, self_pid=self._self_pid)[0]
+                ]
+                if not candidates:
+                    self._record_event(
+                        tool="desktop_window_action",
+                        status="error",
+                        risk_level="low",
+                        summary=f"未找到可{action_label}的可见业务窗口",
+                        detail={"action": canon_action, "error_code": "window_not_found"},
+                    )
+                    return {
+                        "ok": False,
+                        "error_code": "window_not_found",
+                        "error": "当前没有可操作的非 parasite 可见业务窗口。",
+                    }
+                if canon_action == "restore":
+                    matched = next((w for w in candidates if w.get("maximized") or w.get("minimized")), candidates[0])
+                else:
+                    matched = next((w for w in candidates if not w.get("minimized")), candidates[0])
+
+            prot, prot_reason = is_protected_window_action_target(matched, self_pid=self._self_pid)
+            if prot:
+                self._record_event(
+                    tool="desktop_window_action",
+                    status="blocked",
+                    risk_level="low",
+                    summary=f"自保护拦截窗口操控（{action_label}）：{matched.get('title') or q}",
+                    detail={"action": canon_action, "error_code": "protected_window", "reason": prot_reason},
+                )
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "error_code": "protected_window",
+                    "error": prot_reason,
+                }
+
+            res = self._executor.window_action(canon_action, int(matched["hwnd"]), matched, is_aborted=is_aborted)
+            if res.get("ok"):
+                win_title = str(matched.get("title") or q)
+                out = {
+                    **res,
+                    "action": canon_action,
+                    "action_label": action_label,
+                    "auto_selected_by_z_order": auto_selected,
+                }
+                self._record_event(
+                    tool="desktop_window_action",
+                    status="executed",
+                    risk_level="low",
+                    summary=f"已{action_label}窗口：{win_title}",
+                    detail={
+                        "action": canon_action,
+                        "hwnd": matched.get("hwnd"),
+                        "title": win_title,
+                        "process_name": matched.get("process_name"),
+                        "auto_selected_by_z_order": auto_selected,
+                        "method": res.get("method", ""),
+                        "fallback_used": bool(res.get("fallback_used", False)),
+                    },
+                )
+                return out
+            if res.get("aborted"):
+                self._record_event(
+                    tool="desktop_window_action",
+                    status="emergency_stopped",
+                    risk_level="low",
+                    summary=f"{action_label}窗口已急停中止：{matched.get('title') or q}",
+                )
+                return res
+            self._record_event(
+                tool="desktop_window_action",
+                status="error",
+                risk_level="low",
+                summary=f"{action_label}窗口失败：{matched.get('title') or q}",
+                detail={"action": canon_action, "error": res.get("error", "")},
+            )
+            return res
+
+        return self._run_guarded("desktop_window_action", "low", _exec)
+
+    def desktop_web_search(self, query: str, engine: str = "google") -> Dict[str, Any]:
+        q = str(query or "").strip()
+        eng = str(engine or "google").strip()
+
+        def _exec(is_aborted: Callable[[], bool]) -> Dict[str, Any]:
+            try:
+                canon_eng, eng_label, url = build_search_url(q, eng)
+            except ValueError as exc:
+                self._record_event(
+                    tool="desktop_web_search",
+                    status="error",
+                    risk_level="low",
+                    summary=f"搜索参数无效：{exc}",
+                )
+                return {"ok": False, "error_code": "invalid_search_params", "error": str(exc)}
+
+            res = self._executor.open_url(url, is_aborted=is_aborted)
+            if res.get("ok"):
+                self._record_event(
+                    tool="desktop_web_search",
+                    status="executed",
+                    risk_level="low",
+                    summary=f"已在 {eng_label} 搜索：{q[:40]}",
+                    detail={"engine": canon_eng, "query": q[:120], "url": url},
+                )
+                return {"ok": True, "engine": canon_eng, "engine_label": eng_label, "query": q, "url": url}
+            if res.get("aborted"):
+                self._record_event(
+                    tool="desktop_web_search",
+                    status="emergency_stopped",
+                    risk_level="low",
+                    summary=f"网页搜索已急停中止：{q[:40]}",
+                )
+                return res
+            self._record_event(
+                tool="desktop_web_search",
+                status="error",
+                risk_level="low",
+                summary=f"打开网页搜索失败：{res.get('error', '')}",
+            )
+            return res
+
+        return self._run_guarded("desktop_web_search", "low", _exec)
+
+    def desktop_type_text(
+        self,
+        text: str,
+        target_window: str = "",
+        press_enter: bool = False,
+        confirmed: bool = False,
+        confirmation_token: str = "",
+    ) -> Dict[str, Any]:
+        raw_text = "" if text is None else str(text)
+        target_q = str(target_window or "").strip()
+        do_enter = bool(press_enter)
+        risk_level = "high" if do_enter else "low"
+
+        def _exec(is_aborted: Callable[[], bool]) -> Dict[str, Any]:
+            if not raw_text:
+                return {"ok": False, "error_code": "empty_text", "error": "输入文本不能为空。"}
+            if len(raw_text) > MAX_TYPE_TEXT_CHARS:
+                return {
+                    "ok": False,
+                    "error_code": "text_too_long",
+                    "error": f"输入文本超过最大长度限制（{MAX_TYPE_TEXT_CHARS} 字符）。",
+                }
+
+            matched_win: Optional[Dict[str, Any]] = None
+            if target_q:
+                all_wins = self._executor.list_windows("") or []
+                matched_win = find_best_matching_window(all_wins, target_q, skip_shell=True)
+                if matched_win is None:
+                    self._record_event(
+                        tool="desktop_type_text",
+                        status="error",
+                        risk_level=risk_level,
+                        summary=f"输入失败，未找到目标窗口：{target_q}",
+                    )
+                    return {"ok": False, "error_code": "window_not_found", "error": f"未找到目标窗口「{target_q}」。"}
+
+            if do_enter:
+                tgt_desc = matched_win.get("title", target_q) if matched_win else "当前活动窗口"
+                preview = raw_text[:40] + ("…" if len(raw_text) > 40 else "")
+                fp = json.dumps({"text": raw_text, "target": target_q.lower(), "press_enter": True}, ensure_ascii=False, sort_keys=True)
+                gate = self._check_or_issue_confirmation(
+                    tool_name="desktop_type_text",
+                    fingerprint=fp,
+                    summary=f"向「{tgt_desc}」输入并回车发送：「{preview}」",
+                    confirmed=bool(confirmed),
+                    confirmation_token=str(confirmation_token or ""),
+                    meta={"target_window": tgt_desc, "press_enter": True, "chars": len(raw_text)},
+                )
+                if gate is not None:
+                    return gate
+
+            res = self._executor.type_text(
+                raw_text,
+                press_enter=do_enter,
+                target_window=matched_win,
+                is_aborted=is_aborted,
+            )
+            if res.get("ok"):
+                tgt_desc = matched_win.get("title", "") if matched_win else "当前窗口"
+                self._record_event(
+                    tool="desktop_type_text",
+                    status="executed",
+                    risk_level=risk_level,
+                    summary=f"已向「{tgt_desc}」输入 {len(raw_text)} 字" + ("并回车" if do_enter else ""),
+                    detail={"target_window": tgt_desc, "chars": len(raw_text), "press_enter": do_enter},
+                )
+            elif res.get("aborted"):
+                self._record_event(
+                    tool="desktop_type_text",
+                    status="emergency_stopped",
+                    risk_level=risk_level,
+                    summary="输入文本动作已急停中止",
+                )
+            else:
+                self._record_event(
+                    tool="desktop_type_text",
+                    status="error",
+                    risk_level=risk_level,
+                    summary=f"输入文本失败：{res.get('error', '')}",
+                )
+            return res
+
+        return self._run_guarded("desktop_type_text", risk_level, _exec)
+
+    def desktop_close_window(
+        self,
+        query: str,
+        confirmed: bool = False,
+        confirmation_token: str = "",
+    ) -> Dict[str, Any]:
+        q = str(query or "").strip()
+
+        def _exec(is_aborted: Callable[[], bool]) -> Dict[str, Any]:
+            if not q:
+                return {"ok": False, "error_code": "empty_query", "error": "要关闭的窗口名称不能为空。"}
+
+            # Fast pre-check for explicitly protected names or critical system processes even if not listed
+            q_l = q.lower()
+            q_exe = q_l if q_l.endswith(".exe") else f"{q_l}.exe"
+            if (
+                q_l in ("parasite", "orca", "explorer", "explorer.exe", "program manager", "任务栏", "桌面", "desktop")
+                or q_l in PROTECTED_CLOSE_PROCESSES
+                or q_exe in PROTECTED_CLOSE_PROCESSES
+            ):
+                self._record_event(
+                    tool="desktop_close_window",
+                    status="blocked",
+                    risk_level="high",
+                    summary=f"受保护核心窗口禁止关闭：{q}",
+                    detail={"error_code": "protected_window"},
+                )
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "error_code": "protected_window",
+                    "error": f"禁止关闭受保护窗口或系统核心进程：{q}",
+                }
+
+            all_wins = self._executor.list_windows("") or []
+            matched = find_best_matching_window(all_wins, q, skip_shell=False)
+            if matched is None:
+                self._record_event(
+                    tool="desktop_close_window",
+                    status="error",
+                    risk_level="high",
+                    summary=f"未找到待关闭窗口：{q}",
+                    detail={"error_code": "window_not_found"},
+                )
+                return {"ok": False, "error_code": "window_not_found", "error": f"未找到匹配「{q}」的可见窗口。"}
+
+            protected, prot_reason = is_protected_close_window(matched, self_pid=self._self_pid)
+            if protected:
+                self._record_event(
+                    tool="desktop_close_window",
+                    status="blocked",
+                    risk_level="high",
+                    summary=f"自保护拦截关窗：{matched.get('title') or matched.get('process_name')}",
+                    detail={"error_code": "protected_window", "reason": prot_reason},
+                )
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "error_code": "protected_window",
+                    "error": prot_reason,
+                }
+
+            win_title = str(matched.get("title") or q)
+            win_hwnd = int(matched.get("hwnd") or 0)
+            fp = json.dumps({"hwnd": win_hwnd, "title": win_title.lower()}, ensure_ascii=False, sort_keys=True)
+            gate = self._check_or_issue_confirmation(
+                tool_name="desktop_close_window",
+                fingerprint=fp,
+                summary=f"优雅关闭窗口「{win_title}」",
+                confirmed=bool(confirmed),
+                confirmation_token=str(confirmation_token or ""),
+                meta={"hwnd": win_hwnd, "title": win_title, "process_name": matched.get("process_name", "")},
+            )
+            if gate is not None:
+                return gate
+
+            res = self._executor.close_window_graceful(win_hwnd, matched, is_aborted=is_aborted)
+            if res.get("ok"):
+                self._record_event(
+                    tool="desktop_close_window",
+                    status="executed",
+                    risk_level="high",
+                    summary=f"已优雅关闭窗口（WM_CLOSE）：{win_title}",
+                    detail={"hwnd": win_hwnd, "title": win_title, "method": res.get("method", "WM_CLOSE")},
+                )
+            elif res.get("aborted"):
+                self._record_event(
+                    tool="desktop_close_window",
+                    status="emergency_stopped",
+                    risk_level="high",
+                    summary=f"关闭窗口已急停中止：{win_title}",
+                )
+            else:
+                self._record_event(
+                    tool="desktop_close_window",
+                    status="error",
+                    risk_level="high",
+                    summary=f"关闭窗口失败：{win_title}",
+                    detail={"error": res.get("error", "")},
+                )
+            return res
+
+        return self._run_guarded("desktop_close_window", "high", _exec)
+
+    # ── Unified Tool Dispatcher for Gemini Live ──────────────────────────────────
+
+    def handle_tool_call(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        params = args if isinstance(args, dict) else {}
+        if name == "desktop_open_app":
+            return self.desktop_open_app(str(params.get("app_name") or ""))
+        if name == "desktop_list_windows":
+            return self.desktop_list_windows(str(params.get("filter_text") or ""))
+        if name == "desktop_focus_window":
+            return self.desktop_focus_window(str(params.get("query") or ""))
+        if name == "desktop_window_action":
+            return self.desktop_window_action(
+                str(params.get("action") or ""),
+                str(params.get("query") or ""),
+            )
+        if name == "desktop_web_search":
+            return self.desktop_web_search(
+                str(params.get("query") or ""),
+                str(params.get("engine") or "google"),
+            )
+        if name == "desktop_type_text":
+            return self.desktop_type_text(
+                str(params.get("text") or ""),
+                target_window=str(params.get("target_window") or ""),
+                press_enter=bool(params.get("press_enter", False)),
+                confirmed=bool(params.get("confirmed", False)),
+                confirmation_token=str(params.get("confirmation_token") or ""),
+            )
+        if name == "desktop_close_window":
+            return self.desktop_close_window(
+                str(params.get("query") or ""),
+                confirmed=bool(params.get("confirmed", False)),
+                confirmation_token=str(params.get("confirmation_token") or ""),
+            )
+        return {"ok": False, "error_code": "unknown_desktop_tool", "error": f"未知桌面工具：{name}"}

@@ -1,0 +1,296 @@
+<p align="center">
+  <img src="web/assets/parasite-icon.png" alt="parasite icon" width="112" height="112" />
+</p>
+
+<h1 align="center">parasite · Orca Voice Companion UI</h1>
+
+<p align="center">
+  <strong>本地 CPU 语音识别 · 三层双脑实时编排 · 极简原生桌面语音伴侣</strong>
+</p>
+
+<p align="center">
+  <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011%20%7C%20WebView2-0ea5e9?style=flat-square" />
+  <img alt="Python" src="https://img.shields.io/badge/Python-3.12%2B-3b82f6?style=flat-square" />
+  <img alt="Local Speech" src="https://img.shields.io/badge/ASR%20%2B%20VAD%20%2B%20Turn-CPU%200%20VRAM-10b981?style=flat-square" />
+  <img alt="License" src="https://img.shields.io/badge/License-MIT-a78bfa?style=flat-square" />
+</p>
+
+---
+
+**parasite** 是一个面向 [Orca](https://onorca.dev) 与通用 LLM 对话后端设计的轻量级 Windows 原生语音伴侣前端。它在本地 CPU 零显存运行完整的 **Silero VAD + Qwen3-ASR-0.6B + Smart Turn v3.2** 语音理解链路，搭配 **Breeze TTS 2** 实时流式语音合成，并通过**三层双脑架构**将「毫秒级快脑闲聊」与「后台慢脑 Orca Agent 并行执行」无缝融合在一颗极简白脸黑眼桌面悬浮球中。
+
+## 界面预览
+
+> 以下全部截图均由无头 Edge 在 `--offline-breeze --fake-mic` 隔离演示模式下实时渲染采集，不包含任何真实用户会话数据。
+
+### 1. 宽屏指挥台（1180 × 720 · 深色 / 浅色双主题自适应）
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/command-center-1180x720.png" alt="Wide Command Center Dark 1180x720" />
+      <br /><sub>黑夜模式 · 白脸黑眼 / 暖香槟金 Japlos 环</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/command-center-light-1180x720.png" alt="Wide Command Center Light 1180x720" />
+      <br /><sub>白天模式 · 纯黑圆球白眼 / 深暖铜 Japlos 环</sub>
+    </td>
+  </tr>
+</table>
+
+### 2. 紧凑桌面浮窗（460 × 720）与纯圆白脸黑眼流量球
+
+<table>
+  <tr>
+    <td align="center" width="60%">
+      <img src="docs/images/compact-float-460x720.png" alt="Compact Float 460x720" width="360" />
+      <br /><sub>紧凑桌面浮窗（460 × 720）</sub>
+    </td>
+    <td align="center" width="40%">
+      <img src="docs/images/mini-orb-white-face.png" alt="White-Face Black-Eye Mini Orb" width="260" />
+      <br /><sub>62px 纯圆透明流量球 + 自适应内向气泡</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 核心亮点
+
+- **并列双语音引擎一键切换（本地双脑模式 ↔ Gemini Live 全双工）**：默认使用**本地双脑模式**（CPU ASR + Breeze TTS + 三层双脑），可在设置抽屉第 2 页顶部液态墨滴滑块一键切换为 **Gemini Live 全双工**（基于 `aiohttp` WebSocket 直连 `BidiGenerateContent`）：16kHz PCM ~100ms 块实时直推、24kHz PCM 零转码直通播放与电平驱动（不占 Breeze 显存、不占本地 ASR CPU）、实时双语字幕与毫秒级打断清空，并原生集成 **11 项原生工具（按需看屏 `look_at_screen` + 7 项桌面快手工具 + 3 项后台 Orca 慢脑工具）**。
+- **v34 通用窗口操控与中文软件别名（`desktop_window_action`）**：
+  - **7 种低风险窗口动作一键直达**：`minimize`（最小化，优先 `ShowWindow(SW_MINIMIZE)`，兼容 QQ 音乐等自绘/Chromium 窗口自动回退 `PostMessageW(WM_SYSCOMMAND, SC_MINIMIZE)`）、`maximize`（最大化）、`restore`（还原）、`snap_left`（左半屏）、`snap_right`（右半屏）、`center`（屏幕居中）与 `show_desktop`（逐一最小化所有业务窗口并保留 parasite 自身可用）。
+  - **多屏高 DPI 精准排版与自保护**：`snap_left`/`snap_right`/`center` 通过 `MonitorFromWindow` + `GetMonitorInfoW` 获取目标显示器真实工作区 `rcWork`，最大化窗口先 `SW_RESTORE` 再 `SetWindowPos`，多屏高 DPI 绝不越界；`query` 留空时按 Z-order 自动定位最靠前的可见非 parasite 业务窗口，严禁误操作 parasite 自身及 `Progman`/`WorkerW`/`Shell_TrayWnd` 等系统桌面壳。
+  - **中文常用应用安全别名扩充**：补齐 `QQ音乐`/`qqmusic`、`网易云音乐`/`cloudmusic`、`B站`/`bilibili`、`WPS`、`Steam`、`Discord`、`Telegram`、`Spotify`、`Typora`、`Cursor` 等安全别名，结合开始菜单 `.lnk` 与 App Paths 注册表查找，实现打开与窗口操控一次命中。
+- **v33 屏幕视觉（按需看屏 + 可选持续盯屏）与长会话压缩续命**：基于纯 `ctypes` Win32 + `Pillow` 内存流转（`screen_frames.py`，独立配置持久化在 `%LOCALAPPDATA%\Orca Voice Companion\screen-vision.json`，**所有截帧仅在内存中流转，绝不落盘、绝不写入日志**）：
+  - **按需看屏（`look_at_screen`，默认开启）**：仅当用户明确提到屏幕、报错、界面、窗口或说「你看」时由模型按需触发（闲聊严禁调用）；通过 `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` 适配高 DPI 与多显示器（`all_screens=True`），并在 Z-order 中自动跳过 parasite 自身窗口选取下方最近业务窗口；严格保证先推 `realtimeInput.video` 帧再回 `toolResponse`，小字看不清如实明说不猜测。
+  - **隐私保护与可选持续盯屏（默认关闭）**：预置敏感窗口黑名单（`1Password` / `Bitwarden` / `KeePass` / `InPrivate` / `无痕` 等，可自定义配置），命中即拦截返回 `blocked_sensitive_window`；开启持续盯屏后每 `0.8s` 执行 `64×36` 灰度 MD5/差分去重，仅画面变化时推帧，顶栏与 62px 悬浮球同步显示醒目脉冲隐私指示灯支持一键关停，关闭、Live 断开或切回本地双脑模式时后台线程立即干净退出。
+  - **长会话压缩与断线续命**：`BidiGenerateContent` setup 默认启用 `contextWindowCompression`（滑动窗口 `slidingWindow`）与 `sessionResumption`，自动保存服务端 `sessionResumptionUpdate` 的 `newHandle`；收到 `goAway` 或意外断线时自动携带 handle 无缝重连，并通过回调将后台 Orca 活跃任务摘要补发给模型防止失忆，同时优雅处理 120 秒空闲断线。
+  - **免费层数据用途提示**：Google Gemini API 免费层数据可能被 Google 用于改进服务；处理隐私或商业敏感信息时建议关闭看屏总开关或切换至付费 API 层。
+- **v32 桌面快手操控（Computer Use）与三级安全护栏**：仅基于 Python 标准库（`ctypes` / Win32 API / `webbrowser` / `urllib.parse` / `winreg`，零新增第三方依赖，配置独立持久化在 `%LOCALAPPDATA%\Orca Voice Companion\desktop-control.json`），与后台慢脑 Orca（`orca computer`）清晰分工：
+  - **快手单步直做（毫秒级）**：`desktop_open_app`（安全别名 + App Paths / Start Menu 查找，严禁 `shell=True`，显式拒绝 `format`/`diskpart`/`shutdown`/`regedit`/`bcdedit`/`del`/`rm`/`powershell` 等危险命令与注入）、`desktop_list_windows`（只读枚举可见顶层窗口）、`desktop_focus_window`（模糊匹配并还原置前，保护桌面/任务栏壳）、`desktop_web_search`（支持 Google/Bing/百度/GitHub/Bilibili/YouTube/知乎/抖音）、`desktop_type_text`（剪贴板保存恢复 + `SendInput` Ctrl+V，`press_enter=false` 直做）。
+  - **三级安全护栏**：① **总开关**（抽屉一键关闭，全量拦截返回 `desktop_control_disabled`）；② **高风险口头二次确认**（`desktop_close_window` 仅发优雅 `WM_CLOSE` 且自保护 parasite/Orca/explorer 桌面壳及关键系统进程；`desktop_type_text(press_enter=true)` 同样走 30 秒短期单次 `confirmation_token` 口头确认）；③ **急停机制 `emergency_stop()`**（绑定 `Esc`、急停按钮与语音打断事件，立即清空待确认令牌并中止排队动作）。
+  - **多步跨窗口慢脑分工**：凡涉及多步跨窗口复杂 GUI 操作（去某软件搜信息、提取内容再切窗发送、网页内多步点击填表）以及写代码/查资料/定时提醒，统一调用 `dispatch_to_orca`（`NON_BLOCKING` + `WHEN_IDLE`）交由后台 `bot:parasite` 使用 `orca computer` 执行。
+- **全链路本地 CPU 语音（0 VRAM）**：集成 **Silero VAD**（防回声打断与停顿保护）、**Qwen3-ASR-0.6B**（`sherpa-onnx` Q8 量化，支持动态热词注入）与 **Pipecat Smart Turn v3.2**（语义停顿预测，大幅压低尾停等待延迟），全部运行在 CPU 上，零显存占用。
+- **三层双脑实时编排**：
+  - **Tier 1 独立路由层**：毫秒级规则引擎（可选切换本地 CPU Ollama / 云端路由），先判别闲聊、派活、进度查询、插话改向、取消任务与高危确认。
+  - **Tier 2 流式快脑**：支持 Gemini Native / OpenAI 兼容接口 / 本地 Ollama，内置 HTTP Keep-Alive 预热、主备自动故障转移（超时 / 429 / 5xx 无缝切备脑）与 `[DISPATCH_ORCA]` 流式拦截兜底派活。
+  - **Tier 3 后台慢脑（Orca Agent）**：异步执行写代码、查资料、跑测试等长任务；自带共享上下文账本、无打扰里程碑进度观察、说话中 `--now` 插话改向、取消静默丢弃与交付物自动提炼口语播报。
+- **三种原生形态与深浅三态主题无缝切换**：基于原生 Win32 + WebView2 透明宿主，支持 **1180×720 指挥台**、**460×720 桌面浮窗** 与 **62px 纯圆透明悬浮球**（DWM 零黑框、不抢焦点、自动贴边吸附与内向气泡）；内置 **白天 / 黑夜 / 跟随系统** 三态主题切换，圆脸、3D 粒子团、Japlos 环与 62px 悬浮球均自动高对比适配。
+- **锁定声线与实时音画同步**：严格校验本地 Breeze TTS 2 的已保存 `voice_id`（绝不静默漂移随机音色），实时提取 24kHz PCM 的 RMS、三频带 FFT 与 F0 基频驱动视觉反馈，按 `F8` / `Esc` 或说话打断均可 `<=100ms` 瞬时停播归零。
+- **隐私与安全红线**：
+  - 默认闭麦，仅按住 `F8` 或手动开启连续免提时采集音频，**不落盘保存任何录音文件**。
+  - 所有云端 API Key 仅读取环境变量或会话内存，**绝不写入磁盘或代码仓库**，且不暴露在 `/api/status` 与遥测接口中。
+  - 高危系统/删库命令自动拦截并要求显式确认，免打扰模式下自动抑制交付物弹窗切屏。
+
+---
+
+## 三层双脑架构
+
+```mermaid
+flowchart TD
+    MIC["麦克风 PCM 16kHz (WinMM / 按住 F8 / 免提)"] --> VAD["Silero VAD + Smart Turn v3.2 (CPU 0 VRAM)"]
+    VAD --> ASR["Qwen3-ASR-0.6B + 热词 (sherpa-onnx CPU)"]
+    ASR --> T1["Tier 1: 独立决策路由 (decision_router.py)"]
+
+    T1 -->|"chitchat_fast / 闲聊问答"| T2["Tier 2: 流式快脑 (Gemini Native / OpenAI Compat / Ollama)"]
+    T2 -.->|"超时 / 429 / 5xx 自动故障转移"| T2FB["Tier 2 备脑 (Auto-Failover)"]
+    T2 -.->|"流式检出 [DISPATCH_ORCA] 兜底"| T3
+
+    T1 -->|"execute_orca / 复杂任务"| ACK["即时口语确认 (<=500ms)"]
+    ACK --> T3["Tier 3: 后台慢脑 (Orca Bot / Session)"]
+    T1 -->|"progress_query / 进度查询"| OBS["TaskProgressObserver (无打扰读取)"]
+    T1 -->|"steer_modify / cancel_task"| T3
+    T1 -->|"needs_confirm / 高危操作"| GUARD["高危安全拦截与二次确认"]
+
+    T3 -->|"SharedContextLedger + 口语提炼"| DISTILL["agent_command_policy.py (去代码/路径/Markdown)"]
+    T2 --> TTS["本地 Breeze TTS 2 (锁定 voice_id · 24kHz PCM)"]
+    ACK --> TTS
+    OBS --> TTS
+    DISTILL --> TTS
+    GUARD --> TTS
+    TTS --> UI["WebView2 原生前端 (指挥台 / 浮窗 / 62px 纯圆流量球)"]
+```
+
+---
+
+## 3 分钟 Quick Start
+
+### 1. 环境前提
+
+- **系统**：Windows 10 / 11（已内置或安装 Microsoft Edge WebView2 Runtime）
+- **Python**：Python 3.12+
+- **本地 TTS（可选，用于语音播报）**：[Breeze-TTS-2.cpp](https://github.com/MediaTek-Research/Breeze-TTS-2.cpp)（默认监听 `http://127.0.0.1:8080`；未启动时前端仍可正常打开并支持文字/演示模式）
+- **本地 Orca（可选，用于慢脑 Agent 派活）**：已安装 `orca` CLI 并在 `PATH` 中可见
+
+### 2. 安装 Python 依赖
+
+```powershell
+git clone <your-repo-url>
+cd orca-voice-companion-ui
+pip install -r requirements.txt
+```
+
+### 3. 一键下载本地 CPU 语音模型（Qwen3-ASR + Silero VAD + Smart Turn v3.2）
+
+模型权重全部下载到 git 忽略的 `./models/` 目录，**不会提交任何大文件到仓库**：
+
+```powershell
+# 标准 Hugging Face 下载
+python -B scripts/download_models.py
+
+# 国内网络推荐使用 hf-mirror 镜像加速
+python -B scripts/download_models.py --hf-mirror
+```
+
+> 也可以通过 `--only qwen3-asr silero-vad smart-turn` 按需下载，或 `--models-dir <目录>` 指定自定义路径。
+
+### 4. 配置音色预设（自动初始化）
+
+仓库内置了脱敏模板 [`presets.example.json`](presets.example.json)。首次启动时，若根目录不存在本地 `presets.json`，程序会自动从 `presets.example.json` 初始化；你的个人音色选择保存在本地 `presets.json`（已被 `.gitignore` 忽略）。
+
+### 5. 启动桌面窗口
+
+```powershell
+# 方式一：PowerShell 启动（默认 460x720 原生无边框浮窗）
+.\start_voice_companion.ps1
+
+# 方式二：双击或 CMD 启动
+.\start_voice_companion.cmd
+
+# 方式三：以宽屏指挥台模式启动
+.\start_voice_companion.ps1 -Width 1180 -Height 720
+```
+
+---
+
+## 环境变量与配置说明
+
+程序默认零配置即可自动探测 `./models/`、`%LOCALAPPDATA%\Orca Voice Companion\models\`、`~/.cache/orca-voice-companion/models/` 以及 `%LOCALAPPDATA%\Programs\Breeze-TTS-2\`；如需自定义路径或接入云端快脑，可设置以下环境变量：
+
+### 模型与本地服务路径
+
+| 环境变量 | 说明 | 默认自动探测位置 |
+| --- | --- | --- |
+| `ORCA_ASR_MODEL_DIR` | Qwen3-ASR-0.6B (`sherpa-onnx`) 模型目录 | `./models/sherpa-onnx-qwen3-asr-0.6B-*` |
+| `ORCA_ASR_VAD_MODEL` | Silero VAD (`silero_vad.onnx`) 文件路径 | `./models/silero_vad.onnx` |
+| `ORCA_SMART_TURN_MODEL` | Smart Turn v3.2 (`smart-turn-v3.2-cpu.onnx`) 文件路径 | `./models/smart-turn-v3/smart-turn-v3.2-cpu.onnx` |
+| `ORCA_SMART_TURN_MODEL_DIR` | Smart Turn 模型目录 | `./models/smart-turn-v3/` |
+| `BREEZE_SERVER_EXE` | 本地 `breeze-server.exe` 可执行文件路径 | `%LOCALAPPDATA%\Programs\Breeze-TTS-2\...\breeze-server.exe` |
+| `BREEZE_WORKDIR` | Breeze TTS 2 工作目录（存放 `.gguf` 与 `voices/`） | `%LOCALAPPDATA%\Programs\Breeze-TTS-2\v0.1.7-q4` |
+| `BREEZE_MODEL_PATH` | Breeze TTS 2 `.gguf` 模型路径 | 自动探测 `BREEZE_WORKDIR` 下 `*.gguf` |
+| `PARASITE_BREEZE_AUTOSTART` | 启动时若 Breeze 离线是否静默自启（`1` / `0`） | `1`（隔离测试模式下强制禁用） |
+
+### 双脑与快捷键配置
+
+| 环境变量 | 说明 | 默认值 |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | Gemini Native 快脑 / Gemini Live 全双工 API Key（仅内存读取，绝不落盘） | 未设置 |
+| `PARASITE_GEMINI_LIVE_MODEL` | Gemini Live 全双工默认模型 ID（支持自定义） | `gemini-4-live` |
+| `PARASITE_GEMINI_LIVE_VOICE` | Gemini Live 内置声线（`Puck`/`Charon`/`Kore`/`Fenrir`/`Aoede` 等） | `Puck` |
+| `OPENAI_API_KEY` | OpenAI 兼容快脑 API Key（仅内存读取，绝不落盘） | 未设置 |
+| `PARASITE_FAST_BRAIN_BACKEND` | 主快脑类型（`gemini_native` / `openai_compat` / `ollama`） | `openai_compat` |
+| `PARASITE_DECISION_ROUTER_BACKEND` | Tier 1 路由引擎（`rules` / `ollama_d1_omni` / `jev_compat`） | `rules` |
+| `ORCA_PRIMARY_BOT_NAME` | 优先绑定的 Orca 慢脑 Bot 名称 | `parasite` |
+| `ORCA_DEFAULT_BOT_NAME` | 备选默认 Orca Bot 名称 | `agent 开发` |
+| `PARASITE_PTT_HOTKEY` | 全局按住说话快捷键 | `F8` |
+| `PARASITE_TOGGLE_HOTKEY` | 全局切换免提模式快捷键 | `F9` |
+
+### 本地状态持久化目录
+
+- **音色预设**：`./presets.json`（首次自动由 `presets.example.json` 初始化，已 `.gitignore`）
+- **用户偏好与双脑元数据**：`%LOCALAPPDATA%\Orca Voice Companion\`（包含 `dual-brain.json`、`voice-engine.json`、`desktop-control.json`、`screen-vision.json`、`orca-target.json`、`continuous-vad.json`、`hotwords.json` 等，**严禁存入明文 API Key 或屏幕图像**）
+
+### Breeze TTS 2 支持参数
+
+预设抽屉仅暴露经实测核验的 Breeze `POST /v1/audio/speech` 参数（不虚构不支持的参数）：
+
+| 参数 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `voice_id` | string | 必填 | 来自本地 `GET /v1/voices` 的已保存参考音色 ID，用于严格锁定声线 |
+| `instruction` | string | `Speak clearly and naturally at a steady pace.` | 语气与表达指导（与 `voice_id` 声线身份严格分离） |
+| `cfg_scale` | float | `1.0` | 分类器自由引导强度（`1.0` 极速；`2.0–3.0` 更贴合语气描述） |
+| `seed` | int | `42` | 采样随机种子 |
+| `temperature` / `top_k` / `top_p` / `repetition_penalty` | float / int | `0` | 采样控制参数（`0` 表示沿用模型默认） |
+| `split_chars` / `max_new_tokens` | int | `600` / `0` | 长文本分段字符预算与单段最大帧数 |
+
+---
+
+## 目录结构
+
+```text
+orca-voice-companion-ui/
+├── launcher.py                   # 单实例启动器（WebView2 无边框宿主 / Edge 回退 + 生命周期守护）
+├── frameless_host.py             # 原生 Win32 + WebView2 透明无边框与 62px 纯圆悬浮球宿主
+├── server.py                     # aiohttp 本地 HTTP / WebSocket 服务（仅监听 127.0.0.1）
+├── relay_bridge.py               # 核心语音状态机、三层双脑协同、录播打断与防竞态编排
+├── relay_core.py                 # 独立内置的 Orca 中继核心原语（零外部临时目录依赖）
+├── decision_router.py            # Tier 1 独立决策路由（rules / ollama / jev_compat）
+├── dual_brain.py                 # Tier 2 快脑主备自动故障转移与 SharedContextLedger
+├── chat_backends.py              # Gemini Native / OpenAI Compat / Ollama 流式客户端 + Keep-Alive
+├── gemini_live_client.py         # Gemini Live (BidiGenerateContent) 全双工 WebSocket 客户端、11 原生工具与长会话续命
+├── screen_frames.py              # v33 屏幕视觉内存截帧（ctypes Win32 高 DPI Z-order 自跳过、敏感黑名单与 64x36 去重）
+├── desktop_actions.py            # v34 桌面快手操控（Computer Use · 7 项标准库工具 + 通用窗口布局操控 + 三级安全护栏 + 急停）
+├── orca_targets.py               # Orca Bot / Session 只读发现与切窗聚焦计划
+├── agent_command_policy.py       # 高危命令拦截、交付物识别与口语化清洗提炼
+├── progress_observer.py          # 后台任务里程碑进度观察器
+├── continuous_vad.py             # Silero VAD 连续语音检测、停顿保护与防回声打断
+├── qwen3_asr.py                  # sherpa-onnx CPU Qwen3-ASR-0.6B 离线识别适配器
+├── smart_turn.py                 # Pipecat Smart Turn v3.2 语义停顿预测（CPU ONNX）
+├── hotwords.py                   # 热词字典与轻权重识别纠偏
+├── breeze_client.py              # Breeze TTS 2 流式 PCM 客户端与 PresetStore
+├── breeze_autostart.py           # 本地 Breeze 服务无黑窗自动检测与静默拉起
+├── thinking_filler.py            # 按意图分桶的过渡语音缓存管理
+├── mic_winmm.py                  # Windows WinMM 低延迟 16kHz 麦克风采集与测试桩拦截
+├── audio_analysis.py             # 实时 RMS / 三频带 FFT / F0 基频特征提取
+├── speech_engines.py             # 可插拔 ASR / TTS 引擎协议契约（面向 v2.0 Rust trait 对齐）
+├── latency_profiler.py           # 端到端语音延迟分阶段打点分析器
+├── web/                          # 前端静态资源（index.html / styles.css / app.js / sphere.js / audio-player.js / window-shell.js / assets/）
+├── scripts/
+│   └── download_models.py        # 本地 CPU 语音模型一键下载脚本（支持 --hf-mirror）
+├── tests/                        # 23 套隔离自动化回归测试（0 WinMM / 0 真实外发 / 0 真实截屏与桌面操控 / 0 控制台报错）
+├── docs/images/                  # 脱敏界面预览图
+├── presets.example.json          # 脱敏通用音色预设模板
+├── requirements.txt              # Python 运行依赖
+└── LICENSE                       # MIT License
+```
+
+---
+
+## 自动化回归测试
+
+全部 23 套隔离回归脚本位于 [`tests/`](tests/) 目录，全程使用内存假麦桩（`--fake-mic`）、Mock 抓帧器、Mock 桌面执行器与本地模拟服务（`--offline-breeze`），保证 **0 WinMM 硬件调用、0 真实截屏与桌面操控、0 真实外部发送、0 控制台错误、0 污染本机配置**：
+
+```powershell
+# 运行单个端到端验收示例（需安装 playwright 与 Microsoft Edge）
+python -B tests/verify_companion.py --offline-breeze --output-dir "$env:TEMP/orca-voice-verification"
+python -B tests/verify_step17_gemini_live_duplex.py
+python -B tests/verify_step18_desktop_computer_use.py
+python -B tests/verify_step19_screen_vision_resumption.py
+```
+
+---
+
+## 上游模型与开源许可声明
+
+本项目自身源码基于 **[MIT License](LICENSE)** 开源。运行所需下载的上游语音模型与第三方引擎各自遵循其原始开源协议（本仓库**不分发**任何模型权重文件）：
+
+| 组件 / 模型 | 上游来源 | 许可证 | 用途 |
+| --- | --- | --- | --- |
+| **Qwen3-ASR-0.6B** | [Qwen/Qwen3-ASR-0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) / [mccma/sherpa-onnx-qwen3-asr-0.6B-q8-2026-12-11](https://huggingface.co/mccma/sherpa-onnx-qwen3-asr-0.6B-q8-2026-12-11) | **Apache-2.0** | 本地 CPU 离线语音识别 |
+| **sherpa-onnx** | [k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) | **Apache-2.0** | 跨平台 ONNX 语音推理运行时 |
+| **Silero VAD** | [snakers4/silero-vad](https://github.com/snakers4/silero-vad) | **MIT** | 本地 CPU 语音端点与防回声打断检测 |
+| **Smart Turn v3.2** | [pipecat-ai/smart-turn](https://github.com/pipecat-ai/smart-turn) / [pipecat-ai/smart-turn-v3](https://huggingface.co/pipecat-ai/smart-turn-v3) | **BSD-2-Clause** | 语义话轮结束预测 |
+| **Breeze TTS 2** | [MediaTek-Research/Breeze-TTS-2.cpp](https://github.com/MediaTek-Research/Breeze-TTS-2.cpp) | **遵循上游模型与引擎协议** | 本地流式语音合成服务（独立安装） |
+
+---
+
+## v2.0 Roadmap：Tauri 2 + Rust 跨平台免安装
+
+当前 v1.x（Python 3.12 + 原生 Win32 WebView2）已通过 [`speech_engines.py`](speech_engines.py) 与模块化状态机完成接口解耦，下一步 v2.0 规划将演进为 **Tauri 2 + Rust** 单文件安装包：
+
+- [ ] **Rust 原生音频引擎**：基于 `cpal` / `rodio` 替代 Windows WinMM，提供 Windows / macOS / Linux 统一低延迟采集、硬件 AEC 兼容与毫秒级打断。
+- [ ] **内嵌 ONNX / sherpa-onnx Rust 绑定**：直接以 `ort` + `sherpa-rs` 加载 Silero VAD、Qwen3-ASR-0.6B 与 Smart Turn v3.2，彻底消除 Python 运行时依赖。
+- [ ] **Tauri 2 多端透明悬浮球与托盘**：原生支持 Windows DWM、macOS NSPanel 浮层与 Linux Wayland/X11 透明贴边球，开箱即用。
+- [ ] **首次引导与模型管理器**：应用内可视化一键下载/校验本地模型权重与 Breeze TTS 2 引擎，实现真正零命令行配置体验。
+- [ ] **可插拔引擎生态**：对齐 `speech_engines.py` 契约，支持自由切换本地/云端 ASR、TTS 与多 Agent 慢脑适配器。

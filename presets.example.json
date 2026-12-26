@@ -1,0 +1,50 @@
+{
+  "active_id": "default-clear",
+  "presets": [
+    {
+      "id": "default-clear",
+      "name": "清晰标准 · 锁定女声（默认）",
+      "instruction": "Speak clearly and naturally at a steady pace.",
+      "voice_id": "orca_clear_female",
+      "cfg_scale": 1.0,
+      "seed": 42,
+      "temperature": 0.0,
+      "top_k": 0,
+      "top_p": 0.0,
+      "repetition_penalty": 0.0,
+      "split_chars": 600,
+      "max_new_tokens": 0,
+      "sample_text": "你好，这是 parasite 本地语音伴侣的清晰播报试听。"
+    },
+    {
+      "id": "calm-narrator",
+      "name": "沉稳播报 · 锁定男声",
+      "instruction": "Speak calmly and steadily in a warm, restrained tone.",
+      "voice_id": "orca_calm_male",
+      "cfg_scale": 1.5,
+      "seed": 108,
+      "temperature": 0.0,
+      "top_k": 0,
+      "top_p": 0.0,
+      "repetition_penalty": 0.0,
+      "split_chars": 600,
+      "max_new_tokens": 0,
+      "sample_text": "当前一切正常，本地语音通道已准备就绪。"
+    },
+    {
+      "id": "expressive-cn",
+      "name": "自然轻快 · 锁定女声（极速）",
+      "instruction": "Speak naturally and expressively with light warmth.",
+      "voice_id": "orca_clear_female",
+      "cfg_scale": 1.0,
+      "seed": 7,
+      "temperature": 0.0,
+      "top_k": 0,
+      "top_p": 0.0,
+      "repetition_penalty": 0.0,
+      "split_chars": 600,
+      "max_new_tokens": 0,
+      "sample_text": "收到，我这就帮你查一下当前状态。"
+    }
+  ]
+}

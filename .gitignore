@@ -1,0 +1,64 @@
+# Local personal config & secrets (use presets.example.json as template)
+presets.json
+dual-brain.json
+desktop-control.json
+screen-vision.json
+voice-engine.json
+orca-target.json
+continuous-vad.json
+hotwords.json
+chat-backend.json
+focus-prefs.json
+conversation-mode.json
+dedicated-voice-chat.json
+thinking-filler.json
+.env
+.env.*
+!.env.example
+
+# Local model weights & large binary artifacts (download via scripts/download_models.py)
+models/
+*.onnx
+*.onnx.data
+*.gguf
+*.bin
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.wav
+*.pcm
+
+# Runtime locks, logs, caches & temporary outputs
+companion.lock
+*.lock
+*.log
+*.tmp
+*.bak
+*.swp
+evidence/
+screenshots/
+*.tmp.png
+tmp_*.png
+tmp/
+.cache/
+
+# Python build & bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

@@ -1,0 +1,12 @@
+# Core runtime dependencies (Windows Python 3.12+)
+aiohttp>=3.9,<4.0
+numpy>=1.26,<3.0
+onnxruntime>=1.20,<2.0
+sherpa-onnx>=1.10,<2.0
+Pillow>=10.0  # Gemini Live screen vision in-memory JPEG capture/resize (v33) & headless tests
+
+# Optional: model downloader acceleration (scripts/download_models.py also supports pure stdlib urllib)
+huggingface-hub>=0.25
+
+# Optional: automated headless Edge E2E regression tests (tests/verify_*.py)
+# playwright>=1.45
