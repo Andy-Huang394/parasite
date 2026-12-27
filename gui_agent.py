@@ -30,6 +30,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import subprocess
 import threading
 import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -87,6 +88,13 @@ DEFAULT_GUI_THINKING_LEVEL = "low"
 DEFAULT_GUI_CONFIRM_TTL_S = 30.0
 DEFAULT_PRIMARY_429_COOLDOWN_S = 600.0
 MAX_GUI_AUDIT_LOG = 30
+_UIA_LOCATABLE_ACTIONS = frozenset({"click", "double_click", "right_click"})
+_UIA_CONTROL_TYPES = frozenset(
+    {
+        "button", "checkbox", "combobox", "dataitem", "edit", "hyperlink",
+        "listitem", "menuitem", "tabitem", "text", "treeitem",
+    }
+)
 
 RECOMMENDED_GUI_AGENT_MODELS: Tuple[Dict[str, str], ...] = (
     {
@@ -160,6 +168,8 @@ GUI_AGENT_VISION_SYSTEM_PROMPT = (
     '- {"action": "open_url", "url": "https://example.com"}\n'
     '- {"action": "annotate", "annotate_action": "draw_box|draw_arrow|label|clear", "x1": 100, "y1": 100, "x2": 300, "y2": 200, "text": "标注说明", "color": "cyan", "scope": "window"}\n'
     '- {"action": "wait", "ms": 600}\n\n'
+    'click、double_click、right_click 可附加 "uia_target":{"name":"搜索","control_type":"edit"}；'
+    '须提供确定的 name 或 automation_id，不要猜测。保留视觉坐标，UIA 未唯一命中帧内控件时按原坐标执行。\n'
     "【通用桌面交互常识与严守准则（绝不假设任何固定 App 坐标）】\n"
     "1. 坐标精准读数与单坐标系绑定：严格对照当前这张截图四边的 0-1000 红色坐标网格标尺"
     "（100 间隔红线、50 间隔四边刻度、上/左 100..900 数字胶囊）读出目标中心精确到十位数的坐标"
@@ -198,6 +208,9 @@ GUI_AGENT_STREAM_SYSTEM_PROMPT = (
     "- click X Y [reason]            （0-1000 坐标左键点击，如 click 320 45 点击搜索框）\n"
     "- double X Y [reason]           （0-1000 坐标双击，列表播放/打开优先用双击）\n"
     "- right X Y [reason]            （0-1000 坐标右键）\n"
+    "以上三种点击优先保持流式；仅当确定控件 name 或 automation_id 时，在行末追加 @uia 和单行 JSON 对象，"
+    "可选 control_type。不要猜测，必须保留视觉坐标，未唯一命中时按原坐标执行。示例：\n"
+    'click 320 45 点击搜索框 @uia {"name":"搜索 文件","control_type":"edit"}\n'
     "- type \"文本\" [enter] [clear]   （输入文字，可选 trailing enter/clear 标志）\n"
     "- press KEY[+KEY]               （安全快捷键，如 press ctrl+f / press media_next / press enter）\n"
     "- scroll DY [X Y]               （滚轮滚动，负值向下如 scroll -480 500 500）\n"
@@ -212,6 +225,10 @@ GUI_AGENT_STREAM_SYSTEM_PROMPT = (
     "- confirm 待确认的高风险动作说明  （涉及付款/转账/下单/删除/卸载/清空数据/对外发送/关闭窗口时必须输出此行中断并等用户确认）\n"
     "- done 给用户的简短中文结论       （视觉确认目标已真正达成后输出，严禁谎称完成或编造页面未出现的信息）\n"
     "- failed 无法完成的原因\n\n"
+    "【可选的整轮 JSON 模式】仅当可确定普通点击目标的 name 或 automation_id 时，可改用下列完整 JSON，"
+    "不可混入行命令。click、double_click、right_click 都要保留视觉坐标，不得猜测控件信息；高风险动作仍须先 confirm。\n"
+    '{"status":"continue","steps":[{"action":"click","x_norm":320,"y_norm":45,"reason":"点击搜索框",'
+    '"uia_target":{"name":"搜索","control_type":"edit"}}]}\n'
     "【执行准则】\n"
     "1. 严格对照四边 0-1000 红色标尺读出精确到十位数的目标中心坐标；\n"
     "2. 查实时信息且当前不在目标网页时，首轮优先输出 `search 关键词` 或 `url https://...` + `wait 1200`；\n"
@@ -370,18 +387,24 @@ def parse_line_command(line: str) -> Optional[Dict[str, Any]]:
         if x_val is None or y_val is None:
             return None
         action = "click" if verb == "click" else ("double_click" if verb in ("double", "double_click", "dblclick") else "right_click")
-        reason = _join(args[2:])
-        return {
-            "kind": "step",
-            "step": {
-                "action": action,
-                "x_norm": x_val,
-                "y_norm": y_val,
-                "scope": "window",
-                "reason": reason,
-            },
-            "raw": raw,
+        click_step = {
+            "action": action,
+            "x_norm": x_val,
+            "y_norm": y_val,
+            "scope": "window",
+            "reason": _join(args[2:]),
         }
+        # Decode the original suffix, not rejoined tokens: JSON names may contain spaces and escapes.
+        marker = re.search(r"\s+@uia\s+(?=\{)", raw, re.IGNORECASE)
+        if marker:
+            try:
+                target = _clean_uia_target(json.loads(raw[marker.end():]))
+            except (ValueError, RecursionError):
+                target = None
+            if target:
+                click_step["uia_target"] = target
+                click_step["reason"] = _join(_tokenize_line_command(raw[:marker.start()])[3:])
+        return {"kind": "step", "step": click_step, "raw": raw}
 
     if verb in ("type", "type_text"):
         if not args:
@@ -1123,6 +1146,152 @@ def _extract_frame_bbox_list(cap: Dict[str, Any]) -> Optional[List[int]]:
     return None
 
 
+def _clean_uia_target(raw: Any) -> Optional[Dict[str, str]]:
+    """Accept only a small, declarative UIA selector; it is never executed as code."""
+    if not isinstance(raw, dict):
+        return None
+    target: Dict[str, str] = {}
+    for key in ("name", "automation_id"):
+        value = str(raw.get(key) or "").strip()
+        if value and len(value) <= 160:
+            target[key] = value
+    control_type = str(raw.get("control_type") or "").strip().lower()
+    if control_type in _UIA_CONTROL_TYPES:
+        target["control_type"] = control_type
+    # A type alone is too broad to be a safe locator.
+    return target if (target.get("name") or target.get("automation_id")) else None
+
+
+def _uia_rect_in_frame(raw_rect: Any, frame_bbox: Optional[Sequence[int]]) -> Optional[Tuple[int, int, int, int]]:
+    if not isinstance(raw_rect, (list, tuple)) or len(raw_rect) != 4:
+        return None
+    try:
+        left, top, right, bottom = (int(round(float(v))) for v in raw_rect)
+    except (TypeError, ValueError):
+        return None
+    if right - left < 5 or bottom - top < 5:
+        return None
+    if not isinstance(frame_bbox, (list, tuple)) or len(frame_bbox) != 4:
+        return None
+    try:
+        f_left, f_top, f_right, f_bottom = (int(v) for v in frame_bbox)
+    except (TypeError, ValueError):
+        return None
+    if f_right <= f_left or f_bottom <= f_top:
+        return None
+    # Require the complete UIA rectangle to be inside this exact visual frame.
+    if left < f_left or top < f_top or right > f_right or bottom > f_bottom:
+        return None
+    return left, top, right, bottom
+
+
+def _uia_hwnd_matches(located: Dict[str, Any], frame_hwnd: int) -> bool:
+    if not frame_hwnd:
+        return True
+    root = int(located.get("root_hwnd") or 0)
+    if root and root != frame_hwnd:
+        return False
+    child = int(located.get("hwnd") or 0)
+    if not child or child == frame_hwnd:
+        return True
+    # A distinct HWND is valid only for a verified descendant of this UIA query root.
+    if root != frame_hwnd or os.name != "nt":
+        return False
+    import ctypes
+
+    return bool(ctypes.windll.user32.IsChild(ctypes.c_void_p(root), ctypes.c_void_p(child)))
+
+
+def _default_uia_locator(target: Dict[str, str], *, hwnd: int = 0) -> Dict[str, Any]:
+    """Resolve one Windows UIA element without invoking it. Failure is intentionally non-fatal.
+
+    PowerShell hosts the OS-provided UIAutomationClient so no third-party package or COM wrapper
+    is required. Input is JSON through stdin, never interpolated into the script.
+    """
+    if os.name != "nt":
+        return {"ok": False, "error_code": "uia_unsupported_os"}
+    script = r'''
+$ErrorActionPreference = 'Stop'
+try {
+  Add-Type -AssemblyName UIAutomationClient
+  Add-Type -AssemblyName UIAutomationTypes
+  $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
+  $root = if ([int64]$request.hwnd -gt 0) {
+    # Enter UIA via a CLR frame: the PowerShell dynamic call site can break .NET Framework's
+    # default proxy initialization, making native buttons appear as generic panes.
+    [System.Windows.Automation.AutomationElement].GetMethod('FromHandle').Invoke(
+      $null, @([IntPtr]::new([int64]$request.hwnd)))
+  } else {
+    [System.Windows.Automation.AutomationElement]::RootElement
+  }
+  if ($null -eq $root) { throw 'uia_root_unavailable' }
+  $conditions = [System.Collections.Generic.List[System.Windows.Automation.Condition]]::new()
+  if ($request.target.automation_id) {
+    $conditions.Add([System.Windows.Automation.PropertyCondition]::new(
+      [System.Windows.Automation.AutomationElement]::AutomationIdProperty, [string]$request.target.automation_id))
+  }
+  if ($request.target.name) {
+    $conditions.Add([System.Windows.Automation.PropertyCondition]::new(
+      [System.Windows.Automation.AutomationElement]::NameProperty, [string]$request.target.name))
+  }
+  if ($request.target.control_type) {
+    $field = [System.Windows.Automation.ControlType].GetField([string]$request.target.control_type, [System.Reflection.BindingFlags]'IgnoreCase,Public,Static')
+    if ($null -eq $field) { throw 'uia_invalid_control_type' }
+    $conditions.Add([System.Windows.Automation.PropertyCondition]::new(
+      [System.Windows.Automation.AutomationElement]::ControlTypeProperty, $field.GetValue($null)))
+  }
+  $condition = if ($conditions.Count -eq 1) { $conditions[0] } else { [System.Windows.Automation.AndCondition]::new($conditions.ToArray()) }
+  $matches = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
+  if ($matches.Count -ne 1) {
+    @{ok=$false; error_code='uia_not_unique'; match_count=[int]$matches.Count} | ConvertTo-Json -Compress
+    exit 0
+  }
+  $element = $matches[0]
+  $rect = $element.Current.BoundingRectangle
+  if ($rect.IsEmpty -or $rect.Width -lt 5 -or $rect.Height -lt 5) { throw 'uia_invalid_rect' }
+  @{ok=$true; rect=@([int][Math]::Round($rect.Left), [int][Math]::Round($rect.Top), [int][Math]::Round($rect.Right), [int][Math]::Round($rect.Bottom))
+    hwnd=[int64]$element.Current.NativeWindowHandle
+    root_hwnd=[int64]$root.Current.NativeWindowHandle
+  } | ConvertTo-Json -Compress
+} catch {
+  @{ok=$false; error_code='uia_lookup_failed'} | ConvertTo-Json -Compress
+}
+'''
+    startupinfo = None
+    creationflags = 0
+    if hasattr(subprocess, "STARTUPINFO"):
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            startupinfo=startupinfo,
+            creationflags=creationflags,
+        )
+        stdout, _ = proc.communicate(
+            # Escape non-ASCII selectors: Windows PowerShell may decode stdin using a legacy code page.
+            json.dumps({"target": target, "hwnd": int(hwnd or 0)}, ensure_ascii=True), timeout=1.2
+        )
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        return {"ok": False, "error_code": "uia_timeout"}
+    except (OSError, ValueError):
+        return {"ok": False, "error_code": "uia_unavailable"}
+    try:
+        result = json.loads((stdout or "").strip())
+    except ValueError:
+        return {"ok": False, "error_code": "uia_invalid_response"}
+    return result if isinstance(result, dict) else {"ok": False, "error_code": "uia_invalid_response"}
+
+
 def _is_retryable_vision_error(exc: Exception) -> Tuple[bool, str]:
     if isinstance(exc, HTTPStatusError):
         code = int(exc.status_code)
@@ -1593,6 +1762,7 @@ class GuiAgentManager:
         config_path: Optional[Path] = None,
         api_key_resolver: Optional[Callable[[], Tuple[str, str]]] = None,
         vision_caller: Optional[Callable[..., Any]] = None,
+        uia_locator: Optional[Callable[..., Dict[str, Any]]] = None,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_state_change: Optional[Callable[[bool, Dict[str, Any]], None]] = None,
         allow_external: bool = True,
@@ -1611,6 +1781,7 @@ class GuiAgentManager:
         self.config_path = Path(config_path) if config_path is not None else None
         self._api_key_resolver = api_key_resolver
         self._vision_caller = vision_caller
+        self._uia_locator = uia_locator or _default_uia_locator
         self._on_event = on_event
         self._on_state_change = on_state_change
         self._allow_external = bool(allow_external)
@@ -1668,6 +1839,8 @@ class GuiAgentManager:
             "cooldown_skips": 0,
             "stream_lines_executed": 0,
             "first_action_ms": None,
+            "uia_locator_hits": 0,
+            "uia_locator_fallbacks": 0,
         }
         self._load()
 
@@ -4234,6 +4407,56 @@ class GuiAgentManager:
                 pass
         return normalize_scope(None, default=self.screen_vision.default_scope)
 
+    def _resolve_uia_steps(
+        self,
+        steps: Sequence[Dict[str, Any]],
+        *,
+        frame_bbox: Optional[Sequence[int]],
+        frame_hwnd: int = 0,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Prefer a unique UIA rectangle, otherwise retain the vision coordinates unchanged.
+
+        This is deliberately a locator only: every final action still runs through desktop_act,
+        preserving its pixel validation, pointer lease, human-takeover abort, and confirmation checks.
+        """
+        prepared: List[Dict[str, Any]] = []
+        outcomes: List[Dict[str, Any]] = []
+        for index, raw_step in enumerate(steps):
+            step = dict(raw_step)
+            action = str(step.get("action") or step.get("type") or "").strip().lower()
+            target = _clean_uia_target(step.get("uia_target"))
+            if action not in _UIA_LOCATABLE_ACTIONS or target is None:
+                prepared.append(step)
+                continue
+            try:
+                located = self._uia_locator(target, hwnd=int(frame_hwnd or 0))
+            except Exception:
+                located = {"ok": False, "error_code": "uia_locator_error"}
+            rect = _uia_rect_in_frame(located.get("rect") if isinstance(located, dict) else None, frame_bbox)
+            if (
+                isinstance(located, dict)
+                and located.get("ok")
+                and rect is not None
+                and _uia_hwnd_matches(located, frame_hwnd)
+            ):
+                assert frame_bbox is not None
+                f_left, f_top, f_right, f_bottom = (int(v) for v in frame_bbox)
+                left, top, right, bottom = rect
+                step["x_norm"] = round((((left + right) / 2.0 - f_left) / (f_right - f_left)) * 1000.0, 1)
+                step["y_norm"] = round((((top + bottom) / 2.0 - f_top) / (f_bottom - f_top)) * 1000.0, 1)
+                step["uia_resolved"] = True
+                outcomes.append({"step": index, "status": "hit", "rect": list(rect)})
+                with self._lock:
+                    self._stats["uia_locator_hits"] = int(self._stats.get("uia_locator_hits", 0)) + 1
+            else:
+                # The original visual coordinates are the explicit, safe fallback.
+                reason = str(located.get("error_code") or "uia_out_of_frame") if isinstance(located, dict) else "uia_invalid_response"
+                outcomes.append({"step": index, "status": "visual_fallback", "reason": reason})
+                with self._lock:
+                    self._stats["uia_locator_fallbacks"] = int(self._stats.get("uia_locator_fallbacks", 0)) + 1
+            prepared.append(step)
+        return prepared, outcomes
+
     def _run_visual_loop(
         self,
         *,
@@ -4448,6 +4671,7 @@ class GuiAgentManager:
                 frame_meta = cap.get("capture_meta") if isinstance(cap.get("capture_meta"), dict) else {}
                 frame_scope = normalize_scope(frame_meta.get("scope") or cap.get("scope"), default=eff_scope)
                 frame_bbox = _extract_frame_bbox_list(cap)
+                frame_hwnd = int(frame_meta.get("hwnd") or cap.get("window_hwnd") or 0)
 
                 # Build prompt & invoke vision model (with automatic primary -> fallback failover)
                 speculative_section = ""
@@ -4492,6 +4716,7 @@ class GuiAgentManager:
                     "scope": frame_scope,
                     "window_title": cap.get("window_title", ""),
                     "process_name": frame_meta.get("process_name", ""),
+                    "window_hwnd": frame_hwnd,
                     "bbox": frame_meta.get("bbox"),
                     "frame_bbox": frame_bbox,
                     "width": cap.get("width", 0),
@@ -4503,8 +4728,23 @@ class GuiAgentManager:
                 }
 
                 # 2b) Real-time per-line streaming executor (dispatched the instant each `\n` arrives!)
+                uia_outcomes: List[Dict[str, Any]] = []
+                round_start_lines = goal_stream_lines
+
                 def _on_stream_step(step: Dict[str, Any], fa_ms: float) -> Dict[str, Any]:
                     nonlocal goal_first_action_ms, goal_stream_lines
+                    line_outcomes = []
+                    if step.get("uia_target"):
+                        resolved, line_outcomes = self._resolve_uia_steps(
+                            [step], frame_bbox=frame_bbox, frame_hwnd=frame_hwnd,
+                        )
+                        if _is_aborted():
+                            raise RequestAbortedError(abort_tok.reason or "emergency_stop")
+                        # Keep the stream's executed-step history in sync with the actual dispatch.
+                        step.update(resolved[0])
+                        for outcome in line_outcomes:
+                            outcome["step"] = goal_stream_lines - round_start_lines
+                        uia_outcomes.extend(line_outcomes)
                     if goal_first_action_ms is None:
                         goal_first_action_ms = float(fa_ms)
                         with self._lock:
@@ -4543,6 +4783,7 @@ class GuiAgentManager:
                             "model": self._current_model or model_used,
                             "stream_line": True,
                             "steps": [step],
+                            **({"uia_locator": line_outcomes} if line_outcomes else {}),
                             "result": act_res_s,
                         }
                     )
@@ -4628,6 +4869,14 @@ class GuiAgentManager:
                 streamed_round = bool(plan.get("streamed", False))
                 stream_halt = plan.get("stream_halt") if isinstance(plan.get("stream_halt"), dict) else None
                 stream_exec_steps = list(plan.get("stream_executed_steps") or [])
+                if not streamed_round and plan_steps:
+                    plan_steps, uia_outcomes = self._resolve_uia_steps(
+                        plan_steps,
+                        frame_bbox=frame_bbox,
+                        frame_hwnd=frame_hwnd,
+                    )
+                    if uia_outcomes:
+                        evidence.append({"round": round_idx, "uia_locator": uia_outcomes})
                 if plan_thought:
                     thoughts.append(f"R{round_idx}: {plan_thought}")
                 if plan.get("scope") in ("window", "screen"):
@@ -4799,6 +5048,7 @@ class GuiAgentManager:
                         "round_ms": last_round_ms,
                         "first_action_ms": goal_first_action_ms,
                         "stream_lines_executed": int(self._stats.get("stream_lines_executed", 0)),
+                        "uia_locator": uia_outcomes,
                         "primary_error_reason": round_meta.get("primary_error_reason", ""),
                     },
                 )
