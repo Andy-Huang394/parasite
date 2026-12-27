@@ -617,9 +617,9 @@ def test_03_to_06_live_breeze_api_and_dark_light_ui() -> None:
         base_url = f"http://127.0.0.1:{server.actual_port}"
 
         try:
-            # 1) Verify /api/status backend_version == 46 and default backwards-compatible live_voice_output == gemini_native
+            # 1) Verify /api/status backend_version >= 46 and default backwards-compatible live_voice_output == gemini_native
             code, st0 = _http_json(f"{base_url}/api/status")
-            assert code == 200 and st0["backend_version"] == 46, st0
+            assert code == 200 and st0["backend_version"] >= 46, st0
             assert st0["gemini_live"]["live_voice_output"] == LIVE_VOICE_OUTPUT_GEMINI, st0["gemini_live"]
             assert st0["gemini_live"]["active_breeze_voice_id"] == "f08_lazy_alluring", st0["gemini_live"]
             assert len(st0["gemini_live"]["tools"]) == 5, st0["gemini_live"]["tools"]
@@ -776,7 +776,7 @@ def test_03_to_06_live_breeze_api_and_dark_light_ui() -> None:
                 page.on("pageerror", lambda e: page_errors.append(str(e)))
 
                 page.goto(base_url, wait_until="networkidle")
-                page.wait_for_function("() => window.__ORCA_VOICE_DEBUG__ && window.__ORCA_VOICE_DEBUG__.getSnapshot().backendVersion === 46", timeout=10000)
+                page.wait_for_function("() => window.__ORCA_VOICE_DEBUG__ && window.__ORCA_VOICE_DEBUG__.getSnapshot().backendVersion >= 46", timeout=10000)
 
                 # Open Drawer -> Tab 2 (对话与后端)
                 page.click("#btn-presets")

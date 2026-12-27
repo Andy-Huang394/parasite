@@ -84,7 +84,21 @@ from dual_brain import (  # noqa: E402
 from server import CompanionServer  # noqa: E402
 
 REAL_PRESETS_PATH = PROJECT_DIR / "presets.json"
-VOICE_ID = "f08_lazy_alluring"
+
+
+def _load_active_voice_id(presets_path: Path, fallback: str = "f08_lazy_alluring") -> str:
+    try:
+        data = json.loads(presets_path.read_text(encoding="utf-8"))
+        active_id = data.get("active_id")
+        presets = data.get("presets") or []
+        active = next((p for p in presets if p.get("id") == active_id), presets[0] if presets else None)
+        vid = str((active or {}).get("voice_id") or "").strip()
+        return vid or fallback
+    except Exception:
+        return fallback
+
+
+VOICE_ID = _load_active_voice_id(REAL_PRESETS_PATH)
 PARASITE_BOT_SID = "cccc1111-2222-3333-4444-555566667777"
 PARASITE_BOT_WT = "wt_parasite_v22"
 

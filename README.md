@@ -57,6 +57,14 @@
 
 ## 核心亮点
 
+- **v47 根治失效 `sessionResumption.handle` 握手被拒 + Tab 2 实时联动本地 Breeze 音色下拉框（`backend_version=47`）**：
+  - **根治带失效 `sessionResumption.handle` 握手被拒报错（`gemini_live_client.py` + `relay_bridge.py`）**：
+    - **配置指纹感知主动清 Handle**：`GeminiLiveClient` 改用不可变配置指纹 `(ws_url, model, voice_name, thinking_level, system_prompt)`，彻底消除就地修改配置对象时未检测到变更的隐蔽缺陷；只要 `voice_name`、`model`、`thinking_level` 或 `system_instruction` 变更，立即调用 `clear_resumption_handle(reason="config_changed")` 清空旧 handle，确保新配置以干净全新会话建连；
+    - **握手失败自动清 Handle 立即干净重试**：当携带旧 `sessionResumption.handle` 建连但在收到 `setupComplete` 前即断线或被拒（如服务端拒绝过期 handle 返回 `1008`/`1011` 或直接关闭连接），不误记为 `idle_disconnect`、不触发并发自动重连，而是自动清空该失效 handle（记录 `stale_handle_cleared_count += 1` 与 `last_stale_handle_reason`）并立刻发起一次不带 handle 的全新连接重试（单次建连最多自动重试 1 次，绝不死循环）；
+    - **状态快照可观测**：在 `session_resumption` 快照与 `/api/status` 中实时暴露 `stale_handle_cleared_count`、`last_stale_handle_reason` 与 `last_handle_clear_reason`。
+  - **抽屉 Tab 2 实时联动「本地 Breeze 音色下拉框」（`web/index.html` + `web/app.js` + `web/styles.css` + `server.py`）**：
+    - 在 Tab 2 Gemini Live 卡片「播报声音源」开关下方，选为「本地 Breeze 定制音色」时自动展开简洁的「当前本地 Breeze 音色」下拉框与一键「试听」按钮（明暗双主题纯净样式零波浪纹）；
+    - 与 Tab 1 共享完全一致的本机 Breeze 已保存音色列表，选中即刻更新后端当前生效音色并双向实时同步 Tab 1 下拉框与音色徽章，全程无需重连 Gemini Live WebSocket。
 - **v46 Gemini Live 接入本地 Breeze 定制音色播报 + 纯本地三层用户习惯与软件经验记忆（`backend_version=46`）**：
   - **Gemini Live「本地 Breeze 定制音色」播报开关（`gemini_live_client.py` + `relay_bridge.py` + `server.py` + `web/`）**：
     - 新增可持久化开关 `live_voice_output`（`gemini_native` 云端原生音色，默认保持向后兼容 ↔ `local_breeze` 本地 Breeze 定制音色），抽屉 Tab 2 Gemini Live 区域新增液态分段切换控件并实时展示当前生效的 Breeze 音色名，支持运行时即时切换无需重启或断连；

@@ -1603,6 +1603,7 @@ class VoiceCompanionBridge:
             on_resumption_update=self._on_live_resumption_update,
             on_go_away=self._on_live_go_away,
             on_resumed=self._on_live_resumed,
+            on_stale_handle_cleared=self._on_live_stale_handle_cleared,
             system_prompt_suffix_provider=self.user_habits.build_live_prompt_section,
         )
         self._fg_idle_cond = threading.Condition()
@@ -3041,6 +3042,8 @@ class VoiceCompanionBridge:
             system_prompt=system_prompt,
         )
         self._live_client.update_config(self.voice_engine.gemini_live)
+        if reconnect_needed:
+            self._live_client.clear_resumption_handle(reason="config_changed")
         now_live = self.is_gemini_live_mode()
         live_output_changed = self.voice_engine.gemini_live.live_voice_output != prev_live_output
 
@@ -3079,7 +3082,8 @@ class VoiceCompanionBridge:
                 self._live_output_text = ""
                 self._live_speaking_gen = None
                 self._live_muted_until_turn_complete = False
-            self._live_client.disconnect()
+            self._live_client.clear_resumption_handle(reason="config_changed")
+            self._live_client.disconnect(clear_handle=True)
         elif live_output_changed:
             # Instant runtime switch between Gemini Native <-> Local Breeze without reconnecting Live WS!
             self._abort_live_breeze_stream(reason="live_voice_output_switched", record_interrupt=False)
@@ -3197,6 +3201,16 @@ class VoiceCompanionBridge:
         with self.epoch.lock:
             gen = self.epoch.value
         self._record_telemetry("gemini_live_go_away", gen, time_left=str(time_left or ""))
+
+    def _on_live_stale_handle_cleared(self, reason: str, count: int) -> None:
+        with self.epoch.lock:
+            gen = self.epoch.value
+        self._record_telemetry(
+            "gemini_live_stale_handle_cleared",
+            gen,
+            reason=str(reason or ""),
+            stale_handle_cleared_count=int(count),
+        )
 
     def _on_live_resumed(self, reason: str, _handle: str) -> None:
         """After seamless GoAway/drop reconnect, re-inject active background Orca task summary so model stays aware."""
@@ -5734,7 +5748,7 @@ class VoiceCompanionBridge:
             )
             return {
                 "type": "init",
-                "backend_version": 46,
+                "backend_version": 47,
                 "voice_engine_mode": self.voice_engine.voice_engine_mode,
                 "gemini_live": self.get_gemini_live_snapshot(),
                 "user_habits": self.get_user_habits_snapshot(),

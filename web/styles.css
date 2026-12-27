@@ -1910,6 +1910,25 @@ html[data-state="error"] .dock-ptt-btn {
   gap: 6px;
   margin-bottom: 6px;
 }
+.live-breeze-voice-picker {
+  margin-top: 2px;
+  margin-bottom: 2px;
+}
+.live-breeze-voice-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.live-breeze-voice-controls select {
+  flex: 1;
+  min-width: 0;
+}
+.live-breeze-audition-btn {
+  flex: none;
+  height: 31px;
+  padding: 0 11px;
+  white-space: nowrap;
+}
 .live-breeze-fallback-bar {
   display: flex;
   align-items: center;
@@ -3188,6 +3207,15 @@ html[data-theme="light"] .live-breeze-fallback-bar {
   background: rgba(254, 243, 199, 0.92);
   border-color: rgba(217, 119, 6, 0.36);
   color: #92400e;
+}
+html[data-theme="light"] .live-breeze-audition-btn {
+  background: rgba(15, 23, 42, 0.045);
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #111827;
+}
+html[data-theme="light"] .live-breeze-audition-btn:hover {
+  background: rgba(15, 23, 42, 0.09);
+  border-color: rgba(15, 23, 42, 0.24);
 }
 html[data-theme="light"] .habits-intent-row,
 html[data-theme="light"] .habits-note-item {

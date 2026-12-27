@@ -360,6 +360,9 @@ const els = {
   liveVoiceOutputSeg: document.getElementById('live-voice-output-seg'),
   btnLiveOutputNative: document.getElementById('btn-live-output-native'),
   btnLiveOutputBreeze: document.getElementById('btn-live-output-breeze'),
+  drwLiveBreezeVoiceRow: document.getElementById('drw-live-breeze-voice-row'),
+  drwSelLiveBreezeVoice: document.getElementById('drw-sel-live-breeze-voice'),
+  drwBtnLiveBreezeAudition: document.getElementById('drw-btn-live-breeze-audition'),
   drwLiveBreezeVoiceName: document.getElementById('drw-live-breeze-voice-name'),
   drwLiveBreezeFallbackBar: document.getElementById('drw-live-breeze-fallback-bar'),
   drwLiveBreezeFallbackText: document.getElementById('drw-live-breeze-fallback-text'),
@@ -3078,6 +3081,9 @@ function connectWs() {
       if (msg.tts_generation_mode) {
         syncTtsModeUi(msg.tts_generation_mode);
       }
+      if (msg.gemini_live && typeof msg.gemini_live === 'object') {
+        geminiLiveState = msg.gemini_live;
+      }
       renderPresets(msg.presets);
       if (activeVoiceCheck && !activeVoiceCheck.valid && activeVoiceCheck.code !== 'breeze_offline') {
         showAlert(activeVoiceCheck.message, { showPresetsBtn: true });
@@ -4158,6 +4164,83 @@ function populateLiveModelSelect(recommendedModels, currentModel) {
   sel.value = matched ? currentModel : '__custom__';
 }
 
+function renderLiveBreezeVoiceSelect(activeVoiceOverride = null) {
+  const sel = els.drwSelLiveBreezeVoice;
+  if (!sel) return;
+  const activePresetObj = presetsSnapshot?.presets?.find((p) => p.id === presetsSnapshot.active_id) || presetsSnapshot?.presets?.[0] || null;
+  const targetVoiceId = (
+    activeVoiceOverride !== null
+      ? String(activeVoiceOverride || '')
+      : (activePresetObj?.voice_id || geminiLiveState?.active_breeze_voice_id || '')
+  ).trim();
+
+  sel.replaceChildren();
+  if (voicesFetchError) {
+    const defOpt = document.createElement('option');
+    defOpt.value = '';
+    defOpt.textContent = '（Breeze 音色库暂不可用）';
+    sel.appendChild(defOpt);
+    if (targetVoiceId) {
+      const preserved = document.createElement('option');
+      preserved.value = targetVoiceId;
+      preserved.dataset.preserved = 'true';
+      preserved.textContent = `${targetVoiceId}（预设已保存）`;
+      sel.appendChild(preserved);
+      sel.value = targetVoiceId;
+    } else {
+      sel.value = '';
+    }
+  } else if (!breezeVoices.length) {
+    const defOpt = document.createElement('option');
+    defOpt.value = '';
+    defOpt.textContent = voicesLoadedOnce
+      ? '（当前无已保存 Breeze 音色）'
+      : '（正在读取本地 Breeze 音色库…）';
+    sel.appendChild(defOpt);
+    if (targetVoiceId) {
+      const preserved = document.createElement('option');
+      preserved.value = targetVoiceId;
+      preserved.dataset.preserved = 'true';
+      preserved.textContent = `${targetVoiceId}（预设已保存）`;
+      sel.appendChild(preserved);
+      sel.value = targetVoiceId;
+    } else {
+      sel.value = '';
+    }
+  } else {
+    if (!targetVoiceId) {
+      const defOpt = document.createElement('option');
+      defOpt.value = '';
+      defOpt.textContent = '（请选择本地 Breeze 音色）';
+      sel.appendChild(defOpt);
+    }
+    for (const v of breezeVoices) {
+      const opt = document.createElement('option');
+      opt.value = v.voice_id;
+      opt.textContent = v.label;
+      sel.appendChild(opt);
+    }
+    if (targetVoiceId) {
+      if (breezeVoices.some((v) => v.voice_id === targetVoiceId)) {
+        sel.value = targetVoiceId;
+      } else {
+        const preserved = document.createElement('option');
+        preserved.value = targetVoiceId;
+        preserved.dataset.preserved = 'true';
+        preserved.textContent = `${targetVoiceId}（未在当前音色库）`;
+        sel.appendChild(preserved);
+        sel.value = targetVoiceId;
+      }
+    } else {
+      sel.value = '';
+    }
+  }
+
+  if (els.drwBtnLiveBreezeAudition) {
+    els.drwBtnLiveBreezeAudition.disabled = !sel.value;
+  }
+}
+
 function syncVoiceEngineUi(mode, glState, { forceInputs = false, animate = false } = {}) {
   const nextMode = mode === 'gemini_live' ? 'gemini_live' : 'local_dual_brain';
   voiceEngineMode = nextMode;
@@ -4187,10 +4270,15 @@ function syncVoiceEngineUi(mode, glState, { forceInputs = false, animate = false
     els.drwGeminiLivePanel.hidden = !isLive;
   }
   const activePresetObj = presetsSnapshot?.presets?.find((p) => p.id === presetsSnapshot.active_id) || presetsSnapshot?.presets?.[0] || null;
-  const activeBreezeVoice = (geminiLiveState?.active_breeze_voice_id || activePresetObj?.voice_id || '').trim();
-  const activeBreezePresetName = (geminiLiveState?.active_breeze_preset_name || activePresetObj?.name || '').trim();
+  const activeBreezeVoice = (activePresetObj?.voice_id || geminiLiveState?.active_breeze_voice_id || '').trim();
+  const activeBreezePresetName = (activePresetObj?.name || geminiLiveState?.active_breeze_preset_name || '').trim();
   const nextLiveOut = geminiLiveState?.live_voice_output === 'local_breeze' ? 'local_breeze' : 'gemini_native';
   liveVoiceOutputMode = nextLiveOut;
+
+  if (els.drwLiveBreezeVoiceRow) {
+    els.drwLiveBreezeVoiceRow.hidden = nextLiveOut !== 'local_breeze';
+  }
+  renderLiveBreezeVoiceSelect(activeBreezeVoice);
 
   if (els.drwLiveBreezeVoiceName) {
     els.drwLiveBreezeVoiceName.textContent = activeBreezeVoice
@@ -4323,6 +4411,87 @@ function fallbackLiveToGeminiNative() {
 
 els.drwBtnLiveFallbackNative?.addEventListener('click', fallbackLiveToGeminiNative);
 els.btnAlertFallbackNative?.addEventListener('click', fallbackLiveToGeminiNative);
+
+els.drwSelLiveBreezeVoice?.addEventListener('change', async () => {
+  const nextVoiceId = (els.drwSelLiveBreezeVoice?.value || '').trim();
+  if (!nextVoiceId) return;
+  const active = presetsSnapshot?.presets?.find((p) => p.id === presetsSnapshot.active_id) || presetsSnapshot?.presets?.[0] || null;
+  if (!active || !active.id) {
+    setGeminiLiveMsg('当前未找到可更新的本地音色预设', true);
+    return;
+  }
+  if (els.drwSelLiveBreezeVoice) els.drwSelLiveBreezeVoice.disabled = true;
+  if (els.drwBtnLiveBreezeAudition) els.drwBtnLiveBreezeAudition.disabled = false;
+  try {
+    editingPresetId = active.id;
+    syncVoiceIdSelect(nextVoiceId);
+    const updatedPayload = { ...active, voice_id: nextVoiceId };
+    const res = await fetch(`/api/presets/${encodeURIComponent(active.id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(updatedPayload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setGeminiLiveMsg(data.error || '切换本地 Breeze 音色失败', true);
+      return;
+    }
+    if (geminiLiveState && typeof geminiLiveState === 'object') {
+      geminiLiveState = {
+        ...geminiLiveState,
+        active_breeze_voice_id: nextVoiceId,
+        active_breeze_preset_name: active.name || geminiLiveState.active_breeze_preset_name || '',
+      };
+    }
+    renderPresets(data);
+    setGeminiLiveMsg(`已即时切换本地 Breeze 音色：${nextVoiceId}（无需重连 Gemini Live）`, false);
+  } catch (err) {
+    setGeminiLiveMsg(`切换本地 Breeze 音色失败：${err?.message || err}`, true);
+  } finally {
+    if (els.drwSelLiveBreezeVoice) els.drwSelLiveBreezeVoice.disabled = false;
+  }
+});
+
+els.drwBtnLiveBreezeAudition?.addEventListener('click', async () => {
+  const selectedVoice = (els.drwSelLiveBreezeVoice?.value || '').trim();
+  if (!selectedVoice) {
+    setGeminiLiveMsg('请先选择一个本地 Breeze 音色', true);
+    return;
+  }
+  const active = presetsSnapshot?.presets?.find((p) => p.id === presetsSnapshot.active_id) || presetsSnapshot?.presets?.[0] || null;
+  player.unlock();
+  exitDemo();
+  auditionInFlight = true;
+  const payload = active
+    ? { ...active, voice_id: selectedVoice }
+    : {
+      name: 'Live 本地音色试听',
+      voice_id: selectedVoice,
+      instruction: 'Speak clearly and naturally at a steady pace.',
+      cfg_scale: 1.0,
+      seed: 42,
+      sample_text: '你好，这是本地 Breeze 定制音色试听。',
+    };
+  setGeminiLiveMsg(`正在试听本地 Breeze 音色「${selectedVoice}」…`, false);
+  try {
+    const res = await fetch('/api/audition', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preset: payload, text: payload.sample_text || '你好，这是本地 Breeze 定制音色试听。' }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      auditionInFlight = false;
+      setGeminiLiveMsg(data.error || '试听请求失败', true);
+      if (data.code === 'voice_invalid' || data.code === 'breeze_offline') {
+        showAlert(data.error, { showPresetsBtn: true });
+      }
+    }
+  } catch (err) {
+    auditionInFlight = false;
+    setGeminiLiveMsg(`试听请求失败：${err?.message || err}`, true);
+  }
+});
 
 // ── Local 3-Layer User Habits & Per-App Notes Card (v46) ──
 function setUserHabitsMsg(text, isErr = false) {
@@ -5504,6 +5673,14 @@ function renderPresets(snapshot) {
     else if (active) fillPresetForm(active);
   }
   updateVoiceStatusUi();
+  if (active && geminiLiveState && typeof geminiLiveState === 'object') {
+    geminiLiveState = {
+      ...geminiLiveState,
+      active_breeze_voice_id: active.voice_id || '',
+      active_breeze_preset_name: active.name || '',
+    };
+  }
+  renderLiveBreezeVoiceSelect(active?.voice_id || '');
   if (voiceEngineMode === 'gemini_live' || geminiLiveState) {
     syncVoiceEngineUi(voiceEngineMode, geminiLiveState, { animate: false });
   }
@@ -5612,6 +5789,7 @@ async function refreshBreezeVoices() {
       if (desiredVoiceId === null) desiredVoiceId = '';
     }
     updateVoiceStatusUi();
+    renderLiveBreezeVoiceSelect();
     if (backendVersion >= 5 && (activeAlertType !== 'other' || els.inlineAlert.hidden)) {
       showAlert(voicesFetchError, { breezeCheck: true });
     }
@@ -5675,6 +5853,7 @@ async function refreshBreezeVoices() {
       if (desiredVoiceId === null) desiredVoiceId = '';
     }
     updateVoiceStatusUi();
+    renderLiveBreezeVoiceSelect();
     if (activeVoiceCheck && !activeVoiceCheck.valid && (activeAlertType !== 'other' || els.inlineAlert.hidden)) {
       showAlert(activeVoiceCheck.message || '当前音色未通过校验。', { showPresetsBtn: true, breezeCheck: true });
     } else if (activeVoiceCheck?.valid && activeAlertType === 'breeze-check') {
@@ -5807,6 +5986,8 @@ window.__ORCA_VOICE_DEBUG__ = {
     dedupedLocalF8Events,
     drawerOpen: !els.drawer.hidden,
     selectedVoiceId: els.fVoiceId.value,
+    liveBreezeSelectedVoiceId: els.drwSelLiveBreezeVoice ? els.drwSelLiveBreezeVoice.value : '',
+    liveBreezeVoiceRowVisible: Boolean(els.drwLiveBreezeVoiceRow && !els.drwLiveBreezeVoiceRow.hidden),
     desiredVoiceId,
     activeVoiceCheck,
     voicesLoadedOnce,

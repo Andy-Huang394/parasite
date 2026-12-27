@@ -312,6 +312,7 @@ class CompanionServer:
                 "tts_generation_mode": self.bridge.get_tts_generation_mode(),
                 "active_voice_check": vcheck,
                 "thinking_filler": self.bridge.thinking_filler.snapshot(),
+                "gemini_live": self.bridge.get_gemini_live_snapshot(),
             }
         )
 

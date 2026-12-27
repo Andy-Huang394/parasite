@@ -623,6 +623,20 @@
                   <button type="button" class="live-voice-output-btn active" id="btn-live-output-native" data-live-output="gemini_native" role="radio" aria-checked="true">Gemini 原生音色</button>
                   <button type="button" class="live-voice-output-btn" id="btn-live-output-breeze" data-live-output="local_breeze" role="radio" aria-checked="false">本地 Breeze 定制音色</button>
                 </div>
+                <div class="field live-breeze-voice-picker" id="drw-live-breeze-voice-row" hidden>
+                  <label for="drw-sel-live-breeze-voice">当前本地 Breeze 音色</label>
+                  <div class="live-breeze-voice-controls">
+                    <select id="drw-sel-live-breeze-voice" aria-label="当前本地 Breeze 音色">
+                      <option value="">（正在读取本地 Breeze 音色库…）</option>
+                    </select>
+                    <button
+                      type="button"
+                      class="mini-btn live-breeze-audition-btn"
+                      id="drw-btn-live-breeze-audition"
+                      title="试听当前选中的本地 Breeze 音色（无需重连 Gemini Live）"
+                    >试听</button>
+                  </div>
+                </div>
                 <p class="d-target-hint" id="drw-live-voice-output-hint">
                   当前生效 Breeze 音色：<span class="mono" id="drw-live-breeze-voice-name">—</span>；支持运行时即时切换无需重启，切到本地 Breeze 后将静默丢弃云端音频并启用流式短句合并播报。
                 </p>

@@ -624,6 +624,7 @@ class GeminiLiveClient:
         on_resumption_update: Optional[Callable[[str, bool], None]] = None,
         on_go_away: Optional[Callable[[str], None]] = None,
         on_resumed: Optional[Callable[[str, str], None]] = None,
+        on_stale_handle_cleared: Optional[Callable[[str, int], None]] = None,
         system_prompt_suffix_provider: Optional[Callable[[], str]] = None,
     ):
         self._config = config
@@ -642,9 +643,11 @@ class GeminiLiveClient:
         self._on_resumption_update = on_resumption_update
         self._on_go_away = on_go_away
         self._on_resumed = on_resumed
+        self._on_stale_handle_cleared = on_stale_handle_cleared
         self._system_prompt_suffix_provider = system_prompt_suffix_provider
 
         self._lock = threading.RLock()
+        self._config_fingerprint: Tuple[str, str, str, str, str] = self._compute_config_fingerprint(config)
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
@@ -661,6 +664,9 @@ class GeminiLiveClient:
         self._resuming = False
         self._resumption_handle: str = ""
         self._resumption_resumable: bool = False
+        self._stale_handle_cleared_count: int = 0
+        self._last_stale_handle_reason: str = ""
+        self._last_handle_clear_reason: str = ""
         self._last_go_away_time_left: str = ""
         self._last_go_away_at: Optional[float] = None
         self._last_resume_reason: str = ""
@@ -692,6 +698,7 @@ class GeminiLiveClient:
             "go_away_received": 0,
             "resumption_reconnects": 0,
             "resumption_failures": 0,
+            "stale_handle_cleared_count": 0,
             "idle_disconnects": 0,
         }
 
@@ -726,22 +733,44 @@ class GeminiLiveClient:
             self._loop = holder[0]
             return self._loop
 
+    @staticmethod
+    def _compute_config_fingerprint(cfg: GeminiLiveConfig) -> Tuple[str, str, str, str, str]:
+        """Immutable session-binding config fingerprint (catches in-place mutations too)."""
+        return (
+            str(cfg.ws_url or "").strip(),
+            strip_model_prefix(cfg.model),
+            str(cfg.voice_name or "").strip(),
+            str(cfg.thinking_level or "").strip().lower(),
+            str(cfg.system_prompt or ""),
+        )
+
     def update_config(self, config: GeminiLiveConfig) -> None:
         with self._lock:
-            prev = self._config
-            if (
-                prev.ws_url != config.ws_url
-                or strip_model_prefix(prev.model) != strip_model_prefix(config.model)
-                or prev.voice_name != config.voice_name
-            ):
-                self._resumption_handle = ""
-                self._resumption_resumable = False
+            new_fp = self._compute_config_fingerprint(config)
+            changed = new_fp != self._config_fingerprint
             self._config = config
+            self._config_fingerprint = new_fp
+            if changed:
+                self.clear_resumption_handle(reason="config_changed")
 
-    def clear_resumption_handle(self) -> None:
+    def clear_resumption_handle(self, reason: str = "manual", *, count_as_stale: bool = False) -> bool:
+        """Clear saved sessionResumption handle. Returns True if a non-empty handle was cleared."""
+        clean_reason = str(reason or "manual").strip() or "manual"
+        cleared_count = 0
         with self._lock:
+            had_handle = bool(self._resumption_handle)
             self._resumption_handle = ""
             self._resumption_resumable = False
+            if had_handle:
+                self._last_handle_clear_reason = clean_reason
+                if count_as_stale:
+                    self._stale_handle_cleared_count += 1
+                    self._stats["stale_handle_cleared_count"] = self._stale_handle_cleared_count
+                    self._last_stale_handle_reason = clean_reason
+                    cleared_count = self._stale_handle_cleared_count
+        if had_handle and count_as_stale and self._on_stale_handle_cleared:
+            self._dispatch_callback(self._on_stale_handle_cleared, clean_reason, cleared_count)
+        return had_handle
 
     def note_bg_context_reinjected(self) -> None:
         with self._lock:
@@ -813,7 +842,12 @@ class GeminiLiveClient:
         return {"setup": setup_obj}
 
     def connect(self, *, timeout_s: float = 12.0, _is_resume: bool = False) -> Tuple[bool, str]:
-        """Connect to BidiGenerateContent and wait for `setupComplete`."""
+        """Connect to BidiGenerateContent and wait for `setupComplete`.
+
+        If a config change occurred (even in-place), proactively clears any stale handle first.
+        If a connection carrying a saved handle fails before `setupComplete`, automatically clears
+        the stale handle and retries once cleanly without a handle (never infinite loops).
+        """
         with self._lock:
             if self._closed:
                 return False, "client_closed"
@@ -822,6 +856,10 @@ class GeminiLiveClient:
             self._intentional_disconnect = False
             self._last_activity_at = time.monotonic()
             cfg = self._config
+            cur_fp = self._compute_config_fingerprint(cfg)
+            if cur_fp != self._config_fingerprint:
+                self._config_fingerprint = cur_fp
+                self.clear_resumption_handle(reason="config_changed")
 
         if not self._allow_external and not cfg.is_loopback():
             err = "隔离测试模式禁止连接真实外部 Gemini API（仅允许本机 127.0.0.1 / localhost Mock 服务）。"
@@ -844,11 +882,10 @@ class GeminiLiveClient:
         with self._lock:
             self._connection_state = "connecting"
             self._last_error = ""
-            self._stats["connect_attempts"] += 1
 
         fut = asyncio.run_coroutine_threadsafe(self._connect_async(cfg, api_key, timeout_s), loop)
         try:
-            ok, err = fut.result(timeout=timeout_s + 2.0)
+            ok, err = fut.result(timeout=(timeout_s * 2.0) + 3.0)
             return ok, err
         except Exception as exc:
             safe_err = str(exc).replace(api_key, "***") if api_key else str(exc)
@@ -857,8 +894,24 @@ class GeminiLiveClient:
                 self._last_error = safe_err
             return False, safe_err
 
-    async def _connect_async(self, cfg: GeminiLiveConfig, api_key: str, timeout_s: float) -> Tuple[bool, str]:
+    async def _connect_once_async(
+        self,
+        cfg: GeminiLiveConfig,
+        api_key: str,
+        timeout_s: float,
+    ) -> Tuple[bool, str, bool, str]:
+        """Single WebSocket dial + setup handshake.
+
+        Returns `(ok, error_msg, used_resumption_handle, handshake_fail_reason)`.
+        """
         await self._close_ws_async()
+        self._connected_evt.clear()
+        self._setup_complete_evt.clear()
+        with self._lock:
+            self._connection_state = "connecting"
+            self._last_error = ""
+            self._stats["connect_attempts"] += 1
+
         proxy = resolve_proxy_for_url(cfg.ws_url)
         headers: Dict[str, str] = {}
         if api_key:
@@ -879,7 +932,7 @@ class GeminiLiveClient:
             with self._lock:
                 self._connection_state = "error"
                 self._last_error = safe_err
-            return False, safe_err
+            return False, safe_err, False, "ws_connect_failed"
 
         with self._lock:
             self._session = session
@@ -889,6 +942,7 @@ class GeminiLiveClient:
             self._last_activity_at = time.monotonic()
 
         setup_payload = self.build_setup_payload()
+        used_handle = bool(((setup_payload.get("setup") or {}).get("sessionResumption") or {}).get("handle"))
         try:
             await ws.send_str(json.dumps(setup_payload, ensure_ascii=False))
             with self._lock:
@@ -899,20 +953,47 @@ class GeminiLiveClient:
             with self._lock:
                 self._connection_state = "error"
                 self._last_error = safe_err
-            return False, safe_err
+            return False, safe_err, used_handle, "setup_send_failed"
 
+        attempt_state: Dict[str, Any] = {
+            "setup_complete": False,
+            "done_evt": asyncio.Event(),
+            "close_code": None,
+            "reason": "",
+            "error": "",
+        }
         self._connected_evt.set()
-        self._recv_task = asyncio.create_task(self._recv_loop(ws, api_key))
+        self._recv_task = asyncio.create_task(self._recv_loop(ws, api_key, attempt_state))
 
         # Wait briefly for setupComplete
         deadline = time.monotonic() + min(timeout_s, 10.0)
         while time.monotonic() < deadline:
-            if self._setup_complete_evt.is_set():
-                return True, ""
-            if ws.closed:
+            if self._setup_complete_evt.is_set() or attempt_state["setup_complete"]:
+                return True, "", used_handle, ""
+            if attempt_state["done_evt"].is_set() or ws.closed:
+                if not attempt_state["done_evt"].is_set():
+                    try:
+                        await asyncio.wait_for(attempt_state["done_evt"].wait(), timeout=0.15)
+                    except Exception:
+                        pass
+                close_code = attempt_state.get("close_code")
+                if close_code is None:
+                    close_code = getattr(ws, "close_code", None)
+                if close_code is not None:
+                    fail_reason = f"handshake_closed_{close_code}"
+                elif attempt_state.get("error"):
+                    fail_reason = f"handshake_error:{str(attempt_state['error'])[:80]}"
+                elif attempt_state.get("reason"):
+                    fail_reason = f"handshake_{attempt_state['reason']}"
+                else:
+                    fail_reason = "handshake_closed_before_setup_complete"
                 with self._lock:
-                    err = self._last_error or "Gemini Live 连接在完成 setup 前关闭。"
-                return False, err
+                    err = self._last_error or attempt_state.get("error") or (
+                        f"Gemini Live 连接在完成 setup 前关闭（{fail_reason}）。"
+                    )
+                    self._connection_state = "error"
+                    self._last_error = err
+                return False, err, used_handle, fail_reason
             await asyncio.sleep(0.015)
 
         await self._close_ws_async()
@@ -920,10 +1001,33 @@ class GeminiLiveClient:
         with self._lock:
             self._connection_state = "error"
             self._last_error = err
+        return False, err, used_handle, "handshake_setup_timeout"
+
+    async def _connect_async(self, cfg: GeminiLiveConfig, api_key: str, timeout_s: float) -> Tuple[bool, str]:
+        ok, err, used_handle, fail_reason = await self._connect_once_async(cfg, api_key, timeout_s)
+        if ok:
+            return True, ""
+        # Auto-recover ONCE when a stale resumption handle causes handshake rejection before setupComplete
+        if used_handle and not self._closed and not self._intentional_disconnect:
+            self.clear_resumption_handle(reason=fail_reason or "stale_handle_rejected", count_as_stale=True)
+            ok2, err2, _, _ = await self._connect_once_async(cfg, api_key, timeout_s)
+            return ok2, err2
         return False, err
 
-    async def _recv_loop(self, ws: aiohttp.ClientWebSocketResponse, api_key: str) -> None:
+    async def _recv_loop(
+        self,
+        ws: aiohttp.ClientWebSocketResponse,
+        api_key: str,
+        attempt_state: Optional[Dict[str, Any]] = None,
+    ) -> None:
         disconnect_reason = ""
+        state = attempt_state if attempt_state is not None else {
+            "setup_complete": False,
+            "done_evt": asyncio.Event(),
+            "close_code": None,
+            "reason": "",
+            "error": "",
+        }
         try:
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.TEXT:
@@ -947,17 +1051,34 @@ class GeminiLiveClient:
                 except json.JSONDecodeError:
                     continue
                 if isinstance(data, dict):
-                    self._handle_server_json(data)
+                    if "error" in data and not state.get("setup_complete"):
+                        raw_err = data.get("error")
+                        if isinstance(raw_err, dict):
+                            err_msg = str(raw_err.get("message") or raw_err.get("status") or raw_err)
+                        else:
+                            err_msg = str(raw_err or "server_error")
+                        safe_err = err_msg.replace(api_key, "***") if api_key else err_msg
+                        state["error"] = safe_err
+                        with self._lock:
+                            self._last_error = safe_err
+                        disconnect_reason = f"server_error({safe_err[:80]})"
+                        break
+                    self._handle_server_json(data, state)
         except asyncio.CancelledError:
             disconnect_reason = "cancelled"
         except Exception as exc:
             disconnect_reason = str(exc).replace(api_key, "***") if api_key else str(exc)
+            state["error"] = disconnect_reason
             with self._lock:
                 self._last_error = disconnect_reason
-            if self._on_error:
+            if state.get("setup_complete") and self._on_error:
                 self._dispatch_callback(self._on_error, disconnect_reason)
         finally:
             close_code = getattr(ws, "close_code", None)
+            setup_was_complete = bool(state.get("setup_complete"))
+            state["close_code"] = close_code
+            state["reason"] = disconnect_reason
+            state["done_evt"].set()
             should_auto_resume = False
             is_idle_close = False
             with self._lock:
@@ -966,18 +1087,19 @@ class GeminiLiveClient:
                     if self._connection_state != "error":
                         self._connection_state = "disconnected"
                 idle_s = max(0.0, time.monotonic() - self._last_activity_at)
-                if close_code == 1008 or (close_code == 1000 and idle_s >= 110.0):
-                    is_idle_close = True
-                    self._stats["idle_disconnects"] += 1
-                elif (
-                    not self._closed
-                    and not self._intentional_disconnect
-                    and not self._resuming
-                    and disconnect_reason != "cancelled"
-                    and self._config.auto_resume_enabled
-                    and bool(self._resumption_handle)
-                ):
-                    should_auto_resume = True
+                if setup_was_complete:
+                    if close_code == 1008 or (close_code == 1000 and idle_s >= 110.0):
+                        is_idle_close = True
+                        self._stats["idle_disconnects"] += 1
+                    elif (
+                        not self._closed
+                        and not self._intentional_disconnect
+                        and not self._resuming
+                        and disconnect_reason != "cancelled"
+                        and self._config.auto_resume_enabled
+                        and bool(self._resumption_handle)
+                    ):
+                        should_auto_resume = True
             self._connected_evt.clear()
             self._setup_complete_evt.clear()
             final_reason = (
@@ -985,7 +1107,7 @@ class GeminiLiveClient:
                 if is_idle_close
                 else (disconnect_reason or "closed")
             )
-            if self._on_disconnected and disconnect_reason != "cancelled":
+            if setup_was_complete and self._on_disconnected and disconnect_reason != "cancelled":
                 self._dispatch_callback(self._on_disconnected, final_reason)
             if should_auto_resume:
                 self._schedule_auto_resume(reason=f"unexpected_disconnect({final_reason})")
@@ -1027,8 +1149,10 @@ class GeminiLiveClient:
 
         threading.Thread(target=_worker, name="gemini-live-auto-resume", daemon=True).start()
 
-    def _handle_server_json(self, data: Dict[str, Any]) -> None:
+    def _handle_server_json(self, data: Dict[str, Any], attempt_state: Optional[Dict[str, Any]] = None) -> None:
         if "setupComplete" in data or "setup_complete" in data:
+            if attempt_state is not None:
+                attempt_state["setup_complete"] = True
             with self._lock:
                 self._connection_state = "connected"
                 self._stats["setup_complete_count"] += 1
@@ -1410,6 +1534,9 @@ class GeminiLiveClient:
                 "go_away_count": int(self._stats.get("go_away_received", 0)),
                 "reconnect_count": int(self._stats.get("resumption_reconnects", 0)),
                 "failure_count": int(self._stats.get("resumption_failures", 0)),
+                "stale_handle_cleared_count": int(self._stale_handle_cleared_count),
+                "last_stale_handle_reason": self._last_stale_handle_reason,
+                "last_handle_clear_reason": self._last_handle_clear_reason,
                 "idle_disconnect_count": int(self._stats.get("idle_disconnects", 0)),
                 "bg_context_reinjected_count": int(self._bg_context_reinjected_count),
                 "last_go_away_time_left": self._last_go_away_time_left,
