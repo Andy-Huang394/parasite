@@ -1941,6 +1941,44 @@ html[data-state="error"] .dock-ptt-btn {
   color: var(--sub);
   line-height: 1.38;
 }
+.dc-gui-engine-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.024);
+  border: 1px solid var(--border);
+}
+.dc-gui-openai-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dc-gui-openai-panel[hidden] {
+  display: none;
+}
+.dc-gui-engine-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.dc-gui-test-msg {
+  font-size: 10.8px;
+  color: var(--sub);
+  flex: 1;
+  min-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dc-gui-test-msg[data-state="ok"] {
+  color: #34d399;
+}
+.dc-gui-test-msg[data-state="error"] {
+  color: var(--red);
+}
 .dc-gui-model-field {
   margin-bottom: 0;
 }
@@ -3285,6 +3323,16 @@ html[data-theme="light"] .desktop-control-card[data-enabled="false"] {
 html[data-theme="light"] .dc-toggle-row {
   background: rgba(15, 23, 42, 0.03);
   border-color: var(--border);
+}
+html[data-theme="light"] .dc-gui-engine-box {
+  background: rgba(15, 23, 42, 0.025);
+  border-color: var(--border);
+}
+html[data-theme="light"] .dc-gui-test-msg[data-state="ok"] {
+  color: #059669;
+}
+html[data-theme="light"] .dc-gui-test-msg[data-state="error"] {
+  color: #dc2626;
 }
 html[data-theme="light"] .dc-status-bar {
   background: rgba(15, 23, 42, 0.032);

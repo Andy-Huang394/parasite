@@ -700,14 +700,93 @@
                 </label>
               </div>
             </div>
-            <div class="field dc-gui-model-field">
-              <label for="drw-sel-gui-model">GUI 视觉操控模型（默认免费 · 429/503 自动兜底）</label>
-              <select id="drw-sel-gui-model" aria-label="GUI 视觉操控模型">
-                <option value="gemini-3-flash-preview">gemini-3-flash-preview（默认免费 · 推荐）</option>
-                <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（免费兜底 · 极速）</option>
-                <option value="gemini-3.1-flash-lite-preview">gemini-3.1-flash-lite-preview（3.1 轻量预览）</option>
-                <option value="gemini-3.5-flash">gemini-3.5-flash（3.5 标准视觉）</option>
-              </select>
+            <div class="dc-gui-engine-box" id="drw-gui-engine-box" data-provider="gemini_native">
+              <div class="dual-sub-head">
+                <span class="dual-sub-title">GUI 视觉操控引擎</span>
+                <span class="d-chip-badge mono" id="drw-gui-provider-badge">Gemini 原生 · 1067px</span>
+              </div>
+              <div class="field dc-gui-model-field">
+                <label for="drw-sel-gui-provider">视觉引擎协议</label>
+                <select id="drw-sel-gui-provider" aria-label="GUI 视觉引擎协议">
+                  <option value="gemini_native">Gemini 原生免费（429/503 自动兜底）</option>
+                  <option value="openai_compat">OpenAI · CPA 中转站（支持 gpt-6.1-terra）</option>
+                </select>
+              </div>
+              <div id="drw-gui-gemini-panel">
+                <div class="field dc-gui-model-field">
+                  <label for="drw-sel-gui-model">GUI 视觉操控模型（默认免费 · 429/503 自动兜底）</label>
+                  <select id="drw-sel-gui-model" aria-label="GUI 视觉操控模型">
+                    <option value="gemini-3-flash-preview">gemini-3-flash-preview（默认免费 · 推荐）</option>
+                    <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（免费兜底 · 极速）</option>
+                    <option value="gemini-3.1-flash-lite-preview">gemini-3.1-flash-lite-preview（3.1 轻量预览）</option>
+                    <option value="gemini-3.5-flash">gemini-3.5-flash（3.5 标准视觉）</option>
+                  </select>
+                </div>
+              </div>
+              <div id="drw-gui-openai-panel" class="dc-gui-openai-panel" hidden>
+                <div class="field dc-gui-model-field">
+                  <label for="drw-f-gui-openai-base-url">Base URL（OpenAI 官方或 CPA 中转站）</label>
+                  <input type="url" id="drw-f-gui-openai-base-url" value="https://api.openai.com/v1" placeholder="https://api.openai.com/v1 或 http://127.0.0.1:8317/v1" autocomplete="off" />
+                </div>
+                <div class="field-grid">
+                  <div class="field dc-gui-model-field">
+                    <label for="drw-sel-gui-openai-model-preset">推荐视觉模型</label>
+                    <select id="drw-sel-gui-openai-model-preset" aria-label="OpenAI / CPA 推荐视觉模型">
+                      <option value="gpt-6.1-terra">gpt-6.1-terra（极速推荐）</option>
+                      <option value="gpt-5.4">gpt-5.4（高精度）</option>
+                      <option value="gpt-4o">gpt-4o（经典稳定）</option>
+                      <option value="deepseek-vl">deepseek-vl（开源兼容）</option>
+                      <option value="__custom__">自定义模型 ID…</option>
+                    </select>
+                  </div>
+                  <div class="field dc-gui-model-field">
+                    <label for="drw-f-gui-openai-model">模型 ID</label>
+                    <input type="text" id="drw-f-gui-openai-model" value="gpt-6.1-terra" placeholder="gpt-6.1-terra" autocomplete="off" />
+                  </div>
+                </div>
+                <div class="field-grid">
+                  <div class="field dc-gui-model-field">
+                    <label for="drw-sel-gui-effort">reasoning_effort</label>
+                    <select id="drw-sel-gui-effort" aria-label="GUI 视觉模型 reasoning_effort">
+                      <option value="none">none（极速推荐）</option>
+                      <option value="low">low（轻度思考）</option>
+                      <option value="medium">medium</option>
+                      <option value="">不传</option>
+                    </select>
+                  </div>
+                  <div class="field dc-gui-model-field">
+                    <label for="drw-sel-gui-api-format">接口协议</label>
+                    <select id="drw-sel-gui-api-format" aria-label="OpenAI 兼容接口协议">
+                      <option value="auto">auto（自动适配）</option>
+                      <option value="chat_completions">/v1/chat/completions</option>
+                      <option value="responses">/v1/responses</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="field-grid">
+                  <div class="field dc-gui-model-field">
+                    <label for="drw-sel-gui-service-tier">service_tier</label>
+                    <select id="drw-sel-gui-service-tier" aria-label="OpenAI service_tier">
+                      <option value="auto">auto（默认）</option>
+                      <option value="fast">fast（极速通道）</option>
+                      <option value="priority">priority</option>
+                    </select>
+                  </div>
+                  <div class="field dc-gui-model-field">
+                    <label for="drw-f-gui-openai-key-env">密钥环境变量名</label>
+                    <input type="text" id="drw-f-gui-openai-key-env" value="OPENAI_API_KEY" placeholder="OPENAI_API_KEY / CPA_API_KEY" autocomplete="off" />
+                  </div>
+                </div>
+                <div class="field dc-gui-model-field">
+                  <label for="drw-f-gui-openai-key">临时内存密钥（仅当前会话 · 绝不落盘）</label>
+                  <input type="password" id="drw-f-gui-openai-key" placeholder="留空读取上方环境变量" autocomplete="off" />
+                </div>
+              </div>
+              <div class="dc-gui-engine-actions">
+                <button type="button" class="mini-btn" id="drw-btn-save-gui-engine" hidden>应用引擎配置</button>
+                <button type="button" class="mini-btn" id="drw-btn-test-gui-model" title="发送最小文本探针验证当前视觉模型连通性与延迟（绝不落盘密钥）">测试连通性</button>
+                <span class="dc-gui-test-msg" id="drw-gui-test-msg" role="status"></span>
+              </div>
             </div>
             <div class="dc-actions-row">
               <button type="button" class="btn-danger dc-emergency-btn" id="drw-btn-desktop-emergency-stop" title="立即清空待确认令牌并中止排队桌面动作（同 Esc）">紧急停止 · Esc</button>

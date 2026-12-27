@@ -57,7 +57,7 @@ from screen_frames import (
 )
 
 
-DESKTOP_CONTROL_VERSION = 42
+DESKTOP_CONTROL_VERSION = 43
 CONFIRMATION_TOKEN_TTL_S = 30.0
 WINDOW_SELECTION_TOKEN_TTL_S = 30.0
 APP_INDEX_DEFAULT_TTL_S = 600.0
@@ -428,6 +428,20 @@ _WINDOW_ACTION_ALIASES: Dict[str, str] = {
     "变小": "shrink",
     "变小一点": "shrink",
     "小一点": "shrink",
+    "把框缩小": "shrink",
+    "框缩小": "shrink",
+    "框缩小一点": "shrink",
+    "框缩小点": "shrink",
+    "把框变小": "shrink",
+    "把框变小一点": "shrink",
+    "框变小": "shrink",
+    "框小一点": "shrink",
+    "把窗缩小": "shrink",
+    "窗缩小": "shrink",
+    "把界面缩小": "shrink",
+    "界面缩小": "shrink",
+    "把窗口缩小": "shrink",
+    "窗口缩小": "shrink",
     "enlarge": "enlarge",
     "bigger": "enlarge",
     "larger": "enlarge",
@@ -440,6 +454,20 @@ _WINDOW_ACTION_ALIASES: Dict[str, str] = {
     "变大": "enlarge",
     "变大一点": "enlarge",
     "大一点": "enlarge",
+    "把框放大": "enlarge",
+    "框放大": "enlarge",
+    "框放大一点": "enlarge",
+    "框放大点": "enlarge",
+    "把框变大": "enlarge",
+    "把框变大一点": "enlarge",
+    "框变大": "enlarge",
+    "框大一点": "enlarge",
+    "把窗放大": "enlarge",
+    "窗放大": "enlarge",
+    "把界面放大": "enlarge",
+    "界面放大": "enlarge",
+    "把窗口放大": "enlarge",
+    "窗口放大": "enlarge",
     "resize": "resize",
     "scale": "resize",
     "set_size": "resize",
@@ -561,6 +589,10 @@ PROTECTED_SHELL_CLASSES = frozenset(
         "workerw",
         "shell_traywnd",
         "shell_secondarytraywnd",
+        "traynotifywnd",
+        "statusbarwnd",
+        "cef-osc-widget",
+        "qt51514wxtrayiconmessagewindowclass",
         "windows.ui.core.corewindow",
         "dv2controlhost",
         "ms_candidateswindow",
@@ -572,6 +604,9 @@ PROTECTED_SHELL_TITLES = frozenset(
         "program manager",
         "windows input experience",
         "microsoft text input application",
+        "statusbarwnd",
+        "traynotifywnd",
+        "cef-osc-widget",
         "start",
         "开始",
         "任务栏",
@@ -579,6 +614,32 @@ PROTECTED_SHELL_TITLES = frozenset(
         "桌面",
     }
 )
+
+WIDGET_WINDOW_CLASSES = frozenset(
+    {
+        "statusbarwnd",
+        "traynotifywnd",
+        "shell_traywnd",
+        "shell_secondarytraywnd",
+        "progman",
+        "workerw",
+        "cef-osc-widget",
+        "qt51514wxtrayiconmessagewindowclass",
+        "tooltips_class32",
+        "ime",
+        "msctfime ui",
+    }
+)
+
+WIDGET_WINDOW_CLASS_SUBSTRINGS: Tuple[str, ...] = (
+    "trayiconmessagewindowclass",
+    "cef-osc-widget",
+    "statusbarwnd",
+)
+
+MIN_BUSINESS_WINDOW_WIDTH = 220
+MIN_BUSINESS_WINDOW_HEIGHT = 140
+WS_EX_TOOLWINDOW_FLAG = 0x00000080
 
 # Built-in safe application alias map: canonical key -> metadata
 SAFE_APP_SPECS: Dict[str, Dict[str, Any]] = {
@@ -1296,10 +1357,71 @@ def is_protected_shell_window(win: Dict[str, Any]) -> bool:
     proc = str(win.get("process_name") or "").strip().lower()
     if cls in PROTECTED_SHELL_CLASSES:
         return True
+    if cls and any(sub in cls for sub in WIDGET_WINDOW_CLASS_SUBSTRINGS):
+        return True
     if title in PROTECTED_SHELL_TITLES:
         return True
     if proc == "explorer.exe" and (not title or title in PROTECTED_SHELL_TITLES or cls in PROTECTED_SHELL_CLASSES):
         return True
+    return False
+
+
+def is_tool_or_widget_window(
+    win: Dict[str, Any],
+    *,
+    min_width: int = MIN_BUSINESS_WINDOW_WIDTH,
+    min_height: int = MIN_BUSINESS_WINDOW_HEIGHT,
+) -> bool:
+    """Return True if `win` is a WS_EX_TOOLWINDOW widget, known tray/status/overlay widget,
+    or a tiny non-minimized floating widget (< 220x140) that should NOT be auto-selected as
+    the default foreground business software window.
+    """
+    if not isinstance(win, dict):
+        return True
+    if win.get("is_tool_window") is True:
+        return True
+    try:
+        ex_style = int(win.get("ex_style") or 0)
+    except (TypeError, ValueError):
+        ex_style = 0
+    if ex_style & WS_EX_TOOLWINDOW_FLAG:
+        return True
+
+    cls_l = str(win.get("class_name") or "").strip().lower()
+    title_l = str(win.get("title") or "").strip().lower()
+    if cls_l in WIDGET_WINDOW_CLASSES or cls_l in PROTECTED_SHELL_CLASSES:
+        return True
+    if cls_l and any(sub in cls_l for sub in WIDGET_WINDOW_CLASS_SUBSTRINGS):
+        return True
+    if title_l in PROTECTED_SHELL_TITLES:
+        return True
+
+    # Only check small-dimension widget filter when window is not minimized (minimized windows have -32000 dummy rects)
+    if win.get("minimized") is not True:
+        w_val: Optional[int] = None
+        h_val: Optional[int] = None
+        rect = win.get("rect")
+        if isinstance(rect, (tuple, list)) and len(rect) == 4:
+            try:
+                w_val = int(rect[2]) - int(rect[0])
+                h_val = int(rect[3]) - int(rect[1])
+            except (TypeError, ValueError):
+                w_val, h_val = None, None
+        elif isinstance(rect, dict) and all(k in rect for k in ("left", "top", "right", "bottom")):
+            try:
+                w_val = int(rect["right"]) - int(rect["left"])
+                h_val = int(rect["bottom"]) - int(rect["top"])
+            except (TypeError, ValueError):
+                w_val, h_val = None, None
+        elif "width" in win and "height" in win:
+            try:
+                w_val = int(win["width"])
+                h_val = int(win["height"])
+            except (TypeError, ValueError):
+                w_val, h_val = None, None
+        if w_val is not None and h_val is not None:
+            if w_val < int(min_width) or h_val < int(min_height):
+                return True
     return False
 
 
@@ -2625,6 +2747,26 @@ class NullBlockedDesktopExecutor:
     def get_screen_rect(self) -> Optional[Tuple[int, int, int, int]]:
         return (0, 0, 1920, 1080)
 
+    def hide_window(self, hwnd: int) -> bool:
+        """Temporarily hide a window (e.g. parasite floating overlay dodging a click point) via SW_HIDE."""
+        if os.name != "nt" or not hwnd:
+            return False
+        try:
+            _user32.ShowWindow(int(hwnd), _SW_HIDE)
+            return True
+        except Exception:
+            return False
+
+    def show_window_noactivate(self, hwnd: int) -> bool:
+        """Restore a temporarily hidden window without stealing foreground focus via SW_SHOWNOACTIVATE."""
+        if os.name != "nt" or not hwnd:
+            return False
+        try:
+            _user32.ShowWindow(int(hwnd), _SW_SHOWNOACTIVATE)
+            return True
+        except Exception:
+            return False
+
     def window_at_point(self, x: int, y: int) -> Optional[Dict[str, Any]]:
         return None
 
@@ -2635,10 +2777,14 @@ if os.name == "nt":
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
+    _SW_HIDE = 0
     _SW_MAXIMIZE = 3
+    _SW_SHOWNOACTIVATE = 4
     _SW_SHOW = 5
     _SW_MINIMIZE = 6
     _SW_RESTORE = 9
+    _GWL_EXSTYLE = -20
+    _WS_EX_TOOLWINDOW = 0x00000080
     _WM_CLOSE = 0x0010
     _WM_SYSCOMMAND = 0x0112
     _SC_MINIMIZE = 0xF020
@@ -2787,6 +2933,8 @@ if os.name == "nt":
     _user32.GetMonitorInfoW.restype = wintypes.BOOL
     _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(_RECT)]
     _user32.GetWindowRect.restype = wintypes.BOOL
+    _user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.GetWindowLongW.restype = ctypes.c_long
     _user32.SetWindowPos.argtypes = [
         wintypes.HWND,
         wintypes.HWND,
@@ -3262,16 +3410,28 @@ class Win32DesktopExecutor:
                 proc_name = self._query_process_name(pid)
                 minimized = bool(_user32.IsIconic(hwnd))
                 maximized = bool(_user32.IsZoomed(hwnd))
+                ex_style = int(_user32.GetWindowLongW(hwnd, _GWL_EXSTYLE))
+                is_tool_win = bool(ex_style & _WS_EX_TOOLWINDOW)
+                rect_tuple: Optional[Tuple[int, int, int, int]] = None
+                if not minimized:
+                    rc = _RECT()
+                    if _user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+                        rect_tuple = (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
                 entry = {
                     "hwnd": int(hwnd),
                     "title": title,
                     "process_name": proc_name,
                     "class_name": cls_name,
                     "pid": pid,
+                    "ex_style": ex_style,
+                    "is_tool_window": is_tool_win,
                     "minimized": minimized,
                     "maximized": maximized,
+                    **({"rect": rect_tuple} if rect_tuple is not None else {}),
                 }
                 if is_protected_shell_window(entry):
+                    return True
+                if not is_self_parasite_window(entry, self_pid=self._self_pid) and is_tool_or_widget_window(entry):
                     return True
                 if ft:
                     if ft not in title.lower() and ft not in proc_name.lower():
@@ -3728,6 +3888,26 @@ class Win32DesktopExecutor:
             return None
         return get_virtual_screen_rect_win32()
 
+    def hide_window(self, hwnd: int) -> bool:
+        """Temporarily hide a window (e.g. parasite floating overlay dodging a click point) via SW_HIDE."""
+        if os.name != "nt" or not hwnd:
+            return False
+        try:
+            _user32.ShowWindow(int(hwnd), _SW_HIDE)
+            return True
+        except Exception:
+            return False
+
+    def show_window_noactivate(self, hwnd: int) -> bool:
+        """Restore a temporarily hidden window without stealing foreground focus via SW_SHOWNOACTIVATE."""
+        if os.name != "nt" or not hwnd:
+            return False
+        try:
+            _user32.ShowWindow(int(hwnd), _SW_SHOWNOACTIVATE)
+            return True
+        except Exception:
+            return False
+
     def window_at_point(self, x: int, y: int) -> Optional[Dict[str, Any]]:
         """Inspect top-level window located at physical pixel `(x, y)`."""
         if os.name != "nt":
@@ -4085,6 +4265,7 @@ class DesktopActionManager:
         human_takeover_detector: Optional[Callable[[], Tuple[bool, str]]] = None,
         patch_mad_threshold: float = DEFAULT_PATCH_MAD_THRESHOLD,
         on_act_state_change: Optional[Callable[[bool], None]] = None,
+        dodge_settle_s: Optional[float] = None,
     ):
         self.config_path = Path(config_path) if config_path is not None else None
         self._executor: DesktopExecutor = executor if executor is not None else Win32DesktopExecutor(self_pid=self_pid)
@@ -4103,6 +4284,11 @@ class DesktopActionManager:
         self._human_takeover_detector = human_takeover_detector
         self._patch_mad_threshold = max(1.0, float(patch_mad_threshold))
         self._on_act_state_change = on_act_state_change
+        self._dodge_settle_s: float = (
+            max(0.0, float(dodge_settle_s))
+            if dodge_settle_s is not None
+            else (0.025 if isinstance(self._executor, Win32DesktopExecutor) else 0.0)
+        )
         self._turn_click_count: int = 0
         self._desktop_act_active: bool = False
 
@@ -4351,6 +4537,107 @@ class DesktopActionManager:
             if l <= px < r and t <= py < b:
                 return dict(w)
         return None
+
+    def _find_underlying_business_window_at_point(
+        self,
+        px: int,
+        py: int,
+        *,
+        target_win: Optional[Dict[str, Any]] = None,
+        cached_windows: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Find the nearest visible non-parasite window underneath parasite at physical `(px, py)`.
+
+        Returns the underlying window dict (including sensitive windows so callers can block them
+        with `blocked_sensitive_window`), or `None` if only parasite / desktop shell is at `(px, py)`.
+        """
+        wins = cached_windows if cached_windows is not None else (self._executor.list_windows("") or [])
+        for w in wins:
+            if not isinstance(w, dict) or w.get("minimized") is True or w.get("visible") is False:
+                continue
+            if is_self_parasite_window(w, self_pid=self._self_pid):
+                continue
+            if is_protected_shell_window(w):
+                continue
+            if is_tool_or_widget_window(w):
+                continue
+            rect = _extract_bbox_tuple(w.get("rect"))
+            if rect is None:
+                continue
+            l, t, r, b = rect
+            if l <= px < r and t <= py < b:
+                return dict(w)
+        if isinstance(target_win, dict) and not is_self_parasite_window(target_win, self_pid=self._self_pid):
+            if not is_protected_shell_window(target_win):
+                trect = _extract_bbox_tuple(target_win.get("rect"))
+                if trect is not None and trect[0] <= px < trect[2] and trect[1] <= py < trect[3]:
+                    return dict(target_win)
+        return None
+
+    def _prepare_parasite_dodge(
+        self,
+        hit_win: Dict[str, Any],
+        px: int,
+        py: int,
+        *,
+        target_win: Optional[Dict[str, Any]],
+        cached_windows: Sequence[Dict[str, Any]],
+        sensitive_kws: Sequence[str],
+    ) -> Tuple[str, Dict[str, Any]]:
+        """Decide whether a click/drag/scroll hitting parasite can safely dodge (`SW_HIDE -> act -> SW_SHOWNOACTIVATE`)
+        or must be blocked (`protected_window` / `blocked_sensitive_window`).
+        """
+        underlying = self._find_underlying_business_window_at_point(
+            px,
+            py,
+            target_win=target_win,
+            cached_windows=cached_windows,
+        )
+        if underlying is None:
+            return (
+                "block",
+                {
+                    "ok": False,
+                    "blocked": True,
+                    "error_code": "protected_window",
+                    "error": "点击坐标落入 parasite 自身窗口且下方无业务窗口，已禁止点击。",
+                },
+            )
+        under_kw = match_sensitive_window(underlying, sensitive_kws)
+        if under_kw is not None:
+            return (
+                "block",
+                {
+                    "ok": False,
+                    "blocked": True,
+                    "error_code": "blocked_sensitive_window",
+                    "matched_keyword": under_kw,
+                    "window_title": str(underlying.get("title") or ""),
+                    "error": f"parasite 下方目标窗口命中敏感隐私黑名单（{under_kw}），已禁止点击。",
+                },
+            )
+        hide_fn = getattr(self._executor, "hide_window", None)
+        show_fn = getattr(self._executor, "show_window_noactivate", None)
+        parasite_hwnd = int(hit_win.get("hwnd") or 0)
+        if not (callable(hide_fn) and callable(show_fn) and parasite_hwnd > 0):
+            return (
+                "block",
+                {
+                    "ok": False,
+                    "blocked": True,
+                    "error_code": "protected_window",
+                    "error": "点击坐标落入 parasite 自身窗口，已禁止点击。",
+                },
+            )
+        return (
+            "dodge",
+            {
+                "parasite_hwnd": parasite_hwnd,
+                "underlying_win": underlying,
+                "hide_fn": hide_fn,
+                "show_fn": show_fn,
+            },
+        )
 
     def emergency_stop(self, reason: str = "manual_emergency_stop") -> Dict[str, Any]:
         """Set abort flag, immediately clear all pending confirmation tokens, and abort queued actions."""
@@ -5106,6 +5393,8 @@ class DesktopActionManager:
         raw_q = str(query or "").strip()
         parsed_q = clean_app_or_window_query(raw_q)
         q = parsed_q["cleaned"] if raw_q else ""
+        if q in ("框", "窗", "窗口", "界面", "页面", "当前", "这个", "那个", "它"):
+            q = ""
 
         def _exec(is_aborted: Callable[[], bool]) -> Dict[str, Any]:
             if is_aborted():
@@ -5138,7 +5427,7 @@ class DesktopActionManager:
                     if not isinstance(w, dict):
                         continue
                     prot, _ = is_protected_window_action_target(w, self_pid=self._self_pid)
-                    if prot:
+                    if prot or is_tool_or_widget_window(w):
                         skipped_protected += 1
                         continue
                     if w.get("minimized"):
@@ -5294,7 +5583,9 @@ class DesktopActionManager:
                 auto_selected = True
                 candidates = [
                     w for w in all_wins
-                    if isinstance(w, dict) and not is_protected_window_action_target(w, self_pid=self._self_pid)[0]
+                    if isinstance(w, dict)
+                    and not is_protected_window_action_target(w, self_pid=self._self_pid)[0]
+                    and not is_tool_or_widget_window(w)
                 ]
                 if not candidates:
                     self._record_event(
@@ -5952,38 +6243,46 @@ class DesktopActionManager:
                     }
 
             hit_win = self._inspect_window_at_point(px, py, cached_windows=_get_wins())
+            dodge_info: Optional[Dict[str, Any]] = None
             if isinstance(hit_win, dict):
                 if is_self_parasite_window(hit_win, self_pid=self._self_pid):
-                    self._record_event(
-                        tool="desktop_click",
-                        status="blocked",
-                        risk_level="high",
-                        summary=f"点击坐标落入 parasite 自身窗口，已拦截：({px}, {py})",
-                        detail={"error_code": "protected_window", "x": px, "y": py, "window_title": hit_win.get("title", "")},
+                    dodge_decision, dodge_payload = self._prepare_parasite_dodge(
+                        hit_win,
+                        px,
+                        py,
+                        target_win=target_win,
+                        cached_windows=_get_wins(),
+                        sensitive_kws=sensitive_kws,
                     )
-                    return {
-                        "ok": False,
-                        "blocked": True,
-                        "error_code": "protected_window",
-                        "error": "点击坐标落入 parasite 自身窗口，已禁止点击。",
-                    }
-                hit_kw = match_sensitive_window(hit_win, sensitive_kws)
-                if hit_kw is not None:
-                    self._record_event(
-                        tool="desktop_click",
-                        status="blocked",
-                        risk_level="high",
-                        summary=f"点击坐标落入敏感隐私窗口（{hit_kw}），已拦截",
-                        detail={"error_code": "blocked_sensitive_window", "matched_keyword": hit_kw, "x": px, "y": py},
-                    )
-                    return {
-                        "ok": False,
-                        "blocked": True,
-                        "error_code": "blocked_sensitive_window",
-                        "matched_keyword": hit_kw,
-                        "window_title": str(hit_win.get("title") or ""),
-                        "error": f"点击坐标落入敏感隐私窗口（{hit_kw}），已禁止点击。",
-                    }
+                    if dodge_decision != "dodge":
+                        err_code = str(dodge_payload.get("error_code") or "protected_window")
+                        self._record_event(
+                            tool="desktop_click",
+                            status="blocked",
+                            risk_level="high",
+                            summary=f"点击坐标落入受保护区域，已拦截（{err_code}）：({px}, {py})",
+                            detail={"error_code": err_code, "x": px, "y": py, "window_title": hit_win.get("title", "")},
+                        )
+                        return dodge_payload
+                    dodge_info = dodge_payload
+                else:
+                    hit_kw = match_sensitive_window(hit_win, sensitive_kws)
+                    if hit_kw is not None:
+                        self._record_event(
+                            tool="desktop_click",
+                            status="blocked",
+                            risk_level="high",
+                            summary=f"点击坐标落入敏感隐私窗口（{hit_kw}），已拦截",
+                            detail={"error_code": "blocked_sensitive_window", "matched_keyword": hit_kw, "x": px, "y": py},
+                        )
+                        return {
+                            "ok": False,
+                            "blocked": True,
+                            "error_code": "blocked_sensitive_window",
+                            "matched_keyword": hit_kw,
+                            "window_title": str(hit_win.get("title") or ""),
+                            "error": f"点击坐标落入敏感隐私窗口（{hit_kw}），已禁止点击。",
+                        }
 
             # 4b. Pre-click foreground window & local pixel-patch verification (v37/v40 anti-misclick)
             meta_matches_bbox = (
@@ -6038,9 +6337,13 @@ class DesktopActionManager:
                                 "error": "目标前台窗口已切走，为防止误点已拒绝本次点击；请先调用 look_at_screen 重看最新画面。",
                             }
 
-            if self._compare_patch_at is not None and (
-                bbox_source == "last_capture_meta"
-                or (bbox_source == "explicit_frame_bbox" and meta_matches_bbox)
+            if (
+                dodge_info is None
+                and self._compare_patch_at is not None
+                and (
+                    bbox_source == "last_capture_meta"
+                    or (bbox_source == "explicit_frame_bbox" and meta_matches_bbox)
+                )
             ):
                 try:
                     patch_res = self._compare_patch_at(px, py, radius=32, threshold=self._patch_mad_threshold)
@@ -6108,7 +6411,8 @@ class DesktopActionManager:
                 }
 
             # 6. High-risk click secondary confirmation (30s single-use token)
-            win_desc = str((hit_win or target_win or {}).get("title") or ("全屏" if clean_scope == "screen" else "活动窗口"))
+            eff_win_obj = (dodge_info["underlying_win"] if dodge_info is not None else (hit_win or target_win)) or {}
+            win_desc = str(eff_win_obj.get("title") or ("全屏" if clean_scope == "screen" else "活动窗口"))
             if is_high_risk:
                 fp = json.dumps(
                     {
@@ -6142,7 +6446,7 @@ class DesktopActionManager:
                 if gate is not None:
                     return gate
 
-            # 7. Execute click via injected executor with Pointer Lease cursor restore
+            # 7. Execute click via injected executor with Pointer Lease cursor restore & optional parasite auto-dodge
             get_cur_fn = getattr(self._executor, "get_cursor_pos", None)
             set_cur_fn = getattr(self._executor, "set_cursor_pos", None)
             manage_lease = (
@@ -6158,7 +6462,69 @@ class DesktopActionManager:
                         orig_cursor = (int(cpos[0]), int(cpos[1]))
                 except Exception:
                     orig_cursor = None
+
+            dodged_parasite = False
+            dodged_hwnd = 0
             try:
+                if dodge_info is not None:
+                    dodged_hwnd = int(dodge_info["parasite_hwnd"])
+                    hide_ok = bool(dodge_info["hide_fn"](dodged_hwnd))
+                    if not hide_ok:
+                        self._record_event(
+                            tool="desktop_click",
+                            status="blocked",
+                            risk_level="high",
+                            summary=f"parasite 浮窗避让隐藏失败，已安全拦截点击：({px}, {py})",
+                            detail={"error_code": "protected_window", "x": px, "y": py, "dodged_hwnd": dodged_hwnd},
+                        )
+                        return {
+                            "ok": False,
+                            "blocked": True,
+                            "error_code": "protected_window",
+                            "error": "parasite 浮窗临时避让失败，为防误点自身已拦截本次点击。",
+                        }
+                    dodged_parasite = True
+                    if self._dodge_settle_s > 0:
+                        time.sleep(self._dodge_settle_s)
+                    # Re-check exposed window at (px, py) after hiding parasite (if executor provides live window_at_point)
+                    wap_fn = getattr(self._executor, "window_at_point", None)
+                    if callable(wap_fn):
+                        try:
+                            exposed = wap_fn(px, py)
+                        except Exception:
+                            exposed = None
+                        if isinstance(exposed, dict):
+                            if is_self_parasite_window(exposed, self_pid=self._self_pid) or is_protected_shell_window(exposed):
+                                self._record_event(
+                                    tool="desktop_click",
+                                    status="blocked",
+                                    risk_level="high",
+                                    summary=f"避让后目标点仍为受保护窗口，已安全拦截：({px}, {py})",
+                                    detail={"error_code": "protected_window", "x": px, "y": py, "window_title": exposed.get("title", "")},
+                                )
+                                return {
+                                    "ok": False,
+                                    "blocked": True,
+                                    "error_code": "protected_window",
+                                    "error": "避让后下方无有效业务窗口，已禁止点击。",
+                                }
+                            exp_kw = match_sensitive_window(exposed, sensitive_kws)
+                            if exp_kw is not None:
+                                self._record_event(
+                                    tool="desktop_click",
+                                    status="blocked",
+                                    risk_level="high",
+                                    summary=f"避让后目标点命中敏感隐私窗口（{exp_kw}），已拦截",
+                                    detail={"error_code": "blocked_sensitive_window", "matched_keyword": exp_kw, "x": px, "y": py},
+                                )
+                                return {
+                                    "ok": False,
+                                    "blocked": True,
+                                    "error_code": "blocked_sensitive_window",
+                                    "matched_keyword": exp_kw,
+                                    "window_title": str(exposed.get("title") or ""),
+                                    "error": f"避让后目标窗口命中敏感隐私黑名单（{exp_kw}），已禁止点击。",
+                                }
                 res = self._executor.click_at(px, py, button=clean_button, is_aborted=is_aborted)
             finally:
                 if manage_lease and orig_cursor is not None:
@@ -6166,9 +6532,19 @@ class DesktopActionManager:
                         set_cur_fn(orig_cursor[0], orig_cursor[1])
                     except Exception:
                         pass
+                if dodged_parasite and dodge_info is not None:
+                    try:
+                        if self._dodge_settle_s > 0:
+                            time.sleep(min(self._dodge_settle_s, 0.015))
+                        dodge_info["show_fn"](dodged_hwnd)
+                    except Exception:
+                        pass
             if manage_lease and orig_cursor is not None and isinstance(res, dict) and res.get("ok"):
                 res.setdefault("cursor_restored", True)
                 res.setdefault("original_cursor", [orig_cursor[0], orig_cursor[1]])
+            if dodged_parasite and isinstance(res, dict):
+                res["parasite_dodged"] = True
+                res["dodged_hwnd"] = dodged_hwnd
             if res.get("ok"):
                 with self._state_lock:
                     self._turn_click_count += 1
@@ -6208,6 +6584,8 @@ class DesktopActionManager:
                         "turn_click_count": new_count,
                         "max_click_steps": max_steps,
                         "click_marker_flashed": bool(isinstance(click_marker_info, dict) and click_marker_info.get("ok")),
+                        "parasite_dodged": bool(dodged_parasite),
+                        **({"dodged_hwnd": dodged_hwnd} if dodged_parasite else {}),
                     },
                 )
                 return {
@@ -6226,6 +6604,8 @@ class DesktopActionManager:
                     "turn_click_count": new_count,
                     "max_click_steps": max_steps,
                     "click_marker": click_marker_info,
+                    "parasite_dodged": bool(dodged_parasite),
+                    **({"dodged_hwnd": dodged_hwnd} if dodged_parasite else {}),
                 }
             if res.get("aborted"):
                 self._record_event(

@@ -57,6 +57,15 @@
 
 ## 核心亮点
 
+- **v43 实测三项工程缺陷精修、1067px 极速截帧与可插拔 OpenAI / CPA 视觉引擎（`backend_version=43`）**：
+  - **过滤挂件小窗与「框/窗/界面」快速缩放（`desktop_actions.py` + `screen_frames.py` + `gui_agent.py`）**：
+    - 枚举与自动选定默认前台业务窗口时，显式跳过 `WS_EX_TOOLWINDOW` 扩展样式工具窗、宽高 `< 220×140` 的非最小化迷你挂件，以及 `StatusBarWnd` / `TrayNotifyWnd` / `Shell_TrayWnd` / `Progman` / `WorkerW` / `CEF-OSC-WIDGET` / `Qt51514WxTrayIconMessageWindowClass` 等已知托盘与状态栏小窗，确保无目标词缩放/分屏始终精准落到主业务软件窗口；
+    - 扩充 `_WINDOW_ACTION_ALIASES` 与 `_match_fast_path`，全面识别「把框缩小 / 框缩小一点 / 把框变小 / 把框放大 / 框大一点 / 缩小一点 / 放大一点 / 把窗缩小 / 把界面放大」等口语，毫秒级直走原生 `SetWindowPos`。
+  - **parasite 浮窗挡路自动短暂避让（`SW_HIDE → click → SW_SHOWNOACTIVATE`）**：当视觉点击坐标落入 parasite 自身置顶浮窗、但下方存在真实非敏感业务软件窗口时，自动执行 `ShowWindow(parasite_hwnd, SW_HIDE)` 极短避让 → 复核下方目标并完成点击与鼠标归位 → `finally` 保证 `ShowWindow(parasite_hwnd, SW_SHOWNOACTIVATE)` 无抢焦恢复；仅当下方无业务窗（纯点 parasite 自身）或命中敏感黑名单窗口时拦截。
+  - **1067px 极速截帧与 12s 单轮超时放宽**：`gui_agent.py` 视觉闭环默认以 `max_width=1067, quality=70` 截帧（对齐 1067×600 极速甜点区，显著压低上传体积与视觉 Token 耗时），并将单轮 HTTP 读取超时放宽至 `>=12s`，大幅降低偶发 `read timed out` 中断。
+  - **可插拔 OpenAI / CPA 中转站视觉协议（支持 `gpt-6.1-terra`）与连通性探针**：
+    - `gui_agent.py` 新增 `provider` 切换：`gemini_native`（默认免费双模型自动兜底）与 `openai_compat`（支持标准 `/v1/chat/completions` 多模态 `image_url` 及 `/v1/responses` 多模态 `input_image` 自动适配/手选，支持自定义 OpenAI 官方或 CPA 中转站 Base URL、预设含 `gpt-6.1-terra` / `gpt-5.4` / `gpt-4o` / `deepseek-vl`、`reasoning_effort=none/low`、可选 `service_tier=fast/auto`）；密钥仅读取指定环境变量名（如 `OPENAI_API_KEY` / `CPA_API_KEY`）或临时内存密钥，**绝不落盘、绝不回显**；
+    - 抽屉 Tab 2「桌面快手操控（Computer Use）」升级「GUI 视觉操控引擎」配置区并新增「测试连通性」按钮（`POST /api/desktop_control/test_gui_model`），发最小文本探针返回延迟与状态，明暗双主题一致。
 - **v42 前后台冲突治理、窗口精细缩放、通用软件唤起、多窗口消歧与视觉主模型 429 冷却跳过（`backend_version=42`）**：
   - **前后台冲突治理（`relay_bridge.py` + `gui_agent.py` + `desktop_actions.py`）**：
     - **后台交付切焦保护门**：`_handle_deliverable_auto_switch` 在 `do_not_disturb` 之外同步检查 `gui_agent.active`、`desktop_actions.desktop_act_active` 与 `_running_tool`，前台正在执行桌面/GUI 操控时绝不抢焦点到 Orca，改为写入延迟提示队列并推送静默状态提示；
@@ -296,7 +305,7 @@ orca-voice-companion-ui/
 ├── web/                          # 前端静态资源（index.html / styles.css / app.js / sphere.js / audio-player.js / window-shell.js / assets/）
 ├── scripts/
 │   └── download_models.py        # 本地 CPU 语音模型一键下载脚本（支持 --hf-mirror）
-├── tests/                        # 31 套隔离自动化回归测试（0 WinMM / 0 真实外发 / 0 真实截屏与桌面操控 / 0 控制台报错）
+├── tests/                        # 32 套隔离自动化回归测试（0 WinMM / 0 真实外发 / 0 真实截屏与桌面操控 / 0 控制台报错）
 ├── docs/images/                  # 脱敏界面预览图
 ├── presets.example.json          # 脱敏通用音色预设模板
 ├── requirements.txt              # Python 运行依赖
@@ -307,7 +316,7 @@ orca-voice-companion-ui/
 
 ## 自动化回归测试
 
-全部 31 套隔离回归脚本位于 [`tests/`](tests/) 目录，全程使用内存假麦桩（`--fake-mic`）、Mock 抓帧器、Mock 桌面执行器、Mock 视觉模型调用器与本地模拟服务（`--offline-breeze`），保证 **0 WinMM 硬件调用、0 真实截屏与桌面操控、0 真实外部发送、0 控制台错误、0 污染本机配置**：
+全部 32 套隔离回归脚本位于 [`tests/`](tests/) 目录，全程使用内存假麦桩（`--fake-mic`）、Mock 抓帧器、Mock 桌面执行器、Mock 视觉模型调用器与本地模拟服务（`--offline-breeze`），保证 **0 WinMM 硬件调用、0 真实截屏与桌面操控、0 真实外部发送、0 控制台错误、0 污染本机配置**：
 
 ```powershell
 # 运行单个端到端验收示例（需安装 playwright 与 Microsoft Edge）

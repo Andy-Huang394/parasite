@@ -43,6 +43,7 @@ from chat_backends import (
     is_loopback_host,
     open_abortable_http,
     validate_http_base_url,
+    validate_reasoning_effort,
     validate_thinking_level,
 )
 from desktop_actions import (
@@ -54,11 +55,28 @@ from desktop_actions import (
 from screen_frames import ScreenVisionManager, normalize_scope
 
 
-GUI_AGENT_VERSION = 42
+GUI_AGENT_VERSION = 43
 OPERATE_DESKTOP_TOOL_NAME = "operate_desktop"
+
+GUI_PROVIDER_GEMINI = "gemini_native"
+GUI_PROVIDER_OPENAI = "openai_compat"
+SUPPORTED_GUI_PROVIDERS: Tuple[str, ...] = (GUI_PROVIDER_GEMINI, GUI_PROVIDER_OPENAI)
+SUPPORTED_OPENAI_API_FORMATS: Tuple[str, ...] = ("auto", "chat_completions", "responses")
+SUPPORTED_OPENAI_SERVICE_TIERS: Tuple[str, ...] = ("auto", "fast", "priority")
 
 DEFAULT_GUI_PRIMARY_MODEL = "gemini-3-flash-preview"
 DEFAULT_GUI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_OPENAI_GUI_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_OPENAI_GUI_MODEL = "gpt-6.1-terra"
+DEFAULT_OPENAI_GUI_API_FORMAT = "auto"
+DEFAULT_OPENAI_GUI_EFFORT = "none"
+DEFAULT_OPENAI_GUI_SERVICE_TIER = "auto"
+DEFAULT_OPENAI_GUI_KEY_ENV = "OPENAI_API_KEY"
+
+DEFAULT_GUI_CAPTURE_MAX_WIDTH = 1067
+DEFAULT_GUI_CAPTURE_QUALITY = 70
+DEFAULT_GUI_PER_ROUND_TIMEOUT_S = 12.0
+
 DEFAULT_GUI_MAX_ROUNDS = 6
 DEFAULT_GUI_MAX_CLICK_STEPS = 12
 DEFAULT_GUI_TIMEOUT_S = 30.0
@@ -87,6 +105,29 @@ RECOMMENDED_GUI_AGENT_MODELS: Tuple[Dict[str, str], ...] = (
 )
 
 RECOMMENDED_GUI_MODEL_IDS: Tuple[str, ...] = tuple(m["id"] for m in RECOMMENDED_GUI_AGENT_MODELS)
+
+RECOMMENDED_OPENAI_GUI_MODELS: Tuple[Dict[str, str], ...] = (
+    {
+        "id": "gpt-6.1-terra",
+        "label": "gpt-6.1-terra（CPA/OpenAI 推荐 · 极速视觉）",
+    },
+    {
+        "id": "gpt-5.4",
+        "label": "gpt-5.4（高精度多模态视觉）",
+    },
+    {
+        "id": "gpt-4o",
+        "label": "gpt-4o（通用稳定多模态）",
+    },
+    {
+        "id": "deepseek-vl",
+        "label": "deepseek-vl（开源兼容视觉）",
+    },
+)
+
+RECOMMENDED_OPENAI_GUI_MODEL_IDS: Tuple[str, ...] = tuple(m["id"] for m in RECOMMENDED_OPENAI_GUI_MODELS)
+
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 
 GUI_AGENT_VISION_SYSTEM_PROMPT = (
     "你是一个独立、通用的 Windows 桌面视觉 GUI 操控引擎（不绑定任何特定软件）。\n"
@@ -209,6 +250,205 @@ def _validate_model_id(model: str, *, field_name: str, allow_empty: bool = False
     if len(clean) > 128 or any(ch.isspace() for ch in clean):
         raise ValueError(f"{field_name} 格式无效（不能包含空格且不超过 128 字符）。")
     return clean
+
+
+def _validate_gui_provider(val: Optional[str], *, default: str = GUI_PROVIDER_GEMINI) -> str:
+    clean = (val if val is not None else default).strip().lower()
+    if clean in ("gemini", "gemini_native"):
+        return GUI_PROVIDER_GEMINI
+    if clean in ("openai", "openai_compat", "cpa", "cpa_compat"):
+        return GUI_PROVIDER_OPENAI
+    raise ValueError(f"gui_agent.provider 无效「{clean}」，支持：{', '.join(SUPPORTED_GUI_PROVIDERS)}")
+
+
+def _validate_openai_api_format(val: Optional[str], *, default: str = DEFAULT_OPENAI_GUI_API_FORMAT) -> str:
+    clean = (val if val is not None else default).strip().lower()
+    if not clean:
+        return default
+    if clean in ("chat", "chat_completions", "completions"):
+        return "chat_completions"
+    if clean in ("responses", "response"):
+        return "responses"
+    if clean == "auto":
+        return "auto"
+    raise ValueError(f"openai_api_format 无效「{clean}」，支持：{', '.join(SUPPORTED_OPENAI_API_FORMATS)}")
+
+
+def _validate_openai_service_tier(val: Optional[str], *, default: str = DEFAULT_OPENAI_GUI_SERVICE_TIER) -> str:
+    clean = (val if val is not None else default).strip().lower()
+    if not clean or clean in ("default", "none"):
+        return "auto"
+    if clean not in SUPPORTED_OPENAI_SERVICE_TIERS:
+        raise ValueError(f"service_tier 无效「{clean}」，支持：{', '.join(SUPPORTED_OPENAI_SERVICE_TIERS)}")
+    return clean
+
+
+def _validate_env_var_name(val: Optional[str], *, default: str = DEFAULT_OPENAI_GUI_KEY_ENV) -> str:
+    clean = (val if val is not None else default).strip()
+    if not clean:
+        return default
+    if not _ENV_VAR_NAME_RE.match(clean):
+        raise ValueError("api_key_env 必须是合法的环境变量名（仅字母/数字/下划线，禁止直接填明文密钥）。")
+    return clean
+
+
+def resolve_openai_compat_endpoint(base_url: str, api_format: str = "chat_completions") -> str:
+    """Resolve `/v1/chat/completions` or `/v1/responses` URL cleanly from user/CPA base_url."""
+    base = validate_http_base_url(base_url or DEFAULT_OPENAI_GUI_BASE_URL, field_name="gui_agent.openai_base_url")
+    clean = base.rstrip("/")
+    parsed = urlsplit(clean)
+    path = (parsed.path or "").rstrip("/")
+    fmt = "responses" if api_format == "responses" else "chat_completions"
+    if fmt == "responses":
+        if path.endswith("/responses"):
+            return clean
+        if path.endswith("/chat/completions"):
+            return clean[: -len("/chat/completions")] + "/responses"
+        if not path:
+            return clean + "/v1/responses"
+        return clean + "/responses"
+    if path.endswith("/chat/completions"):
+        return clean
+    if path.endswith("/responses"):
+        return clean[: -len("/responses")] + "/chat/completions"
+    if not path:
+        return clean + "/v1/chat/completions"
+    return clean + "/chat/completions"
+
+
+def _extract_openai_chat_response_text(data: Any) -> str:
+    if not isinstance(data, dict):
+        return ""
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return ""
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    msg = first.get("message") if isinstance(first.get("message"), dict) else {}
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, dict):
+                txt = item.get("text")
+                if isinstance(txt, str) and txt:
+                    parts.append(txt)
+            elif isinstance(item, str) and item:
+                parts.append(item)
+        return "".join(parts).strip()
+    return ""
+
+
+def _extract_openai_responses_text(data: Any) -> str:
+    if not isinstance(data, dict):
+        return ""
+    out_txt = data.get("output_text")
+    if isinstance(out_txt, str) and out_txt.strip():
+        return out_txt.strip()
+    outputs = data.get("output")
+    if isinstance(outputs, list):
+        parts: List[str] = []
+        for item in outputs:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "output_text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+                continue
+            content = item.get("content")
+            if isinstance(content, list):
+                for c in content:
+                    if not isinstance(c, dict):
+                        continue
+                    ctype = str(c.get("type") or "").lower()
+                    if ctype in ("output_text", "text") and isinstance(c.get("text"), str):
+                        parts.append(c["text"])
+        joined = "".join(parts).strip()
+        if joined:
+            return joined
+    return _extract_openai_chat_response_text(data)
+
+
+def build_openai_chat_vision_payload(
+    *,
+    model: str,
+    prompt_text: str,
+    jpeg_bytes: bytes,
+    reasoning_effort: str = DEFAULT_OPENAI_GUI_EFFORT,
+    service_tier: str = DEFAULT_OPENAI_GUI_SERVICE_TIER,
+    use_json_format: bool = True,
+    use_max_completion_tokens: bool = False,
+    include_temperature: bool = True,
+) -> Dict[str, Any]:
+    """Construct standard OpenAI / CPA `/v1/chat/completions` multimodal vision payload."""
+    img_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+    payload: Dict[str, Any] = {
+        "model": _strip_model_prefix(model),
+        "messages": [
+            {"role": "system", "content": GUI_AGENT_VISION_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt_text},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:image/jpeg;base64,{img_b64}",
+                            "detail": "high",
+                        },
+                    },
+                ],
+            },
+        ],
+    }
+    if include_temperature:
+        payload["temperature"] = 0.1
+    if use_max_completion_tokens:
+        payload["max_completion_tokens"] = 2048
+    else:
+        payload["max_tokens"] = 2048
+    if use_json_format:
+        payload["response_format"] = {"type": "json_object"}
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
+    if service_tier and service_tier != "auto":
+        payload["service_tier"] = service_tier
+    return payload
+
+
+def build_openai_responses_vision_payload(
+    *,
+    model: str,
+    prompt_text: str,
+    jpeg_bytes: bytes,
+    reasoning_effort: str = DEFAULT_OPENAI_GUI_EFFORT,
+    service_tier: str = DEFAULT_OPENAI_GUI_SERVICE_TIER,
+) -> Dict[str, Any]:
+    """Construct OpenAI / CPA `/v1/responses` multimodal `input_image` vision payload."""
+    img_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+    payload: Dict[str, Any] = {
+        "model": _strip_model_prefix(model),
+        "instructions": GUI_AGENT_VISION_SYSTEM_PROMPT,
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": prompt_text},
+                    {
+                        "type": "input_image",
+                        "image_url": f"data:image/jpeg;base64,{img_b64}",
+                        "detail": "high",
+                    },
+                ],
+            }
+        ],
+        "max_output_tokens": 2048,
+    }
+    if reasoning_effort:
+        payload["reasoning"] = {"effort": reasoning_effort}
+    if service_tier and service_tier != "auto":
+        payload["service_tier"] = service_tier
+    return payload
 
 
 def _extract_gemini_response_text(data: Any) -> str:
@@ -384,21 +624,47 @@ def _is_thinking_config_unsupported_error(exc: Exception) -> bool:
 
 @dataclass
 class GuiAgentConfig:
+    provider: str = GUI_PROVIDER_GEMINI
     primary_model: str = DEFAULT_GUI_PRIMARY_MODEL
     fallback_model: str = DEFAULT_GUI_FALLBACK_MODEL
     max_rounds: int = DEFAULT_GUI_MAX_ROUNDS
     timeout_s: float = DEFAULT_GUI_TIMEOUT_S
     thinking_level: str = DEFAULT_GUI_THINKING_LEVEL
     base_url: str = DEFAULT_GEMINI_BASE_URL
+    openai_base_url: str = DEFAULT_OPENAI_GUI_BASE_URL
+    openai_model: str = DEFAULT_OPENAI_GUI_MODEL
+    openai_api_format: str = DEFAULT_OPENAI_GUI_API_FORMAT
+    reasoning_effort: str = DEFAULT_OPENAI_GUI_EFFORT
+    service_tier: str = DEFAULT_OPENAI_GUI_SERVICE_TIER
+    openai_api_key_env: str = DEFAULT_OPENAI_GUI_KEY_ENV
+    capture_max_width: int = DEFAULT_GUI_CAPTURE_MAX_WIDTH
+    capture_quality: int = DEFAULT_GUI_CAPTURE_QUALITY
+
+    def active_model_id(self) -> str:
+        if self.provider == GUI_PROVIDER_OPENAI:
+            return _strip_model_prefix(self.openai_model) or DEFAULT_OPENAI_GUI_MODEL
+        return _strip_model_prefix(self.primary_model) or DEFAULT_GUI_PRIMARY_MODEL
 
     def public_dict(self) -> Dict[str, Any]:
         return {
+            "provider": self.provider,
+            "supported_providers": list(SUPPORTED_GUI_PROVIDERS),
             "primary_model": _strip_model_prefix(self.primary_model) or DEFAULT_GUI_PRIMARY_MODEL,
             "fallback_model": _strip_model_prefix(self.fallback_model),
+            "active_model": self.active_model_id(),
             "max_rounds": int(self.max_rounds),
             "timeout_s": float(self.timeout_s),
             "thinking_level": self.thinking_level,
+            "openai_base_url": self.openai_base_url,
+            "openai_model": _strip_model_prefix(self.openai_model) or DEFAULT_OPENAI_GUI_MODEL,
+            "openai_api_format": self.openai_api_format,
+            "reasoning_effort": self.reasoning_effort,
+            "service_tier": self.service_tier,
+            "openai_api_key_env": self.openai_api_key_env,
+            "capture_max_width": int(self.capture_max_width),
+            "capture_quality": int(self.capture_quality),
             "recommended_models": [dict(m) for m in RECOMMENDED_GUI_AGENT_MODELS],
+            "recommended_openai_models": [dict(m) for m in RECOMMENDED_OPENAI_GUI_MODELS],
         }
 
 
@@ -467,35 +733,52 @@ def _match_fast_path(goal: str, app_hint: str = "") -> Optional[Tuple[str, Dict[
         return ("window_action", {"action": "show_desktop", "query": ""})
 
     wa_patterns: Tuple[Tuple[str, str], ...] = (
-        ("minimize", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口)?最小化|最小化(?P<q2>.{0,24}?)(?:窗口)?|收起(?P<q3>.{0,24}?)(?:窗口)?)[。！!？?]*"),
-        ("maximize", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口)?最大化|最大化(?P<q2>.{0,24}?)(?:窗口)?)[。！!？?]*"),
-        ("restore", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口)?还原|还原(?P<q2>.{0,24}?)(?:窗口)?)[。！!？?]*"),
-        ("snap_left", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口)?(?:放到?|靠|移到)?左半屏|(?P<q2>.{0,24}?)(?:窗口)?左分屏)[。！!？?]*"),
-        ("snap_right", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口)?(?:放到?|靠|移到)?右半屏|(?P<q2>.{0,24}?)(?:窗口)?右分屏)[。！!？?]*"),
-        ("center", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口)?(?:屏幕)?居中|居中(?P<q2>.{0,24}?)(?:窗口)?)[。！!？?]*"),
-        ("shrink", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口|页面)?(?:缩小一点|缩小点|缩小|变小一点|变小|小一点)|(?:缩小一点|缩小点|缩小|变小一点|变小)(?P<q2>.{0,24}?)(?:窗口|页面)?)[。！!？?]*"),
-        ("enlarge", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口|页面)?(?:放大一点|放大点|放大|变大一点|变大|大一点)|(?:放大一点|放大点|放大|变大一点|变大)(?P<q2>.{0,24}?)(?:窗口|页面)?)[。！!？?]*"),
+        ("minimize", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口|窗|框|界面)?最小化|最小化(?P<q2>.{0,24}?)(?:窗口|窗|框|界面)?|收起(?P<q3>.{0,24}?)(?:窗口|窗|框|界面)?)[。！!？?]*"),
+        ("maximize", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口|窗|框|界面)?最大化|最大化(?P<q2>.{0,24}?)(?:窗口|窗|框|界面)?)[。！!？?]*"),
+        ("restore", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口|窗|框|界面)?还原|还原(?P<q2>.{0,24}?)(?:窗口|窗|框|界面)?)[。！!？?]*"),
+        ("snap_left", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口|窗|框|界面)?(?:放到?|靠|移到)?左半屏|(?P<q2>.{0,24}?)(?:窗口|窗|框|界面)?左分屏)[。！!？?]*"),
+        ("snap_right", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口|窗|框|界面)?(?:放到?|靠|移到)?右半屏|(?P<q2>.{0,24}?)(?:窗口|窗|框|界面)?右分屏)[。！!？?]*"),
+        ("center", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口|窗|框|界面)?(?:屏幕)?居中|居中(?P<q2>.{0,24}?)(?:窗口|窗|框|界面)?)[。！!？?]*"),
+        (
+            "shrink",
+            r"(?:帮我|请)?(?:"
+            r"把(?P<q1>.{0,24}?)(?:窗口|窗|框|界面|页面)?(?:缩小一点|缩小点|缩小|变小一点|变小|小一点)"
+            r"|(?P<q3>.{0,20}?)(?:窗口|窗|框|界面|页面)(?:缩小一点|缩小点|缩小|变小一点|变小|小一点)"
+            r"|(?:缩小一点|缩小点|缩小|变小一点|变小)(?P<q2>.{0,24}?)(?:窗口|窗|框|界面|页面)?"
+            r")[。！!？?]*",
+        ),
+        (
+            "enlarge",
+            r"(?:帮我|请)?(?:"
+            r"把(?P<q1>.{0,24}?)(?:窗口|窗|框|界面|页面)?(?:放大一点|放大点|放大|变大一点|变大|大一点)"
+            r"|(?P<q3>.{0,20}?)(?:窗口|窗|框|界面|页面)(?:放大一点|放大点|放大|变大一点|变大|大一点)"
+            r"|(?:放大一点|放大点|放大|变大一点|变大)(?P<q2>.{0,24}?)(?:窗口|窗|框|界面|页面)?"
+            r")[。！!？?]*",
+        ),
     )
+    _GENERIC_WINDOW_TOKENS = ("当前", "这个", "当前这个", "那个", "它", "窗口", "窗", "框", "界面", "页面")
     for wa_op, pat in wa_patterns:
         m = re.fullmatch(pat, clean)
         if m:
             raw_q = next((v for v in m.groupdict().values() if v), "").strip()
-            if wa_op in ("shrink", "enlarge") and any(bad in raw_q for bad in ("声音", "音量", "字体", "字号", "图片", "画面", "网页")):
+            if wa_op in ("shrink", "enlarge") and any(bad in raw_q for bad in ("声音", "音量", "字体", "字号", "图片", "画面", "网页", "文字")):
                 continue
             cleaned_q = clean_app_or_window_query(raw_q)["cleaned"] if raw_q else ""
-            if raw_q in ("当前", "这个", "当前这个", "它", "窗口") or cleaned_q in ("当前", "这个", "它", "窗口"):
+            if raw_q in _GENERIC_WINDOW_TOKENS or cleaned_q in _GENERIC_WINDOW_TOKENS:
                 cleaned_q = ""
             eff_q = cleaned_q or str(app_hint or "").strip()
             return ("window_action", {"action": wa_op, "query": eff_q})
 
-    # 3b. Explicit resize with percentage or scale (e.g. "把记事本窗口调整大小为60%" / "调整窗口大小到 70%")
+    # 3b. Explicit resize with percentage or scale (e.g. "把记事本窗口调整大小为60%" / "把框调整大小到 70%")
     m_resize = re.fullmatch(
-        r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口)?(?:调整大小|改大小|调整尺寸|缩放)(?:到|为)?|(?:调整大小|调整尺寸|缩放)(?P<q2>.{0,24}?)(?:窗口)?(?:到|为)?)\s*(?P<num>\d+(?:\.\d+)?)\s*(?P<pct>%|％|倍)?[。！!？?]*",
+        r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口|窗|框|界面)?(?:调整大小|改大小|调整尺寸|缩放)(?:到|为)?|(?:调整大小|调整尺寸|缩放)(?P<q2>.{0,24}?)(?:窗口|窗|框|界面)?(?:到|为)?)\s*(?P<num>\d+(?:\.\d+)?)\s*(?P<pct>%|％|倍)?[。！!？?]*",
         clean,
     )
     if m_resize:
         raw_q = (m_resize.group("q1") or m_resize.group("q2") or "").strip()
         cleaned_q = clean_app_or_window_query(raw_q)["cleaned"] if raw_q else ""
+        if raw_q in _GENERIC_WINDOW_TOKENS or cleaned_q in _GENERIC_WINDOW_TOKENS:
+            cleaned_q = ""
         eff_q = cleaned_q or str(app_hint or "").strip()
         val = float(m_resize.group("num"))
         unit = m_resize.group("pct") or ""
@@ -587,6 +870,8 @@ class GuiAgentManager:
             fallback_model=(os.environ.get("PARASITE_GUI_FALLBACK_MODEL") or "").strip() or DEFAULT_GUI_FALLBACK_MODEL,
             base_url=(base_url or os.environ.get("PARASITE_GEMINI_BASE_URL") or DEFAULT_GEMINI_BASE_URL).strip().rstrip("/"),
         )
+        # Volatile in-memory OpenAI/CPA API key (NEVER persisted to disk or exposed in snapshots/errors)
+        self._openai_memory_api_key: str = ""
         self._abort_epoch: int = 0
         self._active_aborts: List[AbortToken] = []
         self._pending_confirmations: Dict[str, _PendingGuiConfirmation] = {}
@@ -656,6 +941,11 @@ class GuiAgentManager:
         ga = data.get("gui_agent")
         if not isinstance(ga, dict):
             return
+        if isinstance(ga.get("provider"), str) and ga["provider"].strip():
+            try:
+                self.config.provider = _validate_gui_provider(ga["provider"])
+            except ValueError:
+                pass
         if isinstance(ga.get("primary_model"), str) and ga["primary_model"].strip():
             try:
                 self.config.primary_model = _validate_model_id(ga["primary_model"], field_name="primary_model")
@@ -679,6 +969,49 @@ class GuiAgentManager:
                 )
             except ValueError:
                 pass
+        if isinstance(ga.get("openai_base_url"), str) and ga["openai_base_url"].strip():
+            try:
+                self.config.openai_base_url = validate_http_base_url(
+                    ga["openai_base_url"], field_name="gui_agent.openai_base_url"
+                )
+            except ValueError:
+                pass
+        if isinstance(ga.get("openai_model"), str) and ga["openai_model"].strip():
+            try:
+                self.config.openai_model = _validate_model_id(ga["openai_model"], field_name="openai_model")
+            except ValueError:
+                pass
+        if isinstance(ga.get("openai_api_format"), str) and ga["openai_api_format"].strip():
+            try:
+                self.config.openai_api_format = _validate_openai_api_format(ga["openai_api_format"])
+            except ValueError:
+                pass
+        if isinstance(ga.get("reasoning_effort"), str):
+            try:
+                self.config.reasoning_effort = validate_reasoning_effort(
+                    ga["reasoning_effort"], default=DEFAULT_OPENAI_GUI_EFFORT
+                )
+            except ValueError:
+                pass
+        if isinstance(ga.get("service_tier"), str):
+            try:
+                self.config.service_tier = _validate_openai_service_tier(ga["service_tier"])
+            except ValueError:
+                pass
+        if isinstance(ga.get("openai_key_env"), str) and ga["openai_key_env"].strip():
+            try:
+                self.config.openai_api_key_env = _validate_env_var_name(ga["openai_key_env"])
+            except ValueError:
+                pass
+        elif isinstance(ga.get("openai_api_key_env"), str) and ga["openai_api_key_env"].strip():
+            try:
+                self.config.openai_api_key_env = _validate_env_var_name(ga["openai_api_key_env"])
+            except ValueError:
+                pass
+        if isinstance(ga.get("capture_max_width"), int) and 480 <= ga["capture_max_width"] <= 2560:
+            self.config.capture_max_width = int(ga["capture_max_width"])
+        if isinstance(ga.get("capture_quality"), int) and 30 <= ga["capture_quality"] <= 95:
+            self.config.capture_quality = int(ga["capture_quality"])
 
     def _save(self) -> None:
         if self.config_path is None:
@@ -694,13 +1027,38 @@ class GuiAgentManager:
         existing.setdefault("desktop_control_enabled", bool(self.desktop_actions.desktop_control_enabled))
         existing.setdefault("confirm_high_risk", bool(self.desktop_actions.confirm_high_risk))
         existing["version"] = DESKTOP_CONTROL_VERSION
-        existing["gui_agent"] = {
+        # STRICT ZERO-SECRET PERSISTENCE: NEVER persist any api_key!
+        ga_saved: Dict[str, Any] = {
+            "provider": self.config.provider,
             "primary_model": self.config.primary_model,
             "fallback_model": self.config.fallback_model,
             "max_rounds": int(self.config.max_rounds),
             "timeout_s": float(self.config.timeout_s),
             "thinking_level": self.config.thinking_level,
+            "capture_max_width": int(self.config.capture_max_width),
+            "capture_quality": int(self.config.capture_quality),
         }
+        has_custom_openai = (
+            self.config.provider == GUI_PROVIDER_OPENAI
+            or self.config.openai_base_url != DEFAULT_OPENAI_GUI_BASE_URL
+            or self.config.openai_model != DEFAULT_OPENAI_GUI_MODEL
+            or self.config.openai_api_format != DEFAULT_OPENAI_GUI_API_FORMAT
+            or self.config.reasoning_effort != DEFAULT_OPENAI_GUI_EFFORT
+            or self.config.service_tier != DEFAULT_OPENAI_GUI_SERVICE_TIER
+            or self.config.openai_api_key_env != DEFAULT_OPENAI_GUI_KEY_ENV
+        )
+        if has_custom_openai:
+            ga_saved.update(
+                {
+                    "openai_base_url": self.config.openai_base_url,
+                    "openai_model": self.config.openai_model,
+                    "openai_api_format": self.config.openai_api_format,
+                    "reasoning_effort": self.config.reasoning_effort,
+                    "service_tier": self.config.service_tier,
+                    "openai_key_env": self.config.openai_api_key_env,
+                }
+            )
+        existing["gui_agent"] = ga_saved
         try:
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.config_path.with_suffix(".tmp")
@@ -712,13 +1070,26 @@ class GuiAgentManager:
     def update_config(
         self,
         *,
+        provider: Optional[str] = None,
         primary_model: Optional[str] = None,
         fallback_model: Optional[str] = None,
         max_rounds: Optional[int] = None,
         timeout_s: Optional[float] = None,
         thinking_level: Optional[str] = None,
+        openai_base_url: Optional[str] = None,
+        openai_model: Optional[str] = None,
+        openai_api_format: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
+        service_tier: Optional[str] = None,
+        openai_api_key_env: Optional[str] = None,
+        openai_api_key: Optional[str] = None,
+        clear_openai_api_key: bool = False,
+        capture_max_width: Optional[int] = None,
+        capture_quality: Optional[int] = None,
     ) -> Dict[str, Any]:
         with self._lock:
+            if provider is not None:
+                self.config.provider = _validate_gui_provider(provider)
             if primary_model is not None:
                 new_pm = _validate_model_id(primary_model, field_name="primary_model")
                 if new_pm != self.config.primary_model:
@@ -750,10 +1121,71 @@ class GuiAgentManager:
                 self.config.thinking_level = validate_thinking_level(
                     thinking_level, default=DEFAULT_GUI_THINKING_LEVEL
                 )
+            if openai_base_url is not None:
+                clean_bu = str(openai_base_url or "").strip()
+                self.config.openai_base_url = (
+                    validate_http_base_url(clean_bu, field_name="gui_agent.openai_base_url")
+                    if clean_bu
+                    else DEFAULT_OPENAI_GUI_BASE_URL
+                )
+            if openai_model is not None:
+                self.config.openai_model = _validate_model_id(openai_model, field_name="openai_model")
+            if openai_api_format is not None:
+                self.config.openai_api_format = _validate_openai_api_format(openai_api_format)
+            if reasoning_effort is not None:
+                self.config.reasoning_effort = validate_reasoning_effort(
+                    reasoning_effort, default=DEFAULT_OPENAI_GUI_EFFORT
+                )
+            if service_tier is not None:
+                self.config.service_tier = _validate_openai_service_tier(service_tier)
+            if openai_api_key_env is not None:
+                self.config.openai_api_key_env = _validate_env_var_name(openai_api_key_env)
+            if clear_openai_api_key:
+                self._openai_memory_api_key = ""
+            elif openai_api_key is not None:
+                clean_k = str(openai_api_key).strip()
+                if clean_k:
+                    self._openai_memory_api_key = clean_k
+            if capture_max_width is not None:
+                mw = int(capture_max_width)
+                if mw < 480 or mw > 2560:
+                    raise ValueError("capture_max_width 必须在 480 到 2560 之间。")
+                self.config.capture_max_width = mw
+            if capture_quality is not None:
+                jq = int(capture_quality)
+                if jq < 30 or jq > 95:
+                    raise ValueError("capture_quality 必须在 30 到 95 之间。")
+                self.config.capture_quality = jq
             self._save()
         return self.snapshot()
 
+    def _resolve_openai_api_key(
+        self,
+        *,
+        env_name_override: Optional[str] = None,
+        memory_key_override: Optional[str] = None,
+    ) -> Tuple[str, str]:
+        if memory_key_override is not None and str(memory_key_override).strip():
+            return str(memory_key_override).strip(), "memory_probe"
+        with self._lock:
+            mem = self._openai_memory_api_key
+            cfg_env = self.config.openai_api_key_env or DEFAULT_OPENAI_GUI_KEY_ENV
+        if mem:
+            return mem, "memory"
+        env_name = (env_name_override or cfg_env).strip() or DEFAULT_OPENAI_GUI_KEY_ENV
+        val = (os.environ.get(env_name) or "").strip()
+        if val:
+            return val, f"env:{env_name}"
+        if env_name == DEFAULT_OPENAI_GUI_KEY_ENV:
+            for alt_env in ("CPA_API_KEY", "PARASITE_GUI_OPENAI_API_KEY"):
+                alt_val = (os.environ.get(alt_env) or "").strip()
+                if alt_val:
+                    return alt_val, f"env:{alt_env}"
+        return "", "none"
+
     def _resolve_api_key(self) -> Tuple[str, str]:
+        if self.config.provider == GUI_PROVIDER_OPENAI:
+            return self._resolve_openai_api_key()
         if self._api_key_resolver is not None:
             try:
                 key, src = self._api_key_resolver()
@@ -850,6 +1282,7 @@ class GuiAgentManager:
 
     def snapshot(self) -> Dict[str, Any]:
         key, key_source = self._resolve_api_key()
+        oai_key, oai_key_source = self._resolve_openai_api_key()
         with self._lock:
             self._prune_expired_confirmations_locked()
             primary = _strip_model_prefix(self.config.primary_model) or DEFAULT_GUI_PRIMARY_MODEL
@@ -861,6 +1294,9 @@ class GuiAgentManager:
                 **self.config.public_dict(),
                 "has_api_key": bool(key),
                 "api_key_source": key_source,
+                "has_openai_api_key": bool(oai_key),
+                "openai_api_key_source": oai_key_source,
+                "has_openai_memory_api_key": bool(self._openai_memory_api_key),
                 "plaintext_secret_persisted": False,
                 "active": bool(self._active),
                 "current_goal": self._current_goal,
@@ -962,6 +1398,467 @@ class GuiAgentManager:
                 raise RuntimeError(_sanitize_vision_error(exc, api_key=api_key)) from None
             raise
 
+    def _default_call_openai_compat_vision(
+        self,
+        *,
+        model: str,
+        prompt_text: str,
+        jpeg_bytes: bytes,
+        timeout_s: float,
+        abort_token: AbortToken,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            base_url = self.config.openai_base_url or DEFAULT_OPENAI_GUI_BASE_URL
+            api_format = self.config.openai_api_format or DEFAULT_OPENAI_GUI_API_FORMAT
+            effort = self.config.reasoning_effort
+            tier = self.config.service_tier
+        base = validate_http_base_url(base_url, field_name="gui_agent.openai_base_url")
+        host = urlsplit(base).hostname
+        is_local = is_loopback_host(host)
+        if not self._allow_external and not is_local:
+            raise PermissionError("隔离测试模式禁止向外部 OpenAI / CPA 中转站发起真实网络请求。")
+
+        api_key, _ = self._resolve_openai_api_key()
+        if not api_key and not is_local:
+            raise RuntimeError(
+                f"未检测到环境变量 {self.config.openai_api_key_env} 或临时内存密钥，无法调用 OpenAI/CPA 视觉引擎。"
+            )
+
+        clean_model = _strip_model_prefix(model) or DEFAULT_OPENAI_GUI_MODEL
+
+        def _post_json(endpoint: str, body_obj: Dict[str, Any]) -> Tuple[int, str]:
+            payload = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            }
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+            conn, resp, closer = open_abortable_http(
+                endpoint,
+                method="POST",
+                body=payload,
+                headers=headers,
+                timeout=max(1.5, float(timeout_s)),
+                abort_token=abort_token,
+            )
+            try:
+                raw_bytes = resp.read(2 * 1024 * 1024)
+                return int(resp.status), raw_bytes.decode("utf-8", "replace")
+            finally:
+                try:
+                    abort_token.unregister(closer)
+                except Exception:
+                    pass
+                closer()
+
+        def _invoke_chat() -> Dict[str, Any]:
+            endpoint = resolve_openai_compat_endpoint(base, "chat_completions")
+            use_json = True
+            use_mct = False
+            inc_temp = True
+            cur_effort = effort
+            cur_tier = tier
+            for _attempt in range(3):
+                body_obj = build_openai_chat_vision_payload(
+                    model=clean_model,
+                    prompt_text=prompt_text,
+                    jpeg_bytes=jpeg_bytes,
+                    reasoning_effort=cur_effort,
+                    service_tier=cur_tier,
+                    use_json_format=use_json,
+                    use_max_completion_tokens=use_mct,
+                    include_temperature=inc_temp,
+                )
+                status, raw_text = _post_json(endpoint, body_obj)
+                if status == 200:
+                    data = json.loads(raw_text)
+                    text_out = _extract_openai_chat_response_text(data)
+                    return parse_vision_plan_json(text_out)
+                safe_body = _sanitize_vision_error(raw_text[:600], api_key=api_key)
+                low_b = safe_body.lower()
+                if status == 400:
+                    changed = False
+                    if "max_completion_tokens" in low_b and not use_mct:
+                        use_mct = True
+                        changed = True
+                    if "temperature" in low_b and inc_temp:
+                        inc_temp = False
+                        changed = True
+                    if "reasoning_effort" in low_b and cur_effort:
+                        cur_effort = ""
+                        changed = True
+                    if "service_tier" in low_b and cur_tier != "auto":
+                        cur_tier = "auto"
+                        changed = True
+                    if "response_format" in low_b and use_json:
+                        use_json = False
+                        changed = True
+                    if changed:
+                        continue
+                raise HTTPStatusError(
+                    status,
+                    f"OpenAI/CPA 视觉模型（{clean_model}）返回 HTTP {status}：{safe_body}",
+                    body=safe_body,
+                )
+            raise RuntimeError(f"OpenAI/CPA 视觉模型（{clean_model}）请求参数协商失败。")
+
+        def _invoke_responses() -> Dict[str, Any]:
+            endpoint = resolve_openai_compat_endpoint(base, "responses")
+            cur_effort = effort
+            cur_tier = tier
+            for _attempt in range(2):
+                body_obj = build_openai_responses_vision_payload(
+                    model=clean_model,
+                    prompt_text=prompt_text,
+                    jpeg_bytes=jpeg_bytes,
+                    reasoning_effort=cur_effort,
+                    service_tier=cur_tier,
+                )
+                status, raw_text = _post_json(endpoint, body_obj)
+                if status == 200:
+                    data = json.loads(raw_text)
+                    text_out = _extract_openai_responses_text(data)
+                    return parse_vision_plan_json(text_out)
+                safe_body = _sanitize_vision_error(raw_text[:600], api_key=api_key)
+                low_b = safe_body.lower()
+                if status == 400:
+                    changed = False
+                    if "reasoning" in low_b and cur_effort:
+                        cur_effort = ""
+                        changed = True
+                    if "service_tier" in low_b and cur_tier != "auto":
+                        cur_tier = "auto"
+                        changed = True
+                    if changed:
+                        continue
+                raise HTTPStatusError(
+                    status,
+                    f"OpenAI/CPA Responses 视觉模型（{clean_model}）返回 HTTP {status}：{safe_body}",
+                    body=safe_body,
+                )
+            raise RuntimeError(f"OpenAI/CPA Responses 视觉模型（{clean_model}）请求失败。")
+
+        prefer_responses = api_format == "responses" or (
+            api_format == "auto" and base.rstrip("/").endswith("/responses")
+        )
+        try:
+            if prefer_responses:
+                try:
+                    return _invoke_responses()
+                except HTTPStatusError as exc:
+                    if api_format == "auto" and exc.status_code in (404, 405):
+                        return _invoke_chat()
+                    raise
+            try:
+                return _invoke_chat()
+            except HTTPStatusError as exc:
+                low_msg = f"{exc} {exc.body}".lower()
+                if api_format == "auto" and exc.status_code in (400, 404, 405, 422) and (
+                    exc.status_code in (404, 405)
+                    or "responses" in low_msg
+                    or "not a chat model" in low_msg
+                    or "unsupported endpoint" in low_msg
+                ):
+                    return _invoke_responses()
+                raise
+        except Exception as exc:
+            if api_key and api_key in str(exc):
+                raise RuntimeError(_sanitize_vision_error(exc, api_key=api_key)) from None
+            raise
+
+    def test_connectivity(
+        self,
+        *,
+        provider: Optional[str] = None,
+        base_url: Optional[str] = None,
+        model: Optional[str] = None,
+        api_format: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
+        service_tier: Optional[str] = None,
+        api_key_env: Optional[str] = None,
+        api_key: Optional[str] = None,
+        timeout_s: float = 10.0,
+    ) -> Dict[str, Any]:
+        """Run a minimal text-only connectivity probe against the configured or candidate GUI model.
+
+        STRICT SECURITY: NEVER persists any key or temporary override to disk and NEVER echoes secrets.
+        """
+        with self._lock:
+            eff_provider = _validate_gui_provider(provider if provider is not None else self.config.provider)
+            eff_gem_base = self.config.base_url or DEFAULT_GEMINI_BASE_URL
+            eff_oai_base = (
+                validate_http_base_url(base_url, field_name="gui_agent.openai_base_url")
+                if (base_url is not None and str(base_url).strip())
+                else (self.config.openai_base_url or DEFAULT_OPENAI_GUI_BASE_URL)
+            )
+            eff_model = (
+                _validate_model_id(model, field_name="model")
+                if (model is not None and str(model).strip())
+                else (self.config.openai_model if eff_provider == GUI_PROVIDER_OPENAI else self.config.primary_model)
+            )
+            eff_format = _validate_openai_api_format(
+                api_format if api_format is not None else self.config.openai_api_format
+            )
+            eff_effort = validate_reasoning_effort(
+                reasoning_effort if reasoning_effort is not None else self.config.reasoning_effort,
+                default=DEFAULT_OPENAI_GUI_EFFORT,
+            )
+            eff_tier = _validate_openai_service_tier(
+                service_tier if service_tier is not None else self.config.service_tier
+            )
+            eff_key_env = (
+                _validate_env_var_name(api_key_env)
+                if (api_key_env is not None and str(api_key_env).strip())
+                else self.config.openai_api_key_env
+            )
+
+        t0 = time.perf_counter()
+        probe_timeout = max(2.0, min(20.0, float(timeout_s or 10.0)))
+        abort_tok = AbortToken(generation=0)
+
+        if eff_provider == GUI_PROVIDER_GEMINI:
+            base = validate_http_base_url(
+                base_url if (base_url is not None and str(base_url).strip()) else eff_gem_base,
+                field_name="gui_agent.base_url",
+            )
+            is_local = is_loopback_host(urlsplit(base).hostname)
+            if not self._allow_external and not is_local:
+                return {
+                    "ok": False,
+                    "provider": eff_provider,
+                    "model": eff_model,
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    "error_code": "external_blocked_in_isolated_mode",
+                    "error": "隔离测试模式禁止向外部 Gemini 接口发起真实连通性探针。",
+                    "plaintext_secret_persisted": False,
+                }
+            eff_key = str(api_key or "").strip()
+            if not eff_key:
+                # Resolve Gemini key
+                if self._api_key_resolver is not None:
+                    try:
+                        k_res, _ = self._api_key_resolver()
+                        eff_key = str(k_res or "").strip()
+                    except Exception:
+                        eff_key = ""
+                if not eff_key:
+                    for en in ("PARASITE_GEMINI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+                        v = (os.environ.get(en) or "").strip()
+                        if v:
+                            eff_key = v
+                            break
+            if not eff_key and not is_local:
+                return {
+                    "ok": False,
+                    "provider": eff_provider,
+                    "model": eff_model,
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    "error_code": "missing_api_key",
+                    "error": "未检测到 GEMINI_API_KEY 环境变量或临时密钥。",
+                    "plaintext_secret_persisted": False,
+                }
+            endpoint = f"{base}/models/{_strip_model_prefix(eff_model)}:generateContent"
+            body = json.dumps(
+                {
+                    "contents": [{"role": "user", "parts": [{"text": "Reply OK"}]}],
+                    "generationConfig": {"maxOutputTokens": 16, "temperature": 0.0},
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            headers = {"Content-Type": "application/json", "Accept": "application/json"}
+            if eff_key:
+                headers["x-goog-api-key"] = eff_key
+            try:
+                conn, resp, closer = open_abortable_http(
+                    endpoint,
+                    method="POST",
+                    body=body,
+                    headers=headers,
+                    timeout=probe_timeout,
+                    abort_token=abort_tok,
+                )
+                try:
+                    raw = resp.read(256 * 1024).decode("utf-8", "replace")
+                    latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                    if resp.status != 200:
+                        return {
+                            "ok": False,
+                            "provider": eff_provider,
+                            "model": eff_model,
+                            "status_code": int(resp.status),
+                            "latency_ms": latency_ms,
+                            "error_code": f"http_{resp.status}",
+                            "error": _sanitize_vision_error(raw[:240], api_key=eff_key) or f"HTTP {resp.status}",
+                            "plaintext_secret_persisted": False,
+                        }
+                    data = json.loads(raw)
+                    preview = _extract_gemini_response_text(data)[:60]
+                    return {
+                        "ok": True,
+                        "provider": eff_provider,
+                        "model": eff_model,
+                        "api_format": "gemini_generate_content",
+                        "status_code": 200,
+                        "latency_ms": latency_ms,
+                        "reply_preview": preview or "OK",
+                        "plaintext_secret_persisted": False,
+                    }
+                finally:
+                    try:
+                        abort_tok.unregister(closer)
+                    except Exception:
+                        pass
+                    closer()
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "provider": eff_provider,
+                    "model": eff_model,
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    "error_code": "probe_failed",
+                    "error": _sanitize_vision_error(exc, api_key=eff_key),
+                    "plaintext_secret_persisted": False,
+                }
+
+        # OpenAI / CPA compat minimal text probe
+        is_local = is_loopback_host(urlsplit(eff_oai_base).hostname)
+        if not self._allow_external and not is_local:
+            return {
+                "ok": False,
+                "provider": eff_provider,
+                "model": eff_model,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "error_code": "external_blocked_in_isolated_mode",
+                "error": "隔离测试模式禁止向外部 OpenAI / CPA 中转站发起真实连通性探针。",
+                "plaintext_secret_persisted": False,
+            }
+        eff_key, key_src = self._resolve_openai_api_key(
+            env_name_override=eff_key_env,
+            memory_key_override=api_key,
+        )
+        if not eff_key and not is_local:
+            return {
+                "ok": False,
+                "provider": eff_provider,
+                "model": eff_model,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "error_code": "missing_api_key",
+                "error": f"未检测到环境变量 {eff_key_env} 或临时内存密钥。",
+                "plaintext_secret_persisted": False,
+            }
+
+        def _probe_once(fmt: str) -> Tuple[int, str, str]:
+            endpoint = resolve_openai_compat_endpoint(eff_oai_base, fmt)
+            if fmt == "responses":
+                payload_obj: Dict[str, Any] = {
+                    "model": eff_model,
+                    "input": "Reply OK",
+                    "max_output_tokens": 16,
+                }
+                if eff_effort:
+                    payload_obj["reasoning"] = {"effort": eff_effort}
+            else:
+                payload_obj = {
+                    "model": eff_model,
+                    "messages": [{"role": "user", "content": "Reply OK"}],
+                    "max_tokens": 16,
+                }
+                if eff_effort:
+                    payload_obj["reasoning_effort"] = eff_effort
+            if eff_tier and eff_tier != "auto":
+                payload_obj["service_tier"] = eff_tier
+            headers = {"Content-Type": "application/json", "Accept": "application/json"}
+            if eff_key:
+                headers["Authorization"] = f"Bearer {eff_key}"
+            conn, resp, closer = open_abortable_http(
+                endpoint,
+                method="POST",
+                body=json.dumps(payload_obj, ensure_ascii=False).encode("utf-8"),
+                headers=headers,
+                timeout=probe_timeout,
+                abort_token=abort_tok,
+            )
+            try:
+                raw = resp.read(256 * 1024).decode("utf-8", "replace")
+                return int(resp.status), raw, fmt
+            finally:
+                try:
+                    abort_tok.unregister(closer)
+                except Exception:
+                    pass
+                closer()
+
+        prefer_resp = eff_format == "responses" or (
+            eff_format == "auto" and eff_oai_base.rstrip("/").endswith("/responses")
+        )
+        order = ["responses", "chat_completions"] if prefer_resp else ["chat_completions", "responses"]
+        if eff_format != "auto":
+            order = [order[0]]
+
+        last_err = ""
+        last_status = 0
+        for idx_f, fmt in enumerate(order):
+            try:
+                st_code, raw_txt, used_fmt = _probe_once(fmt)
+                last_status = st_code
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                if st_code == 200:
+                    data = json.loads(raw_txt)
+                    preview = (
+                        _extract_openai_responses_text(data)
+                        if used_fmt == "responses"
+                        else _extract_openai_chat_response_text(data)
+                    )[:60]
+                    return {
+                        "ok": True,
+                        "provider": eff_provider,
+                        "model": eff_model,
+                        "api_format": used_fmt,
+                        "api_key_source": key_src,
+                        "status_code": 200,
+                        "latency_ms": latency_ms,
+                        "reply_preview": preview or "OK",
+                        "plaintext_secret_persisted": False,
+                    }
+                last_err = _sanitize_vision_error(raw_txt[:240], api_key=eff_key) or f"HTTP {st_code}"
+                if idx_f == 0 and len(order) > 1 and st_code in (400, 404, 405, 422):
+                    continue
+                return {
+                    "ok": False,
+                    "provider": eff_provider,
+                    "model": eff_model,
+                    "api_format": used_fmt,
+                    "status_code": st_code,
+                    "latency_ms": latency_ms,
+                    "error_code": f"http_{st_code}",
+                    "error": last_err,
+                    "plaintext_secret_persisted": False,
+                }
+            except Exception as exc:
+                last_err = _sanitize_vision_error(exc, api_key=eff_key)
+                if idx_f == 0 and len(order) > 1:
+                    continue
+                return {
+                    "ok": False,
+                    "provider": eff_provider,
+                    "model": eff_model,
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    "error_code": "probe_failed",
+                    "error": last_err,
+                    "plaintext_secret_persisted": False,
+                }
+        return {
+            "ok": False,
+            "provider": eff_provider,
+            "model": eff_model,
+            "status_code": last_status,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "error_code": f"http_{last_status}" if last_status else "probe_failed",
+            "error": last_err or "连通性测试失败",
+            "plaintext_secret_persisted": False,
+        }
+
     def _call_vision_with_failover(
         self,
         *,
@@ -973,10 +1870,19 @@ class GuiAgentManager:
         abort_token: AbortToken,
     ) -> Tuple[Dict[str, Any], str, Optional[Dict[str, Any]], Dict[str, Any]]:
         with self._lock:
-            primary = self.config.primary_model or DEFAULT_GUI_PRIMARY_MODEL
-            fallback = self.config.fallback_model or ""
+            provider = self.config.provider
+            primary = (
+                (self.config.openai_model or DEFAULT_OPENAI_GUI_MODEL)
+                if provider == GUI_PROVIDER_OPENAI
+                else (self.config.primary_model or DEFAULT_GUI_PRIMARY_MODEL)
+            )
+            fallback = "" if provider == GUI_PROVIDER_OPENAI else (self.config.fallback_model or "")
             thinking_level = self.config.thinking_level
-            in_cooldown, cd_remaining_s = self._is_primary_in_cooldown_locked(primary)
+            in_cooldown, cd_remaining_s = (
+                (False, 0.0)
+                if provider == GUI_PROVIDER_OPENAI
+                else self._is_primary_in_cooldown_locked(primary)
+            )
             cd_reason = self._primary_cooldown_reason
 
         skipped_by_cooldown = bool(in_cooldown and fallback and fallback != primary)
@@ -1016,10 +1922,11 @@ class GuiAgentManager:
                 self._current_model = model_id
 
             elapsed_round_s = time.perf_counter() - t_round_start
+            rem_round_s = max(2.0, timeout_s - elapsed_round_s)
             if idx == 0 and len(models_to_try) > 1 and timeout_s > 6.0:
-                attempt_timeout = max(min(timeout_s, 8.0), min(timeout_s * 0.7, 14.0))
+                attempt_timeout = min(rem_round_s, max(DEFAULT_GUI_PER_ROUND_TIMEOUT_S, min(timeout_s * 0.75, 16.0)))
             else:
-                attempt_timeout = max(2.0, min(timeout_s - elapsed_round_s, 15.0))
+                attempt_timeout = min(rem_round_s, max(DEFAULT_GUI_PER_ROUND_TIMEOUT_S, 18.0))
 
             t_attempt = time.perf_counter()
             try:
@@ -1034,6 +1941,14 @@ class GuiAgentManager:
                         timeout_s=attempt_timeout,
                     )
                     plan = parse_vision_plan_json(raw_out)
+                elif provider == GUI_PROVIDER_OPENAI:
+                    plan = self._default_call_openai_compat_vision(
+                        model=model_id,
+                        prompt_text=prompt_text,
+                        jpeg_bytes=jpeg_bytes,
+                        timeout_s=attempt_timeout,
+                        abort_token=abort_token,
+                    )
                 else:
                     plan = self._default_call_gemini_vision(
                         model=model_id,
@@ -1697,7 +2612,9 @@ class GuiAgentManager:
             start_ga_epoch = self._abort_epoch if entry_ga_epoch is None else int(entry_ga_epoch)
             max_rounds = int(self.config.max_rounds)
             total_timeout_s = float(self.config.timeout_s)
-            primary_model = self.config.primary_model or DEFAULT_GUI_PRIMARY_MODEL
+            primary_model = self.config.active_model_id()
+            cap_max_width = int(self.config.capture_max_width or DEFAULT_GUI_CAPTURE_MAX_WIDTH)
+            cap_quality = int(self.config.capture_quality or DEFAULT_GUI_CAPTURE_QUALITY)
 
         start_dc_epoch = (
             int(self.desktop_actions.snapshot().get("abort_epoch", 0))
@@ -1850,14 +2767,25 @@ class GuiAgentManager:
                 with self._lock:
                     self._current_round = round_idx
 
-                # 1) Capture fresh frame with 0-1000 coordinate grid ruler (strictly in RAM)
-                cap = self.screen_vision.capture(
-                    scope=eff_scope,
-                    dedupe=False,
-                    trigger="gui_agent",
-                    focus=goal[:80],
-                    grid_overlay=True,
-                )
+                # 1) Capture fresh frame with 0-1000 coordinate grid ruler (strictly in RAM; 1067px/q70 speedup)
+                try:
+                    cap = self.screen_vision.capture(
+                        scope=eff_scope,
+                        dedupe=False,
+                        trigger="gui_agent",
+                        focus=goal[:80],
+                        grid_overlay=True,
+                        max_width=cap_max_width,
+                        jpeg_quality=cap_quality,
+                    )
+                except TypeError:
+                    cap = self.screen_vision.capture(
+                        scope=eff_scope,
+                        dedupe=False,
+                        trigger="gui_agent",
+                        focus=goal[:80],
+                        grid_overlay=True,
+                    )
                 if not cap.get("ok") or not cap.get("jpeg_bytes"):
                     err_code = str(cap.get("error_code") or "capture_failed")
                     err_msg = str(cap.get("error") or "截帧失败，无法继续 GUI 视觉操控。")
@@ -1909,7 +2837,7 @@ class GuiAgentManager:
                         prompt_text=prompt_text,
                         jpeg_bytes=cap["jpeg_bytes"],
                         meta=call_meta,
-                        timeout_s=min(remaining, 18.0),
+                        timeout_s=min(remaining, 24.0),
                         abort_token=abort_tok,
                     )
                 except RequestAbortedError:

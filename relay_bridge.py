@@ -3306,11 +3306,22 @@ class VoiceCompanionBridge:
         desktop_control_enabled: Optional[bool] = None,
         confirm_high_risk: Optional[bool] = None,
         gui_agent: Optional[Dict[str, Any]] = None,
+        gui_provider: Optional[str] = None,
         gui_primary_model: Optional[str] = None,
         gui_fallback_model: Optional[str] = None,
         gui_max_rounds: Optional[int] = None,
         gui_timeout_s: Optional[float] = None,
         gui_thinking_level: Optional[str] = None,
+        gui_openai_base_url: Optional[str] = None,
+        gui_openai_model: Optional[str] = None,
+        gui_openai_api_format: Optional[str] = None,
+        gui_reasoning_effort: Optional[str] = None,
+        gui_service_tier: Optional[str] = None,
+        gui_openai_api_key_env: Optional[str] = None,
+        gui_openai_api_key: Optional[str] = None,
+        clear_gui_openai_api_key: bool = False,
+        gui_capture_max_width: Optional[int] = None,
+        gui_capture_quality: Optional[int] = None,
     ) -> Dict[str, Any]:
         if desktop_control_enabled is not None or confirm_high_risk is not None:
             self.desktop_actions.update_settings(
@@ -3320,18 +3331,68 @@ class VoiceCompanionBridge:
             if desktop_control_enabled is False:
                 self.gui_agent.emergency_stop(reason="desktop_control_disabled")
         ga_dict = gui_agent if isinstance(gui_agent, dict) else {}
+        prov = gui_provider if gui_provider is not None else ga_dict.get("provider")
         pm = gui_primary_model if gui_primary_model is not None else ga_dict.get("primary_model")
         fm = gui_fallback_model if gui_fallback_model is not None else ga_dict.get("fallback_model")
         mr = gui_max_rounds if gui_max_rounds is not None else ga_dict.get("max_rounds")
         ts = gui_timeout_s if gui_timeout_s is not None else ga_dict.get("timeout_s")
         tl = gui_thinking_level if gui_thinking_level is not None else ga_dict.get("thinking_level")
-        if any(v is not None for v in (pm, fm, mr, ts, tl)):
+        oai_bu = (
+            gui_openai_base_url
+            if gui_openai_base_url is not None
+            else (ga_dict.get("openai_base_url") if "openai_base_url" in ga_dict else ga_dict.get("base_url"))
+        )
+        oai_m = (
+            gui_openai_model
+            if gui_openai_model is not None
+            else (ga_dict.get("openai_model") if "openai_model" in ga_dict else ga_dict.get("model"))
+        )
+        oai_fmt = (
+            gui_openai_api_format
+            if gui_openai_api_format is not None
+            else (ga_dict.get("openai_api_format") if "openai_api_format" in ga_dict else ga_dict.get("api_format"))
+        )
+        eff = (
+            gui_reasoning_effort
+            if gui_reasoning_effort is not None
+            else (ga_dict.get("reasoning_effort") if "reasoning_effort" in ga_dict else ga_dict.get("effort"))
+        )
+        tier = gui_service_tier if gui_service_tier is not None else ga_dict.get("service_tier")
+        k_env = (
+            gui_openai_api_key_env
+            if gui_openai_api_key_env is not None
+            else (ga_dict.get("openai_api_key_env") if "openai_api_key_env" in ga_dict else ga_dict.get("api_key_env"))
+        )
+        k_val = (
+            gui_openai_api_key
+            if gui_openai_api_key is not None
+            else (ga_dict.get("openai_api_key") if "openai_api_key" in ga_dict else ga_dict.get("api_key"))
+        )
+        k_clr = bool(
+            clear_gui_openai_api_key
+            or ga_dict.get("clear_openai_api_key")
+            or ga_dict.get("clear_api_key")
+        )
+        cmw = gui_capture_max_width if gui_capture_max_width is not None else ga_dict.get("capture_max_width")
+        cq = gui_capture_quality if gui_capture_quality is not None else ga_dict.get("capture_quality")
+        if any(v is not None for v in (prov, pm, fm, mr, ts, tl, oai_bu, oai_m, oai_fmt, eff, tier, k_env, k_val, cmw, cq)) or k_clr:
             self.gui_agent.update_config(
+                provider=prov,
                 primary_model=pm,
                 fallback_model=fm,
                 max_rounds=mr,
                 timeout_s=ts,
                 thinking_level=tl,
+                openai_base_url=oai_bu,
+                openai_model=oai_m,
+                openai_api_format=oai_fmt,
+                reasoning_effort=eff,
+                service_tier=tier,
+                openai_api_key_env=k_env,
+                openai_api_key=k_val,
+                clear_openai_api_key=k_clr,
+                capture_max_width=cmw,
+                capture_quality=cq,
             )
         snap = self.get_desktop_control_snapshot()
         with self.epoch.lock:
@@ -3341,7 +3402,8 @@ class VoiceCompanionBridge:
             gen,
             desktop_control_enabled=snap["desktop_control_enabled"],
             confirm_high_risk=snap["confirm_high_risk"],
-            gui_primary_model=snap["gui_agent"]["primary_model"],
+            gui_provider=snap["gui_agent"]["provider"],
+            gui_primary_model=snap["gui_agent"]["active_model"],
         )
         self._broadcast_json(
             {
@@ -3352,6 +3414,31 @@ class VoiceCompanionBridge:
             }
         )
         return snap
+
+    def test_gui_model(
+        self,
+        *,
+        provider: Optional[str] = None,
+        base_url: Optional[str] = None,
+        model: Optional[str] = None,
+        api_format: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
+        service_tier: Optional[str] = None,
+        api_key_env: Optional[str] = None,
+        api_key: Optional[str] = None,
+        timeout_s: float = 10.0,
+    ) -> Dict[str, Any]:
+        return self.gui_agent.test_connectivity(
+            provider=provider,
+            base_url=base_url,
+            model=model,
+            api_format=api_format,
+            reasoning_effort=reasoning_effort,
+            service_tier=service_tier,
+            api_key_env=api_key_env,
+            api_key=api_key,
+            timeout_s=timeout_s,
+        )
 
     def emergency_stop_desktop(self, reason: str = "manual_emergency_stop") -> Dict[str, Any]:
         ga_res = self.gui_agent.emergency_stop(reason=reason)
@@ -5159,7 +5246,7 @@ class VoiceCompanionBridge:
             )
             return {
                 "type": "init",
-                "backend_version": 42,
+                "backend_version": 43,
                 "voice_engine_mode": self.voice_engine.voice_engine_mode,
                 "gemini_live": self.get_gemini_live_snapshot(),
                 "audio_purifier": self.get_audio_purifier_snapshot(),

@@ -764,6 +764,11 @@ class CompanionServer:
                 desktop_control_enabled=body.get("desktop_control_enabled"),
                 confirm_high_risk=body.get("confirm_high_risk"),
                 gui_agent=body.get("gui_agent") if isinstance(body.get("gui_agent"), dict) else None,
+                gui_provider=(
+                    body.get("gui_provider")
+                    if "gui_provider" in body
+                    else body.get("provider")
+                ),
                 gui_primary_model=(
                     body.get("gui_primary_model")
                     if "gui_primary_model" in body
@@ -789,10 +794,74 @@ class CompanionServer:
                     if "gui_thinking_level" in body
                     else body.get("thinking_level")
                 ),
+                gui_openai_base_url=(
+                    body.get("gui_openai_base_url")
+                    if "gui_openai_base_url" in body
+                    else body.get("openai_base_url")
+                ),
+                gui_openai_model=(
+                    body.get("gui_openai_model")
+                    if "gui_openai_model" in body
+                    else body.get("openai_model")
+                ),
+                gui_openai_api_format=(
+                    body.get("gui_openai_api_format")
+                    if "gui_openai_api_format" in body
+                    else body.get("openai_api_format")
+                ),
+                gui_reasoning_effort=(
+                    body.get("gui_reasoning_effort")
+                    if "gui_reasoning_effort" in body
+                    else body.get("reasoning_effort")
+                ),
+                gui_service_tier=(
+                    body.get("gui_service_tier")
+                    if "gui_service_tier" in body
+                    else body.get("service_tier")
+                ),
+                gui_openai_api_key_env=(
+                    body.get("gui_openai_api_key_env")
+                    if "gui_openai_api_key_env" in body
+                    else body.get("openai_api_key_env")
+                ),
+                gui_openai_api_key=(
+                    body.get("gui_openai_api_key")
+                    if "gui_openai_api_key" in body
+                    else body.get("openai_api_key")
+                ),
+                clear_gui_openai_api_key=bool(
+                    body.get("clear_gui_openai_api_key") or body.get("clear_openai_api_key")
+                ),
+                gui_capture_max_width=body.get("gui_capture_max_width"),
+                gui_capture_quality=body.get("gui_capture_quality"),
             )
             return web.json_response({"ok": True, **snap})
         except ValueError as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def _handle_test_gui_model(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "json object required"}, status=400)
+        try:
+            res = await asyncio.to_thread(
+                self.bridge.test_gui_model,
+                provider=body.get("provider"),
+                base_url=body.get("base_url") if "base_url" in body else body.get("openai_base_url"),
+                model=body.get("model") if "model" in body else body.get("openai_model"),
+                api_format=body.get("api_format") if "api_format" in body else body.get("openai_api_format"),
+                reasoning_effort=body.get("reasoning_effort") if "reasoning_effort" in body else body.get("effort"),
+                service_tier=body.get("service_tier"),
+                api_key_env=body.get("api_key_env") if "api_key_env" in body else body.get("openai_api_key_env"),
+                api_key=body.get("api_key") if "api_key" in body else body.get("openai_api_key"),
+                timeout_s=float(body.get("timeout_s") or 10.0),
+            )
+            return web.json_response(res, status=200 if res.get("ok") else 400)
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc), "plaintext_secret_persisted": False}, status=400)
 
     async def _handle_select_desktop_window(self, request: web.Request) -> web.Response:
         try:
@@ -1205,6 +1274,11 @@ class CompanionServer:
                             desktop_control_enabled=cmd.get("desktop_control_enabled"),
                             confirm_high_risk=cmd.get("confirm_high_risk"),
                             gui_agent=cmd.get("gui_agent") if isinstance(cmd.get("gui_agent"), dict) else None,
+                            gui_provider=(
+                                cmd.get("gui_provider")
+                                if "gui_provider" in cmd
+                                else cmd.get("provider")
+                            ),
                             gui_primary_model=(
                                 cmd.get("gui_primary_model")
                                 if "gui_primary_model" in cmd
@@ -1229,6 +1303,44 @@ class CompanionServer:
                                 cmd.get("gui_thinking_level")
                                 if "gui_thinking_level" in cmd
                                 else cmd.get("thinking_level")
+                            ),
+                            gui_openai_base_url=(
+                                cmd.get("gui_openai_base_url")
+                                if "gui_openai_base_url" in cmd
+                                else cmd.get("openai_base_url")
+                            ),
+                            gui_openai_model=(
+                                cmd.get("gui_openai_model")
+                                if "gui_openai_model" in cmd
+                                else cmd.get("openai_model")
+                            ),
+                            gui_openai_api_format=(
+                                cmd.get("gui_openai_api_format")
+                                if "gui_openai_api_format" in cmd
+                                else cmd.get("openai_api_format")
+                            ),
+                            gui_reasoning_effort=(
+                                cmd.get("gui_reasoning_effort")
+                                if "gui_reasoning_effort" in cmd
+                                else cmd.get("reasoning_effort")
+                            ),
+                            gui_service_tier=(
+                                cmd.get("gui_service_tier")
+                                if "gui_service_tier" in cmd
+                                else cmd.get("service_tier")
+                            ),
+                            gui_openai_api_key_env=(
+                                cmd.get("gui_openai_api_key_env")
+                                if "gui_openai_api_key_env" in cmd
+                                else cmd.get("openai_api_key_env")
+                            ),
+                            gui_openai_api_key=(
+                                cmd.get("gui_openai_api_key")
+                                if "gui_openai_api_key" in cmd
+                                else cmd.get("openai_api_key")
+                            ),
+                            clear_gui_openai_api_key=bool(
+                                cmd.get("clear_gui_openai_api_key") or cmd.get("clear_openai_api_key")
                             ),
                         )
                     except ValueError as exc:
@@ -1583,6 +1695,7 @@ class CompanionServer:
         app.router.add_get("/api/desktop_control", self._handle_get_desktop_control)
         app.router.add_post("/api/desktop_control", self._handle_set_desktop_control)
         app.router.add_post("/api/desktop_control/select_window", self._handle_select_desktop_window)
+        app.router.add_post("/api/desktop_control/test_gui_model", self._handle_test_gui_model)
         app.router.add_get("/api/screen_vision", self._handle_get_screen_vision)
         app.router.add_post("/api/screen_vision", self._handle_set_screen_vision)
         app.router.add_get("/api/screen_overlay", self._handle_get_screen_overlay)

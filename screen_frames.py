@@ -79,6 +79,10 @@ _SKIP_SHELL_CLASSES = frozenset(
         "workerw",
         "shell_traywnd",
         "shell_secondarytraywnd",
+        "traynotifywnd",
+        "statusbarwnd",
+        "cef-osc-widget",
+        "qt51514wxtrayiconmessagewindowclass",
         "windows.ui.core.corewindow",
         "dv2controlhost",
         "ms_candidateswindow",
@@ -93,11 +97,18 @@ _SKIP_SHELL_TITLES = frozenset(
         "program manager",
         "windows input experience",
         "microsoft text input application",
+        "statusbarwnd",
+        "traynotifywnd",
+        "cef-osc-widget",
         "start",
         "开始",
         "任务栏",
     }
 )
+
+_MIN_BUSINESS_WIN_WIDTH = 220
+_MIN_BUSINESS_WIN_HEIGHT = 140
+_TOOL_WINDOW_EXSTYLE = 0x00000080
 
 
 def local_screen_vision_config_path() -> Optional[Path]:
@@ -200,10 +211,39 @@ def is_skip_shell_window(win: Dict[str, Any]) -> bool:
     proc_l = str(win.get("process_name") or "").strip().lower()
     if cls_l in _SKIP_SHELL_CLASSES:
         return True
+    if cls_l and (
+        "trayiconmessagewindowclass" in cls_l
+        or "cef-osc-widget" in cls_l
+        or "statusbarwnd" in cls_l
+    ):
+        return True
     if title_l in _SKIP_SHELL_TITLES:
         return True
     if proc_l == "explorer.exe" and (not title_l or cls_l in _SKIP_SHELL_CLASSES):
         return True
+    return False
+
+
+def is_tool_or_tiny_widget_window(win: Dict[str, Any]) -> bool:
+    """Return True for WS_EX_TOOLWINDOW tool palettes or tiny status/tray widgets (< 220x140)."""
+    if win.get("is_tool_window") is True:
+        return True
+    try:
+        ex_style = int(win.get("ex_style") or 0)
+    except (TypeError, ValueError):
+        ex_style = 0
+    if ex_style & _TOOL_WINDOW_EXSTYLE:
+        return True
+    if win.get("minimized") is not True:
+        rect = win.get("rect")
+        if isinstance(rect, (tuple, list)) and len(rect) == 4:
+            try:
+                w = int(rect[2]) - int(rect[0])
+                h = int(rect[3]) - int(rect[1])
+                if w < _MIN_BUSINESS_WIN_WIDTH or h < _MIN_BUSINESS_WIN_HEIGHT:
+                    return True
+            except (TypeError, ValueError):
+                pass
     return False
 
 
@@ -253,6 +293,8 @@ def select_target_business_window(
         if is_parasite_self_window(win, self_pid=self_pid, self_hwnds=self_hwnds):
             continue
         if is_skip_shell_window(win):
+            continue
+        if is_tool_or_tiny_widget_window(win):
             continue
         rect = win.get("rect")
         if rect is not None and not _is_valid_bbox(rect):
@@ -507,6 +549,8 @@ def _win32_inspect_hwnd(hwnd: int) -> Optional[Dict[str, Any]]:
         "process_name": proc_name,
         "pid": pid,
         "rect": rect,
+        "ex_style": ex_style,
+        "is_tool_window": bool(ex_style & _WS_EX_TOOLWINDOW),
         "visible": True,
         "minimized": False,
         "cloaked": False,
@@ -1645,6 +1689,8 @@ class ScreenVisionManager:
         focus: str = "",
         emit_dedupe_event: bool = False,
         grid_overlay: Optional[bool] = None,
+        max_width: Optional[int] = None,
+        jpeg_quality: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Execute a policy-checked, in-memory screen frame capture.
 
@@ -1656,8 +1702,8 @@ class ScreenVisionManager:
         with self._lock:
             enabled = self.screen_vision_enabled
             eff_scope = normalize_scope(scope, default=self.default_scope)
-            mw = self.max_width
-            jq = self.jpeg_quality
+            mw = int(max_width) if max_width is not None else self.max_width
+            jq = int(jpeg_quality) if jpeg_quality is not None else self.jpeg_quality
             kws = list(self.sensitive_keywords)
 
         if not enabled:

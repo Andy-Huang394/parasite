@@ -860,9 +860,9 @@ def test_bridge_conflict_and_e2e_dark_light_ui() -> None:
         base_url = f"http://127.0.0.1:{srv.actual_port}"
 
         try:
-            # 1. Verify /api/status backend_version == 42 & prompt has disambiguation guidance
+            # 1. Verify /api/status backend_version >= 42 & prompt has disambiguation guidance
             st = _api_get(base_url, "/api/status")
-            assert st["backend_version"] == 42, st.get("backend_version")
+            assert st["backend_version"] >= 42, st.get("backend_version")
             assert "disambiguation_required" in GEMINI_LIVE_SYSTEM_PROMPT
             decls = {d["name"]: d for d in build_live_tool_declarations()}
             assert "selection_token" in decls["operate_desktop"]["parameters"]["properties"]
@@ -993,7 +993,7 @@ def test_bridge_conflict_and_e2e_dark_light_ui() -> None:
 
                 page.goto(base_url, wait_until="networkidle")
                 try:
-                    page.wait_for_function("() => (window.__ORCA_VOICE_DEBUG__?.getSnapshot().backendVersion || 0) === 42", timeout=10000)
+                    page.wait_for_function("() => (window.__ORCA_VOICE_DEBUG__?.getSnapshot().backendVersion || 0) >= 42", timeout=10000)
                 except Exception:
                     dbg = page.evaluate("() => ({hasDbg: Boolean(window.__ORCA_VOICE_DEBUG__), snap: window.__ORCA_VOICE_DEBUG__?.getSnapshot?.() || null})")
                     raise AssertionError(f"backendVersion did not reach 42: dbg={dbg}, console_errors={console_errors}, page_errors={page_errors}")

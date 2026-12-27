@@ -368,7 +368,23 @@ const els = {
   desktopControlBadge: document.getElementById('desktop-control-badge'),
   drwChkDesktopControl: document.getElementById('drw-chk-desktop-control'),
   drwChkDesktopConfirmHighRisk: document.getElementById('drw-chk-desktop-confirm-high-risk'),
+  drwGuiEngineBox: document.getElementById('drw-gui-engine-box'),
+  drwGuiProviderBadge: document.getElementById('drw-gui-provider-badge'),
+  drwSelGuiProvider: document.getElementById('drw-sel-gui-provider'),
+  drwGuiGeminiPanel: document.getElementById('drw-gui-gemini-panel'),
+  drwGuiOpenaiPanel: document.getElementById('drw-gui-openai-panel'),
   drwSelGuiModel: document.getElementById('drw-sel-gui-model'),
+  drwFGuiOpenaiBaseUrl: document.getElementById('drw-f-gui-openai-base-url'),
+  drwSelGuiOpenaiModelPreset: document.getElementById('drw-sel-gui-openai-model-preset'),
+  drwFGuiOpenaiModel: document.getElementById('drw-f-gui-openai-model'),
+  drwSelGuiEffort: document.getElementById('drw-sel-gui-effort'),
+  drwSelGuiApiFormat: document.getElementById('drw-sel-gui-api-format'),
+  drwSelGuiServiceTier: document.getElementById('drw-sel-gui-service-tier'),
+  drwFGuiOpenaiKeyEnv: document.getElementById('drw-f-gui-openai-key-env'),
+  drwFGuiOpenaiKey: document.getElementById('drw-f-gui-openai-key'),
+  drwBtnSaveGuiEngine: document.getElementById('drw-btn-save-gui-engine'),
+  drwBtnTestGuiModel: document.getElementById('drw-btn-test-gui-model'),
+  drwGuiTestMsg: document.getElementById('drw-gui-test-msg'),
   drwBtnDesktopEmergencyStop: document.getElementById('drw-btn-desktop-emergency-stop'),
   desktopActionStatusBar: document.getElementById('desktop-action-status-bar'),
   desktopActionStatusText: document.getElementById('desktop-action-status-text'),
@@ -403,6 +419,7 @@ let geminiLiveState = null;
 let geminiLiveDirty = false;
 let liveInterruptedCount = 0;
 let desktopControlState = null;
+let guiEngineDirty = false;
 let desktopActionEventsCount = 0;
 let lastDesktopActionEvent = null;
 let pendingWindowDisambiguation = null;
@@ -4223,7 +4240,29 @@ els.drwBtnRefreshLiveModels?.addEventListener('click', async () => {
   }
 });
 
-// ── Desktop Computer Use & GUI Agent Card (v39) ──
+// ── Desktop Computer Use & GUI Agent Card (v39/v43) ──
+function setGuiTestMsg(text, state = '') {
+  if (!els.drwGuiTestMsg) return;
+  els.drwGuiTestMsg.textContent = text || '';
+  els.drwGuiTestMsg.dataset.state = state || '';
+}
+
+function syncGuiProviderPanelVisibility(provider) {
+  const isOpenai = provider === 'openai_compat';
+  if (els.drwGuiEngineBox) {
+    els.drwGuiEngineBox.dataset.provider = isOpenai ? 'openai_compat' : 'gemini_native';
+  }
+  if (els.drwGuiGeminiPanel) {
+    els.drwGuiGeminiPanel.hidden = isOpenai;
+  }
+  if (els.drwGuiOpenaiPanel) {
+    els.drwGuiOpenaiPanel.hidden = !isOpenai;
+  }
+  if (els.drwBtnSaveGuiEngine) {
+    els.drwBtnSaveGuiEngine.hidden = !isOpenai;
+  }
+}
+
 function syncDesktopControlUi(dcState, explicitEvent = null) {
   if (!dcState || typeof dcState !== 'object') return;
   desktopControlState = dcState;
@@ -4233,8 +4272,12 @@ function syncDesktopControlUi(dcState, explicitEvent = null) {
   const pendingCount = Number(dcState.pending_confirmation_count || 0) + Number(ga?.pending_confirmation_count || 0);
   const abortFlag = Boolean(dcState.abort_flag);
   const guiActive = Boolean(ga?.active);
+  const provider = ga?.provider === 'openai_compat' ? 'openai_compat' : 'gemini_native';
   const primaryModel = (ga?.primary_model || 'gemini-3-flash-preview').trim();
   const fallbackModel = (ga?.fallback_model || 'gemini-3.5-flash-lite').trim();
+  const openaiModel = (ga?.openai_model || 'gpt-6.1-terra').trim();
+  const activeModel = (ga?.active_model || (provider === 'openai_compat' ? openaiModel : primaryModel)).trim();
+  const capMaxW = Number(ga?.capture_max_width || 1067);
 
   if (els.desktopControlCard) {
     els.desktopControlCard.dataset.enabled = String(enabled);
@@ -4245,6 +4288,40 @@ function syncDesktopControlUi(dcState, explicitEvent = null) {
   if (els.drwChkDesktopConfirmHighRisk) {
     els.drwChkDesktopConfirmHighRisk.checked = confirmHigh;
     els.drwChkDesktopConfirmHighRisk.disabled = !enabled;
+  }
+  if (els.drwGuiProviderBadge) {
+    els.drwGuiProviderBadge.textContent = provider === 'openai_compat'
+      ? `OpenAI/CPA · ${capMaxW}px`
+      : `Gemini 原生 · ${capMaxW}px`;
+  }
+  if (!guiEngineDirty) {
+    if (els.drwSelGuiProvider) {
+      els.drwSelGuiProvider.value = provider;
+      els.drwSelGuiProvider.disabled = !enabled;
+    }
+    syncGuiProviderPanelVisibility(provider);
+    if (els.drwFGuiOpenaiBaseUrl && ga?.openai_base_url) {
+      els.drwFGuiOpenaiBaseUrl.value = ga.openai_base_url;
+    }
+    if (els.drwFGuiOpenaiModel) {
+      els.drwFGuiOpenaiModel.value = openaiModel;
+    }
+    if (els.drwSelGuiOpenaiModelPreset) {
+      const presetVals = Array.from(els.drwSelGuiOpenaiModelPreset.options).map((o) => o.value);
+      els.drwSelGuiOpenaiModelPreset.value = presetVals.includes(openaiModel) ? openaiModel : '__custom__';
+    }
+    if (els.drwSelGuiEffort) {
+      els.drwSelGuiEffort.value = ga?.reasoning_effort ?? 'none';
+    }
+    if (els.drwSelGuiApiFormat) {
+      els.drwSelGuiApiFormat.value = ga?.openai_api_format || 'auto';
+    }
+    if (els.drwSelGuiServiceTier) {
+      els.drwSelGuiServiceTier.value = ga?.service_tier || 'auto';
+    }
+    if (els.drwFGuiOpenaiKeyEnv) {
+      els.drwFGuiOpenaiKeyEnv.value = ga?.openai_api_key_env || 'OPENAI_API_KEY';
+    }
   }
   if (els.drwSelGuiModel) {
     const hasOpt = Array.from(els.drwSelGuiModel.options).some((o) => o.value === primaryModel);
@@ -4258,6 +4335,12 @@ function syncDesktopControlUi(dcState, explicitEvent = null) {
       els.drwSelGuiModel.value = primaryModel;
     }
     els.drwSelGuiModel.disabled = !enabled;
+  }
+  if (els.drwBtnTestGuiModel) {
+    els.drwBtnTestGuiModel.disabled = !enabled;
+  }
+  if (els.drwBtnSaveGuiEngine) {
+    els.drwBtnSaveGuiEngine.disabled = !enabled;
   }
   if (els.desktopControlBadge) {
     if (!enabled) {
@@ -4283,7 +4366,7 @@ function syncDesktopControlUi(dcState, explicitEvent = null) {
       els.desktopActionStatusBar.dataset.status = 'running';
       const curRound = Number(ga.current_round || 1);
       const maxRounds = Number(ga.max_rounds || 6);
-      const curModel = ga.current_model || primaryModel;
+      const curModel = ga.current_model || activeModel;
       els.desktopActionStatusText.textContent = latest?.summary
         ? latest.summary
         : `GUI 引擎 第 ${curRound}/${maxRounds} 轮 · ${curModel}`;
@@ -4296,9 +4379,14 @@ function syncDesktopControlUi(dcState, explicitEvent = null) {
         : latest.summary;
     } else {
       els.desktopActionStatusBar.dataset.status = 'idle';
-      els.desktopActionStatusText.textContent = confirmHigh
-        ? `就绪：GUI 视觉引擎待命（${primaryModel} · 自动兜底 ${fallbackModel}）`
-        : `就绪：GUI 视觉引擎待命（${primaryModel} · 免确认模式）`;
+      if (provider === 'openai_compat') {
+        const effTag = ga?.reasoning_effort ? `effort=${ga.reasoning_effort}` : 'effort=default';
+        els.desktopActionStatusText.textContent = `就绪：OpenAI/CPA 视觉引擎待命（${openaiModel} · ${effTag}）`;
+      } else {
+        els.desktopActionStatusText.textContent = confirmHigh
+          ? `就绪：GUI 视觉引擎待命（${primaryModel} · 自动兜底 ${fallbackModel}）`
+          : `就绪：GUI 视觉引擎待命（${primaryModel} · 免确认模式）`;
+      }
     }
   }
   if (dcState.pending_window_selection && Array.isArray(dcState.pending_window_selection.candidates) && dcState.pending_window_selection.candidates.length >= 2) {
@@ -4462,6 +4550,118 @@ els.drwChkDesktopConfirmHighRisk?.addEventListener('change', () => {
 
 els.drwSelGuiModel?.addEventListener('change', () => {
   applyDesktopControlUpdate({ gui_primary_model: String(els.drwSelGuiModel.value || '').trim() });
+});
+
+els.drwSelGuiProvider?.addEventListener('change', async () => {
+  const nextProv = String(els.drwSelGuiProvider.value || 'gemini_native').trim();
+  syncGuiProviderPanelVisibility(nextProv);
+  setGuiTestMsg('');
+  guiEngineDirty = false;
+  const payload = { gui_provider: nextProv };
+  if (nextProv === 'openai_compat') {
+    const bu = String(els.drwFGuiOpenaiBaseUrl?.value || '').trim();
+    const mdl = String(els.drwFGuiOpenaiModel?.value || '').trim();
+    if (bu) payload.gui_openai_base_url = bu;
+    if (mdl) payload.gui_openai_model = mdl;
+    payload.gui_reasoning_effort = String(els.drwSelGuiEffort?.value ?? 'none');
+    payload.gui_openai_api_format = String(els.drwSelGuiApiFormat?.value || 'auto');
+    payload.gui_service_tier = String(els.drwSelGuiServiceTier?.value || 'auto');
+    const envN = String(els.drwFGuiOpenaiKeyEnv?.value || '').trim();
+    if (envN) payload.gui_openai_api_key_env = envN;
+  }
+  await applyDesktopControlUpdate(payload);
+});
+
+els.drwSelGuiOpenaiModelPreset?.addEventListener('change', () => {
+  const val = String(els.drwSelGuiOpenaiModelPreset.value || '');
+  if (val && val !== '__custom__' && els.drwFGuiOpenaiModel) {
+    els.drwFGuiOpenaiModel.value = val;
+    guiEngineDirty = true;
+  }
+});
+
+for (const inp of [
+  els.drwFGuiOpenaiBaseUrl,
+  els.drwFGuiOpenaiModel,
+  els.drwSelGuiEffort,
+  els.drwSelGuiApiFormat,
+  els.drwSelGuiServiceTier,
+  els.drwFGuiOpenaiKeyEnv,
+  els.drwFGuiOpenaiKey,
+]) {
+  inp?.addEventListener('input', () => {
+    guiEngineDirty = true;
+  });
+  inp?.addEventListener('change', () => {
+    guiEngineDirty = true;
+  });
+}
+
+els.drwBtnSaveGuiEngine?.addEventListener('click', async () => {
+  const provider = String(els.drwSelGuiProvider?.value || 'openai_compat').trim();
+  const payload = {
+    gui_provider: provider,
+    gui_openai_base_url: String(els.drwFGuiOpenaiBaseUrl?.value || '').trim(),
+    gui_openai_model: String(els.drwFGuiOpenaiModel?.value || '').trim(),
+    gui_reasoning_effort: String(els.drwSelGuiEffort?.value ?? 'none'),
+    gui_openai_api_format: String(els.drwSelGuiApiFormat?.value || 'auto'),
+    gui_service_tier: String(els.drwSelGuiServiceTier?.value || 'auto'),
+    gui_openai_api_key_env: String(els.drwFGuiOpenaiKeyEnv?.value || '').trim() || 'OPENAI_API_KEY',
+  };
+  const memKey = String(els.drwFGuiOpenaiKey?.value || '').trim();
+  if (memKey) {
+    payload.gui_openai_api_key = memKey;
+  }
+  setGuiTestMsg('保存中…');
+  const res = await applyDesktopControlUpdate(payload);
+  if (res) {
+    guiEngineDirty = false;
+    if (els.drwFGuiOpenaiKey) {
+      els.drwFGuiOpenaiKey.value = '';
+    }
+    setGuiTestMsg(memKey ? '已应用（临时密钥仅留内存）' : '已应用并持久化配置', 'ok');
+  } else {
+    setGuiTestMsg('配置校验失败', 'error');
+  }
+});
+
+els.drwBtnTestGuiModel?.addEventListener('click', async () => {
+  const provider = String(els.drwSelGuiProvider?.value || 'gemini_native').trim();
+  const body = { provider };
+  if (provider === 'openai_compat') {
+    body.base_url = String(els.drwFGuiOpenaiBaseUrl?.value || '').trim();
+    body.model = String(els.drwFGuiOpenaiModel?.value || '').trim() || 'gpt-6.1-terra';
+    body.api_format = String(els.drwSelGuiApiFormat?.value || 'auto');
+    body.reasoning_effort = String(els.drwSelGuiEffort?.value ?? 'none');
+    body.service_tier = String(els.drwSelGuiServiceTier?.value || 'auto');
+    body.api_key_env = String(els.drwFGuiOpenaiKeyEnv?.value || '').trim() || 'OPENAI_API_KEY';
+    const memKey = String(els.drwFGuiOpenaiKey?.value || '').trim();
+    if (memKey) body.api_key = memKey;
+  } else {
+    body.model = String(els.drwSelGuiModel?.value || '').trim() || 'gemini-3-flash-preview';
+  }
+  if (els.drwBtnTestGuiModel) els.drwBtnTestGuiModel.disabled = true;
+  setGuiTestMsg('探测连通性中…');
+  try {
+    const res = await fetch('/api/desktop_control/test_gui_model', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (res.ok && data.ok) {
+      const ms = data.latency_ms != null ? `${Math.round(Number(data.latency_ms))}ms` : 'ok';
+      setGuiTestMsg(`连通正常 · ${data.model} (${ms})`, 'ok');
+    } else {
+      setGuiTestMsg(`未连通：${data.error || `HTTP ${res.status}`}`, 'error');
+    }
+  } catch (err) {
+    setGuiTestMsg(`探针异常：${err}`, 'error');
+  } finally {
+    if (els.drwBtnTestGuiModel) {
+      els.drwBtnTestGuiModel.disabled = !Boolean(desktopControlState?.desktop_control_enabled ?? true);
+    }
+  }
 });
 
 els.drwBtnDesktopEmergencyStop?.addEventListener('click', () => {
