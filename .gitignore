@@ -12,6 +12,8 @@ focus-prefs.json
 conversation-mode.json
 dedicated-voice-chat.json
 thinking-filler.json
+audio-purifier.json
+owner-voiceprint.json
 .env
 .env.*
 !.env.example

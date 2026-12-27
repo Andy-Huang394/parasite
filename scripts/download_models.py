@@ -8,6 +8,8 @@ Models downloaded into `./models/` (git-ignored — never committed to git):
      Source: snakers4/silero-vad (or HF mirror onnx-community/silero-vad)
   3. Smart Turn v3.2 (`smart-turn-v3.2-cpu.onnx`, BSD-2-Clause)
      Repo: pipecat-ai/smart-turn-v3
+  4. 3D-Speaker CAM++ Chinese Speaker Verification (`3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx`, Apache-2.0)
+     Repo: csukuangfj/speaker-embedding-models (or k2-fsa/sherpa-onnx GitHub release)
 
 Examples:
   # Standard download from Hugging Face
@@ -63,6 +65,13 @@ SILERO_VAD_GITHUB_RAW = (
 
 SMART_TURN_REPO = "pipecat-ai/smart-turn-v3"
 SMART_TURN_FILE = "smart-turn-v3.2-cpu.onnx"
+
+SPEAKER_ID_REPO = "csukuangfj/speaker-embedding-models"
+SPEAKER_ID_FILE = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+SPEAKER_ID_GITHUB_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/"
+    "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+)
 
 
 def _normalize_endpoint(mirror: Optional[str], use_hf_mirror: bool) -> str:
@@ -188,7 +197,7 @@ def download_silero_vad(models_dir: Path, endpoint: str, *, force: bool, dry_run
 
 
 def download_smart_turn(models_dir: Path, endpoint: str, *, force: bool, dry_run: bool) -> None:
-    print("\n[3/3] Smart Turn v3.2 (smart-turn-v3.2-cpu.onnx, BSD-2-Clause)")
+    print("\n[3/4] Smart Turn v3.2 (smart-turn-v3.2-cpu.onnx, BSD-2-Clause)")
     dest = models_dir / "smart-turn-v3" / SMART_TURN_FILE
     _download_hf_file(
         SMART_TURN_REPO,
@@ -198,6 +207,30 @@ def download_smart_turn(models_dir: Path, endpoint: str, *, force: bool, dry_run
         force=force,
         dry_run=dry_run,
     )
+
+
+def download_speaker_id(models_dir: Path, endpoint: str, *, force: bool, dry_run: bool) -> None:
+    print("\n[4/4] 3D-Speaker CAM++ Chinese Speaker Verification (Apache-2.0)")
+    dest = models_dir / "speaker-id" / SPEAKER_ID_FILE
+    if dest.is_file() and dest.stat().st_size > 0 and not force:
+        print(f"  [SKIP] {dest} (already exists, {dest.stat().st_size / (1024 * 1024):.2f} MB)")
+        return
+    if dry_run:
+        print(f"  [DRY-RUN] {endpoint}/{SPEAKER_ID_REPO}/resolve/main/{SPEAKER_ID_FILE} -> {dest}")
+        return
+    errors: List[str] = []
+    try:
+        _download_hf_file(SPEAKER_ID_REPO, SPEAKER_ID_FILE, dest, endpoint, force=force, dry_run=False)
+        return
+    except Exception as exc:
+        errors.append(f"{SPEAKER_ID_REPO}/{SPEAKER_ID_FILE}: {exc}")
+    try:
+        print(f"  [GET] GitHub fallback {SPEAKER_ID_GITHUB_URL} -> {dest}")
+        _download_url(SPEAKER_ID_GITHUB_URL, dest)
+        return
+    except Exception as exc:
+        errors.append(f"github-release: {exc}")
+    raise RuntimeError("Failed to download 3D-Speaker model:\n  - " + "\n  - ".join(errors))
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -224,7 +257,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--only",
         nargs="+",
-        choices=("all", "qwen3-asr", "silero-vad", "smart-turn"),
+        choices=("all", "qwen3-asr", "silero-vad", "smart-turn", "speaker-id"),
         default=["all"],
         help="Select which model(s) to download (default: all)",
     )
@@ -244,7 +277,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     models_dir = args.models_dir.resolve()
     selected = set(args.only)
     if "all" in selected:
-        selected = {"qwen3-asr", "silero-vad", "smart-turn"}
+        selected = {"qwen3-asr", "silero-vad", "smart-turn", "speaker-id"}
 
     print(f"Orca Voice Companion Model Downloader")
     print(f"  Target dir : {models_dir}")
@@ -257,6 +290,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         download_silero_vad(models_dir, endpoint, force=args.force, dry_run=args.dry_run)
     if "smart-turn" in selected:
         download_smart_turn(models_dir, endpoint, force=args.force, dry_run=args.dry_run)
+    if "speaker-id" in selected:
+        download_speaker_id(models_dir, endpoint, force=args.force, dry_run=args.dry_run)
 
     print("\nDone! Model auto-discovery will automatically pick up files under ./models/.")
     print("Note: Local Breeze TTS 2 (`breeze-server.exe` + `.gguf`) is installed separately;")

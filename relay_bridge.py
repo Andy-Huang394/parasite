@@ -75,6 +75,14 @@ from agent_command_policy import (  # noqa: E402
     should_switch_to_orca_window,
 )
 from audio_analysis import analyze_pcm_int16  # noqa: E402
+from audio_purifier import (  # noqa: E402
+    AudioPurifierManager,
+    DEFAULT_ENROLL_DURATION_S,
+    NullBlockedLoopbackCapture,
+    local_audio_purifier_config_path,
+    local_owner_voiceprint_path,
+    pcm_s16le_to_float32,
+)
 from breeze_client import (  # noqa: E402
     BREEZE_BASE_URL,
     BREEZE_SAMPLE_RATE,
@@ -1324,6 +1332,11 @@ class VoiceCompanionBridge:
         focus_prefs_path: Optional[Path] = None,
         smart_turn_model_path: Optional[Path] = None,
         skip_smart_turn_warm: bool = False,
+        audio_purifier_config_path: Optional[Path] = None,
+        owner_voiceprint_path: Optional[Path] = None,
+        speaker_model_path: Optional[Path] = None,
+        loopback_capture: Optional[Any] = None,
+        speaker_extractor: Optional[Any] = None,
         on_switch_to_orca: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         on_restore_parasite: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         allow_real_window_switch: Optional[bool] = None,
@@ -1558,6 +1571,35 @@ class VoiceCompanionBridge:
         self._mic_lock = threading.RLock()
         self._mic: Optional[StreamingMicrophone] = None
         self._recording_gen: Optional[int] = None
+        self._ptt_purified_chunks: List[bytes] = []
+        self._enroll_lock = threading.RLock()
+        self._enroll_stop_evt = threading.Event()
+        self._enroll_thread: Optional[threading.Thread] = None
+        self._enroll_mic: Optional[Any] = None
+        effective_ap_cfg = (
+            Path(audio_purifier_config_path)
+            if audio_purifier_config_path is not None
+            else (None if self.fake_mic else local_audio_purifier_config_path())
+        )
+        effective_vp_path = (
+            Path(owner_voiceprint_path)
+            if owner_voiceprint_path is not None
+            else (None if self.fake_mic else local_owner_voiceprint_path())
+        )
+        effective_loopback = (
+            loopback_capture
+            if loopback_capture is not None
+            else (NullBlockedLoopbackCapture() if self.fake_mic else None)
+        )
+        self.audio_purifier = AudioPurifierManager(
+            config_path=effective_ap_cfg,
+            voiceprint_path=effective_vp_path,
+            speaker_model_path=speaker_model_path,
+            loopback_capture=effective_loopback,
+            speaker_extractor=speaker_extractor,
+            allow_real_loopback=not self.fake_mic,
+            on_event=self._on_audio_purifier_event,
+        )
         self._audio_queue: "queue.Queue[tuple]" = queue.Queue()
 
         self.asr_ready = False
@@ -4854,9 +4896,10 @@ class VoiceCompanionBridge:
             )
             return {
                 "type": "init",
-                "backend_version": 40,
+                "backend_version": 41,
                 "voice_engine_mode": self.voice_engine.voice_engine_mode,
                 "gemini_live": self.get_gemini_live_snapshot(),
+                "audio_purifier": self.get_audio_purifier_snapshot(),
                 "desktop_control": self.get_desktop_control_snapshot(),
                 "gui_agent": self.gui_agent.snapshot(),
                 "screen_vision": self.get_screen_vision_snapshot(),
@@ -5164,9 +5207,12 @@ class VoiceCompanionBridge:
             self._recording_gen = None
         if mic is not None:
             try:
-                return mic.close()
+                raw = mic.close()
             except Exception:
-                return b""
+                raw = b""
+            if self._cont_mic is None and self._enroll_mic is None:
+                self.audio_purifier.stop_loopback()
+            return raw
         return b""
 
     def _close_continuous_mic(self) -> None:
@@ -5181,6 +5227,252 @@ class VoiceCompanionBridge:
                 mic.close()
             except Exception:
                 pass
+            if self._mic is None and self._enroll_mic is None:
+                self.audio_purifier.stop_loopback()
+
+    # ── v41 Local 3-Layer CPU Audio Purification & Owner Voiceprint Gate ──
+
+    def get_audio_purifier_snapshot(self) -> Dict[str, Any]:
+        return self.audio_purifier.snapshot()
+
+    def _on_audio_purifier_event(self, event: Dict[str, Any]) -> None:
+        with self.epoch.lock:
+            gen = self.epoch.value
+        self._record_telemetry("audio_purifier_event", gen, **event)
+        self._broadcast_json(
+            {
+                "type": "audio_purifier_event",
+                "generation": gen,
+                "event": event,
+                "audio_purifier": self.audio_purifier.snapshot(),
+                "mono_ms": self._now_ms(),
+            }
+        )
+
+    def set_audio_purifier(
+        self,
+        *,
+        aec_enabled: Optional[bool] = None,
+        ns_enabled: Optional[bool] = None,
+        voiceprint_enabled: Optional[bool] = None,
+        voiceprint_threshold_level: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        snap = self.audio_purifier.update_config(
+            aec_enabled=aec_enabled,
+            ns_enabled=ns_enabled,
+            voiceprint_enabled=voiceprint_enabled,
+            voiceprint_threshold_level=voiceprint_threshold_level,
+        )
+        if snap.get("aec_enabled") and (self._mic is not None or self._cont_mic is not None):
+            self.audio_purifier.start_loopback()
+        with self.epoch.lock:
+            gen = self.epoch.value
+        self._broadcast_json(
+            {
+                "type": "audio_purifier_updated",
+                "generation": gen,
+                "audio_purifier": snap,
+                "mono_ms": self._now_ms(),
+            }
+        )
+        return snap
+
+    def clear_owner_voiceprint(self) -> Dict[str, Any]:
+        self.cancel_voiceprint_enrollment(silent=True)
+        res = self.audio_purifier.clear_voiceprint()
+        with self.epoch.lock:
+            gen = self.epoch.value
+        self._broadcast_json(
+            {
+                "type": "audio_purifier_updated",
+                "generation": gen,
+                "audio_purifier": res["audio_purifier"],
+                "mono_ms": self._now_ms(),
+            }
+        )
+        return res
+
+    def cancel_voiceprint_enrollment(self, *, silent: bool = False) -> Dict[str, Any]:
+        self._enroll_stop_evt.set()
+        with self._enroll_lock:
+            mic = self._enroll_mic
+            self._enroll_mic = None
+            th = self._enroll_thread
+        if mic is not None:
+            try:
+                mic.close()
+            except Exception:
+                pass
+        if th is not None and th.is_alive() and threading.current_thread() is not th:
+            th.join(timeout=1.5)
+        if not silent:
+            self.audio_purifier.set_enrollment_state(
+                active=False,
+                status="canceled",
+                message="已取消主人声纹录入。",
+            )
+        return {"ok": True, "audio_purifier": self.audio_purifier.snapshot()}
+
+    def start_voiceprint_enrollment(
+        self,
+        *,
+        duration_s: float = DEFAULT_ENROLL_DURATION_S,
+        pcm_b64: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Start ~8s owner voiceprint enrollment (or enroll directly from base64 16kHz s16le PCM)."""
+        import base64 as _b64
+
+        if pcm_b64:
+            try:
+                raw_pcm = _b64.b64decode(str(pcm_b64))
+            except Exception as exc:
+                return {"ok": False, "error": f"无效的 PCM Base64 数据：{exc}", "audio_purifier": self.audio_purifier.snapshot()}
+            audio_f32 = pcm_s16le_to_float32(raw_pcm)
+            res = self.audio_purifier.enroll_from_audio(audio_f32, sample_rate=INPUT_RATE)
+            return res
+
+        dur = max(2.0, min(15.0, float(duration_s or DEFAULT_ENROLL_DURATION_S)))
+        with self._enroll_lock:
+            if self._enroll_thread is not None and self._enroll_thread.is_alive():
+                return {
+                    "ok": True,
+                    "already_active": True,
+                    "audio_purifier": self.audio_purifier.snapshot(),
+                }
+
+        if not self.audio_purifier.warm_speaker_model():
+            err = self.audio_purifier.snapshot().get("model_error") or "本地 3D-Speaker 声纹模型未就绪，请先下载模型。"
+            self.audio_purifier.set_enrollment_state(active=False, status="failed", duration_s=dur, message=err)
+            return {"ok": False, "error": err, "audio_purifier": self.audio_purifier.snapshot()}
+
+        # Pause any active PTT or continuous capture during the 8s enrollment session
+        was_continuous = self.continuous_mode
+        if was_continuous:
+            self.set_continuous_mode(False)
+        self._close_mic()
+
+        self._enroll_stop_evt.clear()
+        captured_chunks: List[bytes] = []
+        chunk_lock = threading.Lock()
+        self.audio_purifier.reset_stream_state()
+        if self.audio_purifier.aec_enabled:
+            self.audio_purifier.start_loopback()
+
+        def on_enroll_chunk(pcm_chunk: bytes, _elapsed: float) -> None:
+            if self._enroll_stop_evt.is_set():
+                return
+            cleaned = self.audio_purifier.process_pcm_s16le(pcm_chunk)
+            with chunk_lock:
+                captured_chunks.append(cleaned)
+
+        def on_enroll_disconnect(err_obj: MicrophoneError) -> None:
+            self._enroll_stop_evt.set()
+            self.audio_purifier.set_enrollment_state(
+                active=False,
+                status="failed",
+                duration_s=dur,
+                message=f"声纹录入中断：{err_obj}",
+            )
+
+        try:
+            if self.fake_mic:
+                self.fake_mic_opens += 1
+                mic = FakeStubMicrophone(
+                    on_chunk=on_enroll_chunk,
+                    on_disconnect=on_enroll_disconnect,
+                    max_seconds=int(dur) + 2,
+                    retain_buffer=True,
+                )
+            else:
+                self.real_mic_opens += 1
+                mic = StreamingMicrophone(
+                    on_chunk=on_enroll_chunk,
+                    on_disconnect=on_enroll_disconnect,
+                    max_seconds=int(dur) + 2,
+                    retain_buffer=True,
+                )
+        except Exception as exc:
+            self.audio_purifier.stop_loopback()
+            err = f"无法打开麦克风进行声纹录入：{exc}"
+            self.audio_purifier.set_enrollment_state(active=False, status="failed", duration_s=dur, message=err)
+            return {"ok": False, "error": err, "audio_purifier": self.audio_purifier.snapshot()}
+
+        with self._enroll_lock:
+            self._enroll_mic = mic
+
+        self.audio_purifier.set_enrollment_state(
+            active=True,
+            status="recording",
+            duration_s=dur,
+            elapsed_s=0.0,
+            remaining_s=dur,
+            message=f"正在录制主人声纹… 请自然说出 3 句话（剩余 {dur:.1f}s）",
+        )
+
+        def _enroll_worker() -> None:
+            started = time.monotonic()
+            try:
+                while not self._enroll_stop_evt.is_set() and not self._shutdown.is_set():
+                    elapsed = time.monotonic() - started
+                    rem = max(0.0, dur - elapsed)
+                    if rem <= 0.0:
+                        break
+                    self.audio_purifier.set_enrollment_state(
+                        active=True,
+                        status="recording",
+                        duration_s=dur,
+                        elapsed_s=elapsed,
+                        remaining_s=rem,
+                        message=f"正在录制主人声纹… 请自然说出 3 句话（剩余 {rem:.1f}s）",
+                    )
+                    self._enroll_stop_evt.wait(min(0.25, rem))
+
+                canceled = self._enroll_stop_evt.is_set() or self._shutdown.is_set()
+                with self._enroll_lock:
+                    cur_mic = self._enroll_mic
+                    self._enroll_mic = None
+                raw_fallback = b""
+                if cur_mic is not None:
+                    try:
+                        raw_fallback = cur_mic.close()
+                    except Exception:
+                        pass
+                if self._mic is None and self._cont_mic is None:
+                    self.audio_purifier.stop_loopback()
+
+                if canceled:
+                    return
+
+                self.audio_purifier.set_enrollment_state(
+                    active=True,
+                    status="processing",
+                    duration_s=dur,
+                    elapsed_s=dur,
+                    remaining_s=0.0,
+                    message="正在本机提取主人声纹特征向量…",
+                )
+                with chunk_lock:
+                    pcm_all = b"".join(captured_chunks)
+                if not pcm_all and raw_fallback:
+                    pcm_all = self.audio_purifier.process_pcm_s16le(raw_fallback)
+                audio_f32 = pcm_s16le_to_float32(pcm_all)
+                self.audio_purifier.enroll_from_audio(audio_f32, sample_rate=INPUT_RATE)
+            finally:
+                with self._enroll_lock:
+                    self._enroll_mic = None
+                if self._mic is None and self._cont_mic is None:
+                    self.audio_purifier.stop_loopback()
+                if was_continuous and not self._shutdown.is_set():
+                    try:
+                        self.set_continuous_mode(True)
+                    except Exception:
+                        pass
+
+        th = threading.Thread(target=_enroll_worker, name="voiceprint-enroll", daemon=True)
+        with self._enroll_lock:
+            self._enroll_thread = th
+        th.start()
+        return {"ok": True, "started": True, "duration_s": dur, "audio_purifier": self.audio_purifier.snapshot()}
 
     def _broadcast_continuous_mode(self, *, error: str = "") -> None:
         with self.epoch.lock:
@@ -5342,6 +5634,14 @@ class VoiceCompanionBridge:
 
     def _check_continuous_incomplete(self, audio_f32: np.ndarray) -> tuple[bool, str, str]:
         """Run preliminary local ASR on pause cut and decide whether to grant continuation grace."""
+        if self.audio_purifier.voiceprint_enabled and self.audio_purifier.voiceprint_enrolled:
+            vp_pre = self.audio_purifier.verify_utterance(
+                audio_f32,
+                source="local_dual_brain_prelim",
+                count_stats=False,
+            )
+            if not vp_pre.allowed:
+                return False, "", ""
         try:
             prelim = (self.asr.transcribe(audio_f32) or "").strip()
         except Exception:
@@ -5398,6 +5698,33 @@ class VoiceCompanionBridge:
             if self.continuous_mode:
                 self._set_continuous_detector_mode("listening")
             return
+
+        # Layer 3: Local Owner Voiceprint Gate BEFORE triggering ASR & LLM
+        if self.audio_purifier.voiceprint_enabled and self.audio_purifier.voiceprint_enrolled:
+            vp_res = self.audio_purifier.verify_utterance(
+                audio_f32,
+                source="local_dual_brain",
+                count_stats=True,
+            )
+            if not vp_res.allowed:
+                self._record_telemetry(
+                    "voiceprint_blocked",
+                    token,
+                    source="local_dual_brain",
+                    **vp_res.to_dict(),
+                )
+                if self.continuous_mode:
+                    self._set_continuous_detector_mode("listening")
+                    self._emit_state(
+                        token,
+                        "idle",
+                        f"声纹门禁已拦截非主人语音（相似度 {vp_res.similarity or 0.0:.2f} < {vp_res.threshold:.2f}），继续监听中…",
+                        phase="continuous_listening",
+                        energy_reset=True,
+                        source="none",
+                    )
+                return
+
         self._record_telemetry("continuous_utterance_cut", token, **meta)
         self._broadcast_continuous_mode()
         with self.epoch.lock:
@@ -5586,15 +5913,23 @@ class VoiceCompanionBridge:
                         },
                     }
 
+                self.audio_purifier.reset_stream_state()
+                if self.audio_purifier.aec_enabled:
+                    self.audio_purifier.start_loopback()
+
                 def on_live_cont_chunk(pcm_chunk: bytes, elapsed_s: float) -> None:
                     if not self.continuous_mode or self._shutdown.is_set() or not self.is_gemini_live_mode():
                         return
-                    self._live_client.send_pcm_16k(pcm_chunk)
+                    gated_chunk, gate_meta = self.audio_purifier.filter_live_pcm_s16le(pcm_chunk)
+                    if gated_chunk:
+                        self._live_client.send_pcm_16k(gated_chunk)
+                    if gate_meta.get("blocked"):
+                        return
                     with self.epoch.lock:
                         cur_state = self.ui_state
                         cur_gen = self.epoch.value
                     if cur_state != "speaking":
-                        metrics = analyze_pcm_int16(pcm_chunk, INPUT_RATE)
+                        metrics = analyze_pcm_int16(gated_chunk or pcm_chunk, INPUT_RATE)
                         if cur_state == "idle" and metrics.get("level", 0.0) >= 0.03:
                             self._emit_state(
                                 cur_gen,
@@ -5746,10 +6081,15 @@ class VoiceCompanionBridge:
                     },
                 }
 
+            self.audio_purifier.reset_stream_state()
+            if self.audio_purifier.aec_enabled:
+                self.audio_purifier.start_loopback()
+
             def on_cont_chunk(pcm_chunk: bytes, _elapsed: float) -> None:
                 if not self.continuous_mode or self._shutdown.is_set():
                     return
-                self._cont_detector.feed_pcm_s16le(pcm_chunk)
+                clean_chunk = self.audio_purifier.process_pcm_s16le(pcm_chunk)
+                self._cont_detector.feed_pcm_s16le(clean_chunk)
 
             def on_cont_disconnect(err: MicrophoneError) -> None:
                 with self._cont_lock:
@@ -6020,12 +6360,28 @@ class VoiceCompanionBridge:
                 self._emit_state(token, "error", err, error=err, energy_reset=True)
                 return token
 
+        self.audio_purifier.reset_stream_state()
+        if self.audio_purifier.aec_enabled:
+            self.audio_purifier.start_loopback()
+        with self._mic_lock:
+            self._ptt_purified_chunks = []
+
         def on_chunk(pcm_chunk: bytes, elapsed_s: float) -> None:
             if not self.epoch.current(token):
                 return
             if live_mode:
-                self._live_client.send_pcm_16k(pcm_chunk)
-            metrics = analyze_pcm_int16(pcm_chunk, INPUT_RATE)
+                gated_chunk, gate_meta = self.audio_purifier.filter_live_pcm_s16le(pcm_chunk)
+                if gated_chunk:
+                    self._live_client.send_pcm_16k(gated_chunk)
+                if gate_meta.get("blocked"):
+                    return
+                metrics_chunk = gated_chunk or pcm_chunk
+            else:
+                clean_chunk = self.audio_purifier.process_pcm_s16le(pcm_chunk)
+                with self._mic_lock:
+                    self._ptt_purified_chunks.append(clean_chunk)
+                metrics_chunk = clean_chunk
+            metrics = analyze_pcm_int16(metrics_chunk, INPUT_RATE)
             self._broadcast_json(
                 {
                     "type": "mic_metrics",
@@ -6130,12 +6486,28 @@ class VoiceCompanionBridge:
             if capture_generation is not None and token != capture_generation:
                 return
             pcm = self._close_mic()
+            purified_pcm = b"".join(self._ptt_purified_chunks)
+            self._ptt_purified_chunks = []
         if token is None or not self.epoch.current(token):
             return
         if discard:
             self.stop(discard_reason or "窗口失焦，本次录音已丢弃。", next_state="stopped")
             return
         if self.is_gemini_live_mode():
+            if (
+                self.audio_purifier.voiceprint_enabled
+                and self.audio_purifier.voiceprint_enrolled
+                and not self.audio_purifier.live_gate_forwarded_owner_audio()
+            ):
+                self._emit_state(
+                    token,
+                    "idle",
+                    "声纹门禁已拦截非主人语音（未推送至 Gemini Live）",
+                    phase="idle",
+                    energy_reset=True,
+                    source="none",
+                )
+                return
             self._live_client.send_audio_stream_end()
             self._emit_state(
                 token,
@@ -6146,7 +6518,10 @@ class VoiceCompanionBridge:
                 source="none",
             )
             return
-        if len(pcm) < INPUT_RATE // 2:  # < 0.25s
+        effective_pcm = purified_pcm if len(purified_pcm) >= (len(pcm) // 2) and len(purified_pcm) > 0 else (
+            self.audio_purifier.process_pcm_s16le(pcm) if pcm else b""
+        )
+        if len(effective_pcm) < INPUT_RATE // 2:  # < 0.25s
             msg = "未识别到有效语音（按住时间不足 0.25 秒），未识别或发送。请按住 F8 清晰说完后再松手。"
             self._emit_turn(
                 token,
@@ -6164,7 +6539,7 @@ class VoiceCompanionBridge:
                 source="none",
             )
             return
-        audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+        audio = np.frombuffer(effective_pcm[: len(effective_pcm) & ~1], dtype="<i2").astype(np.float32) / 32768.0
         self.thinking_filler.cancel_warm(reason="preempted_by_user")
         with self.epoch.lock:
             allow, revision = release_policy or (self.allow_chat, self.chat_policy_revision)
@@ -7840,6 +8215,36 @@ class VoiceCompanionBridge:
         try:
             if not alive():
                 return
+            # Layer 3: Local PTT voiceprint gate before ASR & LLM (continuous mode already verified before spawn)
+            if (
+                not from_continuous
+                and text_override is None
+                and isinstance(audio_input, np.ndarray)
+                and self.audio_purifier.voiceprint_enabled
+                and self.audio_purifier.voiceprint_enrolled
+            ):
+                vp_res = self.audio_purifier.verify_utterance(
+                    audio_input,
+                    source="local_dual_brain_ptt",
+                    count_stats=True,
+                )
+                if not vp_res.allowed:
+                    self._record_telemetry(
+                        "voiceprint_blocked",
+                        token,
+                        source="local_dual_brain_ptt",
+                        **vp_res.to_dict(),
+                    )
+                    self._emit_state(
+                        token,
+                        "idle",
+                        f"声纹门禁已拦截非主人语音（相似度 {vp_res.similarity or 0.0:.2f} < {vp_res.threshold:.2f}，未触发识别）",
+                        phase="idle",
+                        energy_reset=True,
+                        source="none",
+                    )
+                    return
+
             start = time.perf_counter()
             if text_override is not None:
                 text = text_override.strip()
@@ -9454,6 +9859,7 @@ class VoiceCompanionBridge:
             "decision_router": self.dual_brain.decision_router.snapshot(),
             "voice_engine_mode": self.voice_engine.voice_engine_mode,
             "gemini_live": self.get_gemini_live_snapshot(),
+            "audio_purifier": self.get_audio_purifier_snapshot(),
             "desktop_control": self.get_desktop_control_snapshot(),
             "screen_vision": self.get_screen_vision_snapshot(),
             "screen_overlay": self.get_screen_overlay_snapshot(),
@@ -9469,6 +9875,7 @@ class VoiceCompanionBridge:
 
     def shutdown(self) -> None:
         self._shutdown.set()
+        self.cancel_voiceprint_enrollment(silent=True)
         self._stop_continuous_watch(reason="shutdown")
         self._supersede_active_bg_task(reason="shutdown")
         self._bypass_playback_done_evt.set()
@@ -9480,6 +9887,10 @@ class VoiceCompanionBridge:
             self.continuous_barge_in_stage = ""
         self._close_continuous_mic()
         self._close_mic()
+        try:
+            self.audio_purifier.shutdown()
+        except Exception:
+            pass
         with self.epoch.lock:
             self.epoch.next()
             self._clear_audio_queue_locked()

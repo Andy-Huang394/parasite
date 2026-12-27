@@ -75,6 +75,11 @@ class CompanionServer:
         focus_prefs_path: Optional[Path] = None,
         smart_turn_model_path: Optional[Path] = None,
         skip_smart_turn_warm: bool = False,
+        audio_purifier_config_path: Optional[Path] = None,
+        owner_voiceprint_path: Optional[Path] = None,
+        speaker_model_path: Optional[Path] = None,
+        loopback_capture: Optional[Any] = None,
+        speaker_extractor: Optional[Any] = None,
         on_switch_to_orca: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         on_restore_parasite: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         on_shutdown_requested: Optional[Callable[[], None]] = None,
@@ -134,6 +139,11 @@ class CompanionServer:
             focus_prefs_path=focus_prefs_path,
             smart_turn_model_path=smart_turn_model_path,
             skip_smart_turn_warm=skip_smart_turn_warm,
+            audio_purifier_config_path=audio_purifier_config_path,
+            owner_voiceprint_path=owner_voiceprint_path,
+            speaker_model_path=speaker_model_path,
+            loopback_capture=loopback_capture,
+            speaker_extractor=speaker_extractor,
             on_switch_to_orca=on_switch_to_orca,
             on_restore_parasite=on_restore_parasite,
         )
@@ -614,6 +624,57 @@ class CompanionServer:
         res = await asyncio.to_thread(self.bridge.discover_gemini_live_models)
         return web.json_response(res)
 
+    async def _handle_get_audio_purifier(self, request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, **self.bridge.get_audio_purifier_snapshot()})
+
+    async def _handle_set_audio_purifier(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "json object required"}, status=400)
+        try:
+            snap = await asyncio.to_thread(
+                self.bridge.set_audio_purifier,
+                aec_enabled=body.get("aec_enabled"),
+                ns_enabled=body.get("ns_enabled"),
+                voiceprint_enabled=body.get("voiceprint_enabled"),
+                voiceprint_threshold_level=(
+                    body.get("voiceprint_threshold_level")
+                    if "voiceprint_threshold_level" in body
+                    else body.get("threshold_level")
+                ),
+            )
+            return web.json_response({"ok": True, **snap})
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def _handle_enroll_audio_purifier(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "json object required"}, status=400)
+        action = str(body.get("action") or "start").strip().lower()
+        if action == "clear" or body.get("clear") is True:
+            res = await asyncio.to_thread(self.bridge.clear_owner_voiceprint)
+            return web.json_response(res)
+        if action == "cancel" or body.get("cancel") is True:
+            res = await asyncio.to_thread(self.bridge.cancel_voiceprint_enrollment)
+            return web.json_response(res)
+        res = await asyncio.to_thread(
+            self.bridge.start_voiceprint_enrollment,
+            duration_s=float(body.get("duration_s", 8.0) or 8.0),
+            pcm_b64=body.get("pcm_b64") or body.get("audio_b64"),
+        )
+        return web.json_response(res, status=200 if res.get("ok") else 400)
+
+    async def _handle_delete_audio_purifier_enroll(self, request: web.Request) -> web.Response:
+        res = await asyncio.to_thread(self.bridge.clear_owner_voiceprint)
+        return web.json_response(res)
+
     async def _handle_get_desktop_control(self, request: web.Request) -> web.Response:
         return web.json_response({"ok": True, **self.bridge.get_desktop_control_snapshot()})
 
@@ -1083,6 +1144,37 @@ class CompanionServer:
                     await asyncio.to_thread(self.bridge.connect_gemini_live)
                 elif action == "disconnect_gemini_live":
                     await asyncio.to_thread(self.bridge.disconnect_gemini_live)
+                elif action == "set_audio_purifier":
+                    try:
+                        await asyncio.to_thread(
+                            self.bridge.set_audio_purifier,
+                            aec_enabled=cmd.get("aec_enabled"),
+                            ns_enabled=cmd.get("ns_enabled"),
+                            voiceprint_enabled=cmd.get("voiceprint_enabled"),
+                            voiceprint_threshold_level=(
+                                cmd.get("voiceprint_threshold_level")
+                                if "voiceprint_threshold_level" in cmd
+                                else cmd.get("threshold_level")
+                            ),
+                        )
+                    except ValueError as exc:
+                        await ws.send_str(
+                            json.dumps({"type": "audio_purifier_error", "error": str(exc)}, ensure_ascii=False)
+                        )
+                elif action == "enroll_voiceprint":
+                    res = await asyncio.to_thread(
+                        self.bridge.start_voiceprint_enrollment,
+                        duration_s=float(cmd.get("duration_s", 8.0) or 8.0),
+                        pcm_b64=cmd.get("pcm_b64") or cmd.get("audio_b64"),
+                    )
+                    if not res.get("ok"):
+                        await ws.send_str(
+                            json.dumps({"type": "audio_purifier_error", "error": res.get("error") or "声纹录入失败"}, ensure_ascii=False)
+                        )
+                elif action == "cancel_enroll_voiceprint":
+                    await asyncio.to_thread(self.bridge.cancel_voiceprint_enrollment)
+                elif action == "clear_voiceprint":
+                    await asyncio.to_thread(self.bridge.clear_owner_voiceprint)
                 elif action == "set_desktop_control":
                     try:
                         await asyncio.to_thread(
@@ -1447,6 +1539,10 @@ class CompanionServer:
         app.router.add_post("/api/gemini_live/connect", self._handle_connect_gemini_live)
         app.router.add_post("/api/gemini_live/disconnect", self._handle_disconnect_gemini_live)
         app.router.add_get("/api/gemini_live/models", self._handle_discover_gemini_live_models)
+        app.router.add_get("/api/audio_purifier", self._handle_get_audio_purifier)
+        app.router.add_post("/api/audio_purifier", self._handle_set_audio_purifier)
+        app.router.add_post("/api/audio_purifier/enroll", self._handle_enroll_audio_purifier)
+        app.router.add_delete("/api/audio_purifier/enroll", self._handle_delete_audio_purifier_enroll)
         app.router.add_get("/api/desktop_control", self._handle_get_desktop_control)
         app.router.add_post("/api/desktop_control", self._handle_set_desktop_control)
         app.router.add_get("/api/screen_vision", self._handle_get_screen_vision)

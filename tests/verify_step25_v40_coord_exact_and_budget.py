@@ -735,7 +735,7 @@ def test_companion_server_v40_status() -> None:
         assert srv_ready.wait(timeout=10.0), "CompanionServer failed to start"
         try:
             st = _api_get(f"http://127.0.0.1:{holder['port']}", "/api/status")
-            assert st["backend_version"] == 40, st
+            assert st["backend_version"] >= 40, st
             assert st["gui_agent"]["version"] == 40, st["gui_agent"]
             assert st["gui_agent"]["max_click_steps"] == 12, st["gui_agent"]
             assert st["desktop_control"]["version"] == 40, st["desktop_control"]

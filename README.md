@@ -57,6 +57,10 @@
 
 ## 核心亮点
 
+- **v41 纯 CPU 零显存三层本地音频净化与主人声纹门禁（`audio_purifier.py`，`backend_version=41`）**：
+  - **第一关 · 防外放串麦（AEC 回声消除，默认开启）**：通过纯 `ctypes` Windows Core Audio **WASAPI Loopback** 实时回采电脑扬声器输出（16kHz 单声道环形缓冲，无设备/无权限时优雅降级不报错），结合纯 CPU NumPy 分块频域自适应滤波（PBFDAF / NLMS）+ 双讲检测（DTD）+ 相关性残留抑制，实测可将外放音乐/视频串音压制 >25 dB 同时完整保留近端主人正常人声。
+  - **第二关 · 环境杂音实时降噪（NS，默认开启）**：80Hz 四阶 Butterworth 高通滤波（去除空调低频嗡嗡声与敲桌震动）+ 50% 重叠 STFT 自适应噪声基底跟踪与决策导向维纳滤波，单帧平均耗时 <0.3 ms（零显存），显著压制风扇/空调/键盘稳态底噪而不损伤人声清晰度。
+  - **第三关 · 主人声纹门禁（Speaker Verification，录入后自动开启，未录入默认放行）**：复用现役 `sherpa-onnx` `SpeakerEmbeddingExtractor` 与轻量中文 **3D-Speaker CAM++** ONNX 模型（~27 MB，纯 CPU 零显存，支持 `PARASITE_SPEAKER_MODEL_PATH` 环境变量与 `scripts/download_models.py --only speaker-id` 一键下载）；支持**严格（0.72）/ 均衡（0.60，默认）/ 宽松（0.48）**三档阈值与一键 8 秒声纹录入/重新录入/清除；主人声纹向量严格仅存本地 `%LOCALAPPDATA%\Orca Voice Companion\owner-voiceprint.json`，**绝不上传云端**。同时守护**本地双脑模式**（VAD 语音段结束即校验，非主人直接丢弃不触发 ASR 与 LLM）与 **Gemini Live 模式**（滑窗实时声纹门禁，确认非主人时静音拦截不推给 WebSocket）。
 - **v40 GUI 引擎单坐标系零偏移契约、视觉超时/观测性精修与 12 次自救点击预算（`backend_version=40`）**：
   - **单坐标系零偏移契约（`gui_agent.py` + `desktop_actions.py` + `screen_frames.py` + `screen_overlay.py`）**：彻底根治 `screen` 截帧与默认 `window` 点击 `scope` 不一致导致回退 `fallback_top_window` 产生 100+ 像素漂移的问题；`gui_agent` 每轮截帧后提取该帧精确物理 `frame_bbox=[left, top, right, bottom]` 与 `frame_scope`，直接通过 `explicit_bbox` / `explicit_scope` 透传给本轮 `desktop_act` 的全部 `click` / `double_click` / `right_click` / `drag` / `scroll` / `annotate` 步骤（`bbox_source="explicit_frame_bbox"` 优先级最高）；目标应用在前台时优先截 `scope="window"`（字更大、标尺更细），桌面/跨窗场景自动用 `scope="screen"`，且 0–1000 网格标尺绘制（`compute_grid_ruler_pixel`）与物理像素映射在高 DPI 非零偏移窗口下保持 0 像素误差。
   - **视觉请求稳定性与可观测性（`gui_agent.py`）**：核验 `gemini-3-flash-preview` 带图请求原生兼容 `inlineData`、`responseMimeType="application/json"` 与 `thinkingConfig={"thinkingLevel": "low"}`（温态单轮约 2.5–2.8s），将 `maxOutputTokens` 提升至 2048 防止思考+JSON 截断，细化单轮主/备超时预算并在 `audit_log`、`gui_agent.last_event` 与 `/api/status` 中记录脱敏后的 `primary_error_reason` 与每轮 `round_ms` 耗时。
@@ -206,6 +210,7 @@ python -B scripts/download_models.py --hf-mirror
 | `ORCA_ASR_VAD_MODEL` | Silero VAD (`silero_vad.onnx`) 文件路径 | `./models/silero_vad.onnx` |
 | `ORCA_SMART_TURN_MODEL` | Smart Turn v3.2 (`smart-turn-v3.2-cpu.onnx`) 文件路径 | `./models/smart-turn-v3/smart-turn-v3.2-cpu.onnx` |
 | `ORCA_SMART_TURN_MODEL_DIR` | Smart Turn 模型目录 | `./models/smart-turn-v3/` |
+| `PARASITE_SPEAKER_MODEL_PATH` | 3D-Speaker / WeSpeaker 本地声纹 ONNX 模型路径 | `./models/speaker-id/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx` |
 | `BREEZE_SERVER_EXE` | 本地 `breeze-server.exe` 可执行文件路径 | `%LOCALAPPDATA%\Programs\Breeze-TTS-2\...\breeze-server.exe` |
 | `BREEZE_WORKDIR` | Breeze TTS 2 工作目录（存放 `.gguf` 与 `voices/`） | `%LOCALAPPDATA%\Programs\Breeze-TTS-2\v0.1.7-q4` |
 | `BREEZE_MODEL_PATH` | Breeze TTS 2 `.gguf` 模型路径 | 自动探测 `BREEZE_WORKDIR` 下 `*.gguf` |
@@ -229,7 +234,7 @@ python -B scripts/download_models.py --hf-mirror
 ### 本地状态持久化目录
 
 - **音色预设**：`./presets.json`（首次自动由 `presets.example.json` 初始化，已 `.gitignore`）
-- **用户偏好与双脑元数据**：`%LOCALAPPDATA%\Orca Voice Companion\`（包含 `dual-brain.json`、`voice-engine.json`、`desktop-control.json`、`screen-vision.json`、`orca-target.json`、`continuous-vad.json`、`hotwords.json` 等，**严禁存入明文 API Key 或屏幕图像**）
+- **用户偏好与双脑元数据**：`%LOCALAPPDATA%\Orca Voice Companion\`（包含 `dual-brain.json`、`voice-engine.json`、`desktop-control.json`、`screen-vision.json`、`audio-purifier.json`、`owner-voiceprint.json`、`orca-target.json`、`continuous-vad.json`、`hotwords.json` 等，**严禁存入明文 API Key 或屏幕图像，主人声纹向量仅留本机绝不上传云端**）
 
 ### Breeze TTS 2 支持参数
 

@@ -213,6 +213,21 @@ const els = {
   drwFHotwordsRules: document.getElementById('drw-f-hotwords-rules'),
   drwHotwordsMsg: document.getElementById('drw-hotwords-msg'),
   drwBtnSaveHotwords: document.getElementById('drw-btn-save-hotwords'),
+  // v41 Audio Purifier & Owner Voiceprint Gate
+  audioPurifierCard: document.getElementById('audio-purifier-card'),
+  audioPurifierBadge: document.getElementById('audio-purifier-badge'),
+  drwChkApAec: document.getElementById('drw-chk-ap-aec'),
+  drwChkApNs: document.getElementById('drw-chk-ap-ns'),
+  drwChkApVoiceprint: document.getElementById('drw-chk-ap-voiceprint'),
+  apThresholdVal: document.getElementById('ap-threshold-val'),
+  apThresholdSeg: document.getElementById('ap-threshold-seg'),
+  apThresholdBtns: Array.from(document.querySelectorAll('.ap-thresh-btn[data-ap-threshold]')),
+  apEnrollCountdown: document.getElementById('ap-enroll-countdown'),
+  apEnrollCountdownText: document.getElementById('ap-enroll-countdown-text'),
+  drwBtnApEnroll: document.getElementById('drw-btn-ap-enroll'),
+  drwBtnApClear: document.getElementById('drw-btn-ap-clear'),
+  audioPurifierStatusBar: document.getElementById('audio-purifier-status-bar'),
+  audioPurifierStatusText: document.getElementById('audio-purifier-status-text'),
   latencyWindowBadge: document.getElementById('latency-window-badge'),
   latLastEndpoint: document.getElementById('lat-last-endpoint'),
   latAvgEndpoint: document.getElementById('lat-avg-endpoint'),
@@ -389,6 +404,9 @@ let lastDesktopActionEvent = null;
 let screenVisionState = null;
 let screenVisionEventsCount = 0;
 let lastScreenVisionEvent = null;
+let audioPurifierState = null;
+let audioPurifierEventsCount = 0;
+let lastAudioPurifierEvent = null;
 let lastGlassesWatching = null;
 let lastQuickPeekTriggerMs = 0;
 let sessionResumptionState = null;
@@ -2416,6 +2434,9 @@ function connectWs() {
       if (msg.screen_vision) {
         syncScreenVisionUi(msg.screen_vision);
       }
+      if (msg.audio_purifier) {
+        syncAudioPurifierUi(msg.audio_purifier);
+      }
       if (msg.window_handoff && typeof msg.window_handoff === 'object') {
         windowHandoffState = { ...windowHandoffState, ...msg.window_handoff };
       }
@@ -2678,6 +2699,9 @@ function connectWs() {
       if (msg.screen_vision) {
         syncScreenVisionUi(msg.screen_vision);
       }
+      if (msg.audio_purifier) {
+        syncAudioPurifierUi(msg.audio_purifier);
+      }
       return;
     }
 
@@ -2731,6 +2755,9 @@ function connectWs() {
       if (msg.screen_vision) {
         syncScreenVisionUi(msg.screen_vision);
       }
+      if (msg.audio_purifier) {
+        syncAudioPurifierUi(msg.audio_purifier);
+      }
       return;
     }
 
@@ -2759,6 +2786,35 @@ function connectWs() {
 
     if (msg.type === 'screen_vision_error') {
       showAlert(msg.error || '屏幕视觉操作失败');
+      return;
+    }
+
+    if (msg.type === 'audio_purifier_updated') {
+      if (msg.audio_purifier) {
+        syncAudioPurifierUi(msg.audio_purifier);
+      }
+      return;
+    }
+
+    if (msg.type === 'audio_purifier_event') {
+      audioPurifierEventsCount += 1;
+      if (msg.event && typeof msg.event === 'object') {
+        lastAudioPurifierEvent = msg.event;
+      }
+      if (msg.audio_purifier) {
+        syncAudioPurifierUi(msg.audio_purifier, msg.event || null);
+      }
+      const ev = msg.event || {};
+      if (ev.kind === 'non_owner_blocked' && ev.summary) {
+        flashStageEvent(ev.summary);
+      } else if (ev.kind === 'enroll_completed' && ev.summary) {
+        flashStageEvent('主人声纹录入完成，声纹门禁已开启');
+      }
+      return;
+    }
+
+    if (msg.type === 'audio_purifier_error') {
+      showAlert(msg.error || '音频净化配置操作失败');
       return;
     }
 
@@ -3460,6 +3516,194 @@ async function handleThinkingFillerToggle(nextEnabled) {
 }
 
 els.drwChkThinkingFiller?.addEventListener('change', () => handleThinkingFillerToggle(els.drwChkThinkingFiller.checked));
+
+// ── v41 Audio Purifier & Owner Voiceprint Gate UI ──
+const AP_THRESHOLD_LABELS = {
+  strict: '严格 · 0.72',
+  balanced: '均衡 · 0.60',
+  relaxed: '宽松 · 0.48',
+};
+
+function syncAudioPurifierUi(info, evt = null) {
+  if (!info || typeof info !== 'object') return;
+  audioPurifierState = info;
+
+  const aecOn = Boolean(info.aec_enabled);
+  const nsOn = Boolean(info.ns_enabled);
+  const vpOn = Boolean(info.voiceprint_enabled);
+  const enrolled = Boolean(info.voiceprint_enrolled);
+  const aecActive = Boolean(info.aec_active);
+  const erleDb = Number(info.aec_erle_db || 0);
+  const blockedCount = Number(info.blocked_non_owner_count || 0);
+  const level = String(info.voiceprint_threshold_level || 'balanced');
+  const enroll = info.enrollment && typeof info.enrollment === 'object' ? info.enrollment : {};
+  const enrolling = Boolean(enroll.active);
+
+  if (els.audioPurifierCard) {
+    els.audioPurifierCard.dataset.aec = String(aecOn);
+    els.audioPurifierCard.dataset.ns = String(nsOn);
+    els.audioPurifierCard.dataset.voiceprint = String(vpOn);
+    els.audioPurifierCard.dataset.enrolled = String(enrolled);
+    els.audioPurifierCard.dataset.enrolling = String(enrolling);
+  }
+  if (els.drwChkApAec) {
+    els.drwChkApAec.checked = aecOn;
+    els.drwChkApAec.disabled = false;
+  }
+  if (els.drwChkApNs) {
+    els.drwChkApNs.checked = nsOn;
+    els.drwChkApNs.disabled = false;
+  }
+  if (els.drwChkApVoiceprint) {
+    els.drwChkApVoiceprint.checked = vpOn;
+    els.drwChkApVoiceprint.disabled = false;
+  }
+  if (els.apThresholdVal) {
+    els.apThresholdVal.textContent = AP_THRESHOLD_LABELS[level] || `均衡 · ${Number(info.voiceprint_threshold || 0.6).toFixed(2)}`;
+  }
+  if (Array.isArray(els.apThresholdBtns)) {
+    els.apThresholdBtns.forEach((btn) => {
+      const isMatch = btn.dataset.apThreshold === level;
+      btn.classList.toggle('active', isMatch);
+      btn.setAttribute('aria-checked', String(isMatch));
+    });
+  }
+  if (els.audioPurifierBadge) {
+    let badgeText = '';
+    if (enrolling) {
+      const rem = Number(enroll.remaining_s || 0);
+      badgeText = enroll.status === 'processing' ? '提取声纹中…' : `录制声纹 ${rem.toFixed(1)}s`;
+    } else if (aecActive) {
+      badgeText = `回声抑制活跃 · -${erleDb.toFixed(0)}dB`;
+    } else if (enrolled && vpOn) {
+      badgeText = aecOn || nsOn ? '三层防护已启' : '仅认主人声纹';
+    } else if (enrolled) {
+      badgeText = '声纹已录 · 未启用';
+    } else if (aecOn && nsOn) {
+      badgeText = 'AEC + NS · 声纹未录';
+    } else if (aecOn) {
+      badgeText = 'AEC 已开 · 声纹未录';
+    } else if (nsOn) {
+      badgeText = 'NS 已开 · 声纹未录';
+    } else {
+      badgeText = '净化已关闭';
+    }
+    els.audioPurifierBadge.textContent = badgeText;
+    els.audioPurifierBadge.classList.toggle('is-cmd', (enrolled && vpOn) || aecActive);
+  }
+  if (els.apEnrollCountdown) {
+    els.apEnrollCountdown.hidden = !enrolling;
+    if (enrolling && els.apEnrollCountdownText) {
+      const rem = Number(enroll.remaining_s || 0);
+      els.apEnrollCountdownText.textContent =
+        enroll.message || `正在录制主人声纹… 请自然说出 3 句话（剩余 ${rem.toFixed(1)}s）`;
+    }
+  }
+  if (els.drwBtnApEnroll) {
+    els.drwBtnApEnroll.classList.toggle('is-enrolling', enrolling);
+    els.drwBtnApEnroll.disabled = false;
+    if (enrolling) {
+      els.drwBtnApEnroll.textContent = '取消声纹录入';
+    } else if (enrolled) {
+      els.drwBtnApEnroll.textContent = '重新录入主人声纹（约 8 秒）';
+    } else {
+      els.drwBtnApEnroll.textContent = '录入主人声纹（说 3 句话，约 8 秒）';
+    }
+  }
+  if (els.drwBtnApClear) {
+    els.drwBtnApClear.hidden = !enrolled || enrolling;
+    els.drwBtnApClear.disabled = enrolling;
+  }
+
+  if (els.audioPurifierStatusBar && els.audioPurifierStatusText) {
+    const vpPart = enrolled
+      ? (vpOn ? `主人声纹已就绪（${Number(info.voiceprint_dim || 192)} 维）` : '声纹已录入（门禁暂停）')
+      : '声纹未录入（默认放行）';
+    const blockPart = `已拦截非主人 ${blockedCount} 次`;
+    const aecPart = !aecOn
+      ? '回声抑制已关闭'
+      : (aecActive ? `回声抑制活跃中（-${erleDb.toFixed(1)} dB）` : '回声抑制待命');
+    let barStatus = 'idle';
+    let text = `${vpPart} · ${blockPart} · ${aecPart}`;
+    if (enrolling) {
+      barStatus = 'running';
+      text = enroll.message || '正在录制主人声纹…';
+    } else if (evt?.kind === 'non_owner_blocked') {
+      barStatus = 'blocked';
+      text = evt.summary || text;
+    } else if (enroll.status === 'failed' && enroll.message) {
+      barStatus = 'error';
+      text = enroll.message;
+    } else if (aecActive || (enrolled && vpOn)) {
+      barStatus = 'executed';
+    }
+    els.audioPurifierStatusBar.dataset.status = barStatus;
+    els.audioPurifierStatusText.textContent = text;
+  }
+}
+
+async function applyAudioPurifierUpdate(payload) {
+  try {
+    const res = await fetch('/api/audio_purifier', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      showAlert(data.error || '更新音频净化配置失败');
+      if (audioPurifierState) syncAudioPurifierUi(audioPurifierState);
+      return null;
+    }
+    syncAudioPurifierUi(data);
+    return data;
+  } catch (err) {
+    showAlert(`更新音频净化配置失败：${err?.message || err}`);
+    if (audioPurifierState) syncAudioPurifierUi(audioPurifierState);
+    return null;
+  }
+}
+
+async function triggerAudioPurifierEnroll(action = 'start') {
+  if (els.drwBtnApEnroll) els.drwBtnApEnroll.disabled = true;
+  try {
+    const res = await fetch('/api/audio_purifier/enroll', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action }),
+    });
+    const data = await res.json();
+    if (data.audio_purifier) {
+      syncAudioPurifierUi(data.audio_purifier);
+    }
+    if (!res.ok) {
+      showAlert(data.error || '主人声纹操作失败');
+      return null;
+    }
+    return data;
+  } catch (err) {
+    showAlert(`主人声纹操作失败：${err?.message || err}`);
+    if (audioPurifierState) syncAudioPurifierUi(audioPurifierState);
+    return null;
+  } finally {
+    if (els.drwBtnApEnroll) els.drwBtnApEnroll.disabled = false;
+  }
+}
+
+els.drwChkApAec?.addEventListener('change', () => applyAudioPurifierUpdate({ aec_enabled: els.drwChkApAec.checked }));
+els.drwChkApNs?.addEventListener('change', () => applyAudioPurifierUpdate({ ns_enabled: els.drwChkApNs.checked }));
+els.drwChkApVoiceprint?.addEventListener('change', () => applyAudioPurifierUpdate({ voiceprint_enabled: els.drwChkApVoiceprint.checked }));
+els.apThresholdBtns?.forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const lvl = btn.dataset.apThreshold;
+    if (lvl) applyAudioPurifierUpdate({ voiceprint_threshold_level: lvl });
+  });
+});
+els.drwBtnApEnroll?.addEventListener('click', () => {
+  const isEnrolling = Boolean(audioPurifierState?.enrollment?.active);
+  triggerAudioPurifierEnroll(isEnrolling ? 'cancel' : 'start');
+});
+els.drwBtnApClear?.addEventListener('click', () => triggerAudioPurifierEnroll('clear'));
 
 async function handleChatBackendChange(nextBackend) {
   setBackendConfigMsg('', false);
@@ -4957,6 +5201,9 @@ window.__ORCA_VOICE_DEBUG__ = {
     continuousConfig,
     smartTurn: smartTurnState,
     hotwords: hotwordsState,
+    audioPurifier: audioPurifierState,
+    audioPurifierEventsCount,
+    lastAudioPurifierEvent,
     lastTurnLatency,
     latencyProfiler: latencyProfilerState,
     pauseToleranceSec: Number(continuousConfig?.pause_tolerance_s ?? ((continuousConfig?.silence_ms || 1500) / 1000)),

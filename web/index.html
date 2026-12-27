@@ -755,6 +755,83 @@
             </div>
           </div>
 
+          <div
+            class="d-card audio-purifier-card"
+            id="audio-purifier-card"
+            data-aec="true"
+            data-ns="true"
+            data-voiceprint="false"
+            data-enrolled="false"
+            data-enrolling="false"
+          >
+            <div class="d-card-head">
+              <span class="section-label">音频净化与主人声纹门禁</span>
+              <span class="d-chip-badge mono" id="audio-purifier-badge">AEC + NS · 声纹未录</span>
+            </div>
+            <div class="dc-toggle-list">
+              <div class="dc-toggle-row">
+                <div class="dc-toggle-copy">
+                  <span class="dc-toggle-title">防外放串麦（AEC 回声消除）</span>
+                  <span class="dc-toggle-desc">WASAPI 实时回采电脑外放，纯 CPU 自适应抵消音乐/视频串音并保留近端人声</span>
+                </div>
+                <label class="switch switch-compact" title="防外放串麦开关（默认开启）">
+                  <input type="checkbox" id="drw-chk-ap-aec" checked />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+              <div class="dc-toggle-row">
+                <div class="dc-toggle-copy">
+                  <span class="dc-toggle-title">环境降噪（NS · 纯 CPU）</span>
+                  <span class="dc-toggle-desc">80Hz 高通滤除低频嗡嗡与敲桌声 + 自适应维纳滤波压制风扇/空调/键盘杂音</span>
+                </div>
+                <label class="switch switch-compact" title="环境降噪开关（默认开启）">
+                  <input type="checkbox" id="drw-chk-ap-ns" checked />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+              <div class="dc-toggle-row">
+                <div class="dc-toggle-copy">
+                  <span class="dc-toggle-title">只认主人声纹（声纹门禁）</span>
+                  <span class="dc-toggle-desc">本地 3D-Speaker CPU 校验，未录入时默认放行，录入后自动拦截旁人/电视人声</span>
+                </div>
+                <label class="switch switch-compact" title="只认主人声纹门禁开关">
+                  <input type="checkbox" id="drw-chk-ap-voiceprint" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="ap-threshold-wrap">
+              <div class="field-row-label">
+                <span class="ap-sub-label">声纹门禁严格度</span>
+                <span class="ap-threshold-val mono" id="ap-threshold-val">均衡 · 0.60</span>
+              </div>
+              <div class="ap-threshold-seg" id="ap-threshold-seg" role="radiogroup" aria-label="声纹门禁阈值档位">
+                <button type="button" class="ap-thresh-btn" id="btn-ap-thresh-strict" data-ap-threshold="strict" role="radio" aria-checked="false">严格 (0.72)</button>
+                <button type="button" class="ap-thresh-btn active" id="btn-ap-thresh-balanced" data-ap-threshold="balanced" role="radio" aria-checked="true">均衡 (0.60)</button>
+                <button type="button" class="ap-thresh-btn" id="btn-ap-thresh-relaxed" data-ap-threshold="relaxed" role="radio" aria-checked="false">宽松 (0.48)</button>
+              </div>
+            </div>
+
+            <div class="ap-enroll-countdown" id="ap-enroll-countdown" role="status" hidden>
+              <span class="ap-enroll-dot" aria-hidden="true"></span>
+              <span class="ap-enroll-text" id="ap-enroll-countdown-text">正在录制主人声纹… 请自然说出 3 句话（剩余 8.0s）</span>
+            </div>
+
+            <div class="ap-actions-row">
+              <button type="button" class="mini-btn ap-enroll-btn" id="drw-btn-ap-enroll">录入主人声纹（说 3 句话，约 8 秒）</button>
+              <button type="button" class="mini-btn ap-clear-btn" id="drw-btn-ap-clear" hidden>清除声纹</button>
+            </div>
+
+            <p class="sv-privacy-note" id="audio-purifier-privacy-note">
+              隐私说明：主人声纹特征向量仅存于本机 <code>%LOCALAPPDATA%</code>，绝不上传云端；全程纯 CPU 零显存运行。
+            </p>
+            <div class="dc-status-bar" id="audio-purifier-status-bar" data-status="idle" role="status">
+              <span class="dc-status-dot" aria-hidden="true"></span>
+              <span class="dc-status-text" id="audio-purifier-status-text">声纹未录入（默认放行） · 已拦截非主人 0 次 · 回声抑制待命</span>
+            </div>
+          </div>
+
           <div class="d-card">
             <div class="d-card-head">
               <span class="section-label">对话后端</span>
