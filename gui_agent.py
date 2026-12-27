@@ -1,0 +1,1765 @@
+"""General-purpose standalone visual GUI engine ("Mouth-Brain Separation" / Skydive + sayhand pattern).
+
+Designed for parasite v39 (backend_version=39):
+- Decouples fast full-duplex voice conversation (Gemini Live) from visual GUI execution.
+- Uses ONLY Python standard library (`http.client` / `urllib` via `chat_backends.open_abortable_http`
+  with automatic system proxy awareness and loopback bypass) — ZERO new third-party dependencies.
+- Default free dual-model visual engine:
+    * primary_model  : `gemini-3-flash-preview`
+    * fallback_model : `gemini-3.5-flash-lite` (auto-failover on HTTP 429/503/5xx/timeout/network error)
+  with automatic `thinkingConfig` fallback for models that reject `thinkingLevel`.
+- Persists ONLY non-secret model & loop settings under the `gui_agent` key of
+  `%LOCALAPPDATA%\\Orca Voice Companion\\desktop-control.json`.
+- API keys come STRICTLY from environment variables or volatile in-memory runtime resolvers;
+  NEVER persisted to disk, NEVER logged, NEVER exposed in snapshots or errors.
+- Uses `screen_frames.ScreenVisionManager` (0-1000 coordinate grid ruler, in-memory JPEG only)
+  and `desktop_actions.DesktopActionManager.desktop_act()` as the unified safe executor
+  (pointer lease, human takeover abort, pre-click pixel validation, 0.45s red click marker,
+  post-action settle wait, and high-risk confirmation guardrails).
+- Supports injectable `vision_caller` for 100% isolated unit & E2E tests (zero real network or desktop).
+"""
+
+from __future__ import annotations
+
+import base64
+from collections import deque
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import threading
+import time
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
+import uuid
+
+from chat_backends import (
+    AbortToken,
+    DEFAULT_GEMINI_BASE_URL,
+    HTTPStatusError,
+    RequestAbortedError,
+    is_loopback_host,
+    open_abortable_http,
+    validate_http_base_url,
+    validate_thinking_level,
+)
+from desktop_actions import (
+    DESKTOP_CONTROL_VERSION,
+    DesktopActionManager,
+    local_desktop_control_config_path,
+)
+from screen_frames import ScreenVisionManager, normalize_scope
+
+
+GUI_AGENT_VERSION = 39
+OPERATE_DESKTOP_TOOL_NAME = "operate_desktop"
+
+DEFAULT_GUI_PRIMARY_MODEL = "gemini-3-flash-preview"
+DEFAULT_GUI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GUI_MAX_ROUNDS = 6
+DEFAULT_GUI_TIMEOUT_S = 30.0
+DEFAULT_GUI_THINKING_LEVEL = "low"
+DEFAULT_GUI_CONFIRM_TTL_S = 30.0
+MAX_GUI_AUDIT_LOG = 30
+
+RECOMMENDED_GUI_AGENT_MODELS: Tuple[Dict[str, str], ...] = (
+    {
+        "id": "gemini-3-flash-preview",
+        "label": "gemini-3-flash-preview（默认免费 · 推荐）",
+    },
+    {
+        "id": "gemini-3.5-flash-lite",
+        "label": "gemini-3.5-flash-lite（免费兜底 · 极速）",
+    },
+    {
+        "id": "gemini-3.1-flash-lite-preview",
+        "label": "gemini-3.1-flash-lite-preview（3.1 轻量预览）",
+    },
+    {
+        "id": "gemini-3.5-flash",
+        "label": "gemini-3.5-flash（3.5 标准视觉）",
+    },
+)
+
+RECOMMENDED_GUI_MODEL_IDS: Tuple[str, ...] = tuple(m["id"] for m in RECOMMENDED_GUI_AGENT_MODELS)
+
+GUI_AGENT_VISION_SYSTEM_PROMPT = (
+    "你是一个独立、通用的 Windows 桌面视觉 GUI 操控引擎（不绑定任何特定软件）。\n"
+    "每一轮你会收到：用户的操作目标（goal）、可选应用提示（app_hint）、当前截图（四边已标注 0-1000 红色坐标网格标尺）、"
+    "当前窗口信息（标题/进程名/物理边界）以及前几轮已执行步骤与结果 evidence。\n"
+    "你必须严格输出合法 JSON 对象（不要输出任何 Markdown 代码块或多余文字），字段如下：\n"
+    "{\n"
+    '  "status": "continue" | "done" | "need_confirm" | "failed",\n'
+    '  "thought": "简短观察当前画面、判断上一步是否生效以及本轮策略",\n'
+    '  "steps": [ ... ],\n'
+    '  "message": "给用户的简短中文结果或进度说明",\n'
+    '  "confirm_summary": "仅 status=need_confirm 时填写，简短说明待用户口头确认的高风险动作"\n'
+    "}\n\n"
+    "【可用 steps 原子动作格式（全部坐标为 0-1000 归一化数值）】\n"
+    '- {"action": "click", "x_norm": 320, "y_norm": 45, "scope": "window", "reason": "点击搜索框"}\n'
+    '- {"action": "double_click", "x_norm": 410, "y_norm": 265, "scope": "window", "reason": "双击列表第一行播放"}\n'
+    '- {"action": "right_click", "x_norm": 500, "y_norm": 300, "scope": "window", "reason": "打开右键菜单"}\n'
+    '- {"action": "type_text", "text": "关键词", "clear_first": true, "press_enter": true}\n'
+    '- {"action": "hotkey", "keys": "media_next"}  (支持 media_play_pause/media_next/media_prev/volume_up/volume_down/volume_mute/ctrl+f/ctrl+l/ctrl+a/ctrl+c/ctrl+v/ctrl+z/enter/esc/tab/space/backspace/up/down/left/right/pageup/pagedown)\n'
+    '- {"action": "scroll", "x_norm": 500, "y_norm": 500, "delta": -360, "scope": "window"}\n'
+    '- {"action": "drag", "x1_norm": 200, "y1_norm": 200, "x2_norm": 500, "y2_norm": 200, "scope": "window"}\n'
+    '- {"action": "open_app", "app_name": "应用名"}\n'
+    '- {"action": "focus_window", "query": "窗口关键词"}\n'
+    '- {"action": "window_action", "window_action": "minimize|maximize|restore|snap_left|snap_right|center|show_desktop", "query": ""}\n'
+    '- {"action": "close_window", "query": "窗口关键词"}\n'
+    '- {"action": "web_search", "query": "搜索词", "engine": "google|bing|baidu|github|bilibili|youtube|zhihu|douyin"}\n'
+    '- {"action": "annotate", "annotate_action": "draw_box|draw_arrow|label|clear", "x1": 100, "y1": 100, "x2": 300, "y2": 200, "text": "标注说明", "color": "cyan", "scope": "window"}\n'
+    '- {"action": "wait", "ms": 600}\n\n'
+    "【通用桌面交互常识与严守准则（绝不假设任何固定 App 坐标）】\n"
+    "1. 坐标精准读数：严格对照截图四边 0-1000 红色坐标网格标尺（100 间隔红线、50 间隔四边刻度、上/左 100..900 数字胶囊）"
+    "读出目标中心精确到十位数的坐标（例如 x=315, y=42，绝不瞎估整百）。\n"
+    "2. 列表优先双击：在桌面软件列表（如音乐软件歌曲列表、文件资源管理器列表、播放列表）触发播放或打开条目时，"
+    "优先使用 `double_click` 双击目标行，而不是反复单击。\n"
+    "3. 搜索框一步连招：在搜索框或输入框内搜内容时，优先合并为一步连招："
+    "[{\"action\":\"click\",...}, {\"action\":\"type_text\",\"text\":\"...\",\"clear_first\":true,\"press_enter\":true}]，"
+    "减少无谓轮次。\n"
+    "4. 必须视觉验收、绝不谎称完成：每次执行完 `steps` 后，必须在下一轮观察新截图验证目标是否真正达成"
+    "（例如底部播放栏歌曲名/进度条是否变化、目标窗口或页面是否已打开、标注是否已绘制），"
+    "确认真的生效后才返回 `status=\"done\"`，绝不口头谎称完成；"
+    "若发现上一步没有生效或返回 `stale_target`，必须在 `thought` 中分析原因并立刻换招"
+    "（例如改用 `double_click`、点显式播放按钮、滚动列表、改用快捷键等）。\n"
+    "5. 应用未在前台时先切/开：如果提供了 `app_hint` 或目标指向某应用而当前截图不是该应用，"
+    "首轮先在 `steps` 中安排 `focus_window` 或 `open_app` + `wait`。\n"
+    "6. 不可逆高风险必确认：凡涉及付款/支付/转账/下单/购买/提交订单/删除/彻底删除/卸载/"
+    "清空回收站/清空数据/清空记录/格式化/对外发送/群发/关闭窗口等不可逆高风险操作，"
+    "若用户尚未确认，必须返回 `status=\"need_confirm\"` 并在 `confirm_summary` 写明待确认内容，"
+    "同时可在 `steps` 中给出用户确认后要执行的步骤（不要擅自执行）。\n"
+    "7. 屏幕画框标注：当用户要求圈出、标出、指向屏幕上某按钮或报错时，对照 0-1000 标尺使用 `annotate` 步骤，"
+    "执行完观察确认后返回 `status=\"done\"`。"
+)
+
+
+def build_operate_desktop_tool_declaration() -> Dict[str, Any]:
+    """Return the unified high-level Gemini Live Function Calling declaration for `operate_desktop`."""
+    return {
+        "name": OPERATE_DESKTOP_TOOL_NAME,
+        "description": (
+            "【通用桌面视觉操控与屏幕标注引擎（嘴脑分离）】将一切本机桌面 GUI 操作统一交给独立视觉引擎（gui_agent）闭环执行："
+            "包括打开/切换/关闭/最小化/最大化/左半屏/右半屏/居中/显示桌面、切歌/暂停/调音量、"
+            "搜歌播放、网页搜索、点击按钮、输入文字、滚屏拖拽以及透明点击穿透屏幕画框/箭头标注。"
+            "视觉引擎会自动看图、对照 0-1000 坐标标尺执行连招并再次看图验收真正生效后返回结果。"
+            "若返回 `requires_confirmation=true` 和 `confirmation_token`，严禁擅自重试或声称完成，"
+            "必须先用简短口语向用户确认，等用户明确同意后再携带 `confirmed=true` 与该 `confirmation_token` 重新调用。"
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "goal": {
+                    "type": "STRING",
+                    "description": "清晰完整的桌面操控或屏幕标注目标，例如「打开 QQ 音乐搜索并播放稻香」「把当前窗口放左半屏」「切下一首歌」「用红框标出报错按钮」。",
+                },
+                "app_hint": {
+                    "type": "STRING",
+                    "description": "可选：目标应用或窗口名称提示（例如 QQ音乐、Chrome、记事本、VS Code）。",
+                },
+                "confirmed": {
+                    "type": "BOOLEAN",
+                    "description": "仅当此前调用返回 requires_confirmation=true 且用户已明确口头同意后传 true。",
+                },
+                "confirmation_token": {
+                    "type": "STRING",
+                    "description": "此前调用返回的 30 秒单次有效 confirmation_token；与 confirmed=true 配套使用。",
+                },
+            },
+            "required": ["goal"],
+        },
+    }
+
+
+def _strip_model_prefix(model: str) -> str:
+    clean = str(model or "").strip()
+    if clean.startswith("models/"):
+        clean = clean[len("models/"):]
+    return clean
+
+
+def _validate_model_id(model: str, *, field_name: str, allow_empty: bool = False) -> str:
+    clean = _strip_model_prefix(model)
+    if not clean:
+        if allow_empty:
+            return ""
+        raise ValueError(f"{field_name} 不能为空。")
+    if len(clean) > 128 or any(ch.isspace() for ch in clean):
+        raise ValueError(f"{field_name} 格式无效（不能包含空格且不超过 128 字符）。")
+    return clean
+
+
+def _extract_gemini_response_text(data: Any) -> str:
+    if not isinstance(data, dict):
+        return ""
+    cands = data.get("candidates")
+    if not isinstance(cands, list) or not cands:
+        return ""
+    first = cands[0] if isinstance(cands[0], dict) else {}
+    content = first.get("content") if isinstance(first.get("content"), dict) else {}
+    parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+    out: List[str] = []
+    for p in parts:
+        if not isinstance(p, dict):
+            continue
+        if p.get("thought") is True:
+            continue
+        txt = p.get("text")
+        if isinstance(txt, str) and txt:
+            out.append(txt)
+    return "".join(out).strip()
+
+
+def parse_vision_plan_json(raw: Any) -> Dict[str, Any]:
+    """Parse structured vision model output (dict or JSON string, tolerating fenced JSON)."""
+    if isinstance(raw, dict):
+        obj = dict(raw)
+    else:
+        text = str(raw or "").strip()
+        if not text:
+            raise ValueError("视觉模型返回空内容。")
+        if text.startswith("```"):
+            m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S | re.I)
+            if m:
+                text = m.group(1).strip()
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            start = text.find("{")
+            end = text.rfind("}")
+            if start >= 0 and end > start:
+                obj = json.loads(text[start : end + 1])
+            else:
+                raise ValueError(f"视觉模型输出无法解析为 JSON：{text[:120]}") from None
+
+    if not isinstance(obj, dict):
+        raise ValueError("视觉模型输出必须为 JSON 对象。")
+
+    status = str(obj.get("status") or "").strip().lower()
+    if status not in ("continue", "done", "need_confirm", "failed"):
+        raise ValueError(f"视觉模型返回了无效的 status：{status!r}")
+
+    steps = obj.get("steps")
+    if steps is None:
+        steps_list: List[Dict[str, Any]] = []
+    elif isinstance(steps, list):
+        steps_list = [dict(s) for s in steps if isinstance(s, dict)]
+    else:
+        steps_list = []
+
+    return {
+        "status": status,
+        "thought": str(obj.get("thought") or "").strip(),
+        "steps": steps_list,
+        "message": str(obj.get("message") or "").strip(),
+        "confirm_summary": str(obj.get("confirm_summary") or obj.get("action_summary") or "").strip(),
+        "scope": str(obj.get("scope") or "").strip().lower(),
+    }
+
+
+def _is_retryable_vision_error(exc: Exception) -> Tuple[bool, str]:
+    if isinstance(exc, HTTPStatusError):
+        code = int(exc.status_code)
+        if code in (429, 500, 502, 503, 504):
+            return True, f"http_{code}"
+        return False, f"http_{code}"
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True, "timeout"
+    msg_l = str(exc).lower()
+    if any(tok in msg_l for tok in ("429", "503", "502", "504", "timed out", "timeout", "temporarily unavailable", "resource_exhausted", "overloaded")):
+        return True, "transient_error"
+    if isinstance(exc, (OSError, ConnectionError)):
+        return True, "network_error"
+    return False, "error"
+
+
+def _is_thinking_config_unsupported_error(exc: Exception) -> bool:
+    if not isinstance(exc, HTTPStatusError) or int(exc.status_code) != 400:
+        return False
+    hay = f"{exc} {exc.body}".lower()
+    return any(tok in hay for tok in ("thinkingconfig", "thinkinglevel", "thinking_config", "thinking_level", "thinking is not supported"))
+
+
+@dataclass
+class GuiAgentConfig:
+    primary_model: str = DEFAULT_GUI_PRIMARY_MODEL
+    fallback_model: str = DEFAULT_GUI_FALLBACK_MODEL
+    max_rounds: int = DEFAULT_GUI_MAX_ROUNDS
+    timeout_s: float = DEFAULT_GUI_TIMEOUT_S
+    thinking_level: str = DEFAULT_GUI_THINKING_LEVEL
+    base_url: str = DEFAULT_GEMINI_BASE_URL
+
+    def public_dict(self) -> Dict[str, Any]:
+        return {
+            "primary_model": _strip_model_prefix(self.primary_model) or DEFAULT_GUI_PRIMARY_MODEL,
+            "fallback_model": _strip_model_prefix(self.fallback_model),
+            "max_rounds": int(self.max_rounds),
+            "timeout_s": float(self.timeout_s),
+            "thinking_level": self.thinking_level,
+            "recommended_models": [dict(m) for m in RECOMMENDED_GUI_AGENT_MODELS],
+        }
+
+
+@dataclass
+class _PendingGuiConfirmation:
+    token: str
+    goal: str
+    app_hint: str
+    summary: str
+    source: str  # "vision_model" | "desktop_actions"
+    pending_steps: List[Dict[str, Any]]
+    intercepted_step_index: int
+    created_at: float
+    expires_at: float
+
+
+# ── Conservative Zero-Vision Fast-Path Patterns (single-intent unambiguous commands only) ──
+
+_MULTI_STEP_CONNECTOR_RE = re.compile(
+    r"(?:然后|并且|接着|再去|再点|再把|再搜|再播|并把|并点|并搜|并播|输入|搜索|搜一下|搜歌|查一下|点击|双击|右键|画框|标出|圈出|指向|打开.+并|play\s+\S+)",
+    re.I,
+)
+
+
+def _match_fast_path(goal: str, app_hint: str = "") -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Match unambiguous single-step commands that need zero vision latency.
+
+    Returns `(kind, args)` or `None` to enter the full visual closed-loop.
+    """
+    clean = str(goal or "").strip()
+    if not clean or len(clean) > 48:
+        return None
+    if _MULTI_STEP_CONNECTOR_RE.search(clean):
+        return None
+
+    low = clean.lower()
+
+    # 1. Media & volume hotkeys (zero vision overhead)
+    if re.fullmatch(r"(?:帮我|请)?(?:下一首|下一曲|切下一首|切歌|换一首歌|切到下一首|next\s*track)[。！!？?]*", low):
+        return ("hotkey", {"keys": "media_next", "label": "切到下一首"})
+    if re.fullmatch(r"(?:帮我|请)?(?:上一首|上一曲|切上一首|切回上一首|prev(?:ious)?\s*track)[。！!？?]*", low):
+        return ("hotkey", {"keys": "media_prev", "label": "切回上一首"})
+    if re.fullmatch(r"(?:帮我|请)?(?:暂停|暂停播放|暂停音乐|继续播放|恢复播放|播放暂停|play\s*pause)[。！!？?]*", low):
+        return ("hotkey", {"keys": "media_play_pause", "label": "暂停/继续播放"})
+    if re.fullmatch(r"(?:帮我|请)?(?:调大音量|声音大一点|大声点|音量加|音量调大|volume\s*up)[。！!？?]*", low):
+        return ("hotkey", {"keys": "volume_up", "label": "调大音量"})
+    if re.fullmatch(r"(?:帮我|请)?(?:调小音量|声音小一点|小声点|音量减|音量调小|volume\s*down)[。！!？?]*", low):
+        return ("hotkey", {"keys": "volume_down", "label": "调小音量"})
+    if re.fullmatch(r"(?:帮我|请)?(?:静音|取消静音|关掉声音|mute|unmute)[。！!？?]*", low):
+        return ("hotkey", {"keys": "volume_mute", "label": "静音切换"})
+
+    # 2. Clear screen annotations
+    if re.fullmatch(r"(?:帮我|请)?(?:清空|清除|取消|关闭)(?:屏幕)?(?:所有|全部)?(?:标注|画框|箭头|高亮)[。！!？?]*", low):
+        return ("clear_overlay", {})
+
+    # 3. Single-step explicit window actions
+    if re.fullmatch(r"(?:帮我|请)?(?:显示桌面|返回桌面|回到桌面|全部最小化|最小化全部窗口?)[。！!？?]*", low):
+        return ("window_action", {"action": "show_desktop", "query": ""})
+
+    wa_patterns: Tuple[Tuple[str, str], ...] = (
+        ("minimize", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口)?最小化|最小化(?P<q2>.{0,24}?)(?:窗口)?|收起(?P<q3>.{0,24}?)(?:窗口)?)[。！!？?]*"),
+        ("maximize", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口)?最大化|最大化(?P<q2>.{0,24}?)(?:窗口)?)[。！!？?]*"),
+        ("restore", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口)?还原|还原(?P<q2>.{0,24}?)(?:窗口)?)[。！!？?]*"),
+        ("snap_left", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口)?(?:放到?|靠|移到)?左半屏|(?P<q2>.{0,24}?)(?:窗口)?左分屏)[。！!？?]*"),
+        ("snap_right", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口)?(?:放到?|靠|移到)?右半屏|(?P<q2>.{0,24}?)(?:窗口)?右分屏)[。！!？?]*"),
+        ("center", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口)?(?:屏幕)?居中|居中(?P<q2>.{0,24}?)(?:窗口)?)[。！!？?]*"),
+    )
+    for wa_op, pat in wa_patterns:
+        m = re.fullmatch(pat, clean)
+        if m:
+            raw_q = next((v for v in m.groupdict().values() if v), "").strip()
+            if raw_q in ("当前", "这个", "当前这个", "它", "窗口"):
+                raw_q = ""
+            eff_q = raw_q or str(app_hint or "").strip()
+            return ("window_action", {"action": wa_op, "query": eff_q})
+
+    # 4. Single-step explicit close window (still goes through desktop_close_window confirmation & self-protection!)
+    m_close = re.fullmatch(
+        r"(?:帮我|请)?(?:关闭|关掉)(?P<q>.{1,24}?)(?:窗口|应用|软件)?[。！!？?]*",
+        clean,
+    )
+    if m_close:
+        raw_q = (m_close.group("q") or "").strip()
+        if raw_q and raw_q not in ("声音", "音乐", "麦克风", "看屏", "盯屏", "连续对话", "静音"):
+            eff_q = "" if raw_q in ("当前", "这个", "当前这个") else raw_q
+            eff_q = eff_q or str(app_hint or "").strip()
+            if eff_q:
+                return ("close_window", {"query": eff_q})
+
+    return None
+
+
+class GuiAgentManager:
+    """Standalone general-purpose visual GUI engine with auto-failover and safety guardrails."""
+
+    def __init__(
+        self,
+        *,
+        desktop_actions: DesktopActionManager,
+        screen_vision: ScreenVisionManager,
+        screen_overlay: Optional[Any] = None,
+        config_path: Optional[Path] = None,
+        api_key_resolver: Optional[Callable[[], Tuple[str, str]]] = None,
+        vision_caller: Optional[Callable[..., Any]] = None,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_state_change: Optional[Callable[[bool, Dict[str, Any]], None]] = None,
+        allow_external: bool = True,
+        enable_fast_path: bool = True,
+        confirmation_ttl_s: float = DEFAULT_GUI_CONFIRM_TTL_S,
+        base_url: Optional[str] = None,
+    ):
+        self.desktop_actions = desktop_actions
+        self.screen_vision = screen_vision
+        self.screen_overlay = screen_overlay
+        self.config_path = Path(config_path) if config_path is not None else None
+        self._api_key_resolver = api_key_resolver
+        self._vision_caller = vision_caller
+        self._on_event = on_event
+        self._on_state_change = on_state_change
+        self._allow_external = bool(allow_external)
+        self._enable_fast_path = bool(enable_fast_path)
+        self._confirmation_ttl_s = max(0.05, float(confirmation_ttl_s))
+
+        self._lock = threading.RLock()
+        self._run_lock = threading.Lock()
+        self.config = GuiAgentConfig(
+            primary_model=(os.environ.get("PARASITE_GUI_PRIMARY_MODEL") or "").strip() or DEFAULT_GUI_PRIMARY_MODEL,
+            fallback_model=(os.environ.get("PARASITE_GUI_FALLBACK_MODEL") or "").strip() or DEFAULT_GUI_FALLBACK_MODEL,
+            base_url=(base_url or os.environ.get("PARASITE_GEMINI_BASE_URL") or DEFAULT_GEMINI_BASE_URL).strip().rstrip("/"),
+        )
+        self._abort_epoch: int = 0
+        self._active_aborts: List[AbortToken] = []
+        self._pending_confirmations: Dict[str, _PendingGuiConfirmation] = {}
+
+        # Live runtime telemetry
+        self._active: bool = False
+        self._current_goal: str = ""
+        self._current_round: int = 0
+        self._current_model: str = ""
+        self._last_goal: str = ""
+        self._last_status: str = "idle"
+        self._last_rounds: int = 0
+        self._last_model_used: str = ""
+        self._last_message: str = ""
+        self._last_event: Optional[Dict[str, Any]] = None
+        self._audit_log: Deque[Dict[str, Any]] = deque(maxlen=MAX_GUI_AUDIT_LOG)
+        self._stats: Dict[str, int] = {
+            "runs": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "need_confirm": 0,
+            "paused_by_user": 0,
+            "emergency_stopped": 0,
+            "fast_path_hits": 0,
+            "failovers": 0,
+        }
+        self._load()
+
+    # ── Persistence under desktop-control.json -> "gui_agent" (zero secrets) ──
+
+    def _load(self) -> None:
+        if self.config_path is None or not self.config_path.is_file():
+            return
+        try:
+            data = json.loads(self.config_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        ga = data.get("gui_agent")
+        if not isinstance(ga, dict):
+            return
+        if isinstance(ga.get("primary_model"), str) and ga["primary_model"].strip():
+            try:
+                self.config.primary_model = _validate_model_id(ga["primary_model"], field_name="primary_model")
+            except ValueError:
+                pass
+        if isinstance(ga.get("fallback_model"), str):
+            try:
+                self.config.fallback_model = _validate_model_id(
+                    ga["fallback_model"], field_name="fallback_model", allow_empty=True
+                )
+            except ValueError:
+                pass
+        if isinstance(ga.get("max_rounds"), int) and 1 <= ga["max_rounds"] <= 12:
+            self.config.max_rounds = int(ga["max_rounds"])
+        if isinstance(ga.get("timeout_s"), (int, float)) and 3.0 <= float(ga["timeout_s"]) <= 120.0:
+            self.config.timeout_s = round(float(ga["timeout_s"]), 1)
+        if isinstance(ga.get("thinking_level"), str):
+            try:
+                self.config.thinking_level = validate_thinking_level(
+                    ga["thinking_level"], default=DEFAULT_GUI_THINKING_LEVEL
+                )
+            except ValueError:
+                pass
+
+    def _save(self) -> None:
+        if self.config_path is None:
+            return
+        existing: Dict[str, Any] = {}
+        if self.config_path.is_file():
+            try:
+                parsed = json.loads(self.config_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    existing = dict(parsed)
+            except (OSError, ValueError):
+                existing = {}
+        existing.setdefault("desktop_control_enabled", bool(self.desktop_actions.desktop_control_enabled))
+        existing.setdefault("confirm_high_risk", bool(self.desktop_actions.confirm_high_risk))
+        existing["version"] = DESKTOP_CONTROL_VERSION
+        existing["gui_agent"] = {
+            "primary_model": self.config.primary_model,
+            "fallback_model": self.config.fallback_model,
+            "max_rounds": int(self.config.max_rounds),
+            "timeout_s": float(self.config.timeout_s),
+            "thinking_level": self.config.thinking_level,
+        }
+        try:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.config_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(self.config_path)
+        except OSError:
+            pass
+
+    def update_config(
+        self,
+        *,
+        primary_model: Optional[str] = None,
+        fallback_model: Optional[str] = None,
+        max_rounds: Optional[int] = None,
+        timeout_s: Optional[float] = None,
+        thinking_level: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if primary_model is not None:
+                self.config.primary_model = _validate_model_id(primary_model, field_name="primary_model")
+            if fallback_model is not None:
+                self.config.fallback_model = _validate_model_id(
+                    fallback_model, field_name="fallback_model", allow_empty=True
+                )
+            if max_rounds is not None:
+                try:
+                    mr = int(max_rounds)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("max_rounds 必须为整数（1 到 12）。") from exc
+                if mr < 1 or mr > 12:
+                    raise ValueError("max_rounds 必须在 1 到 12 之间。")
+                self.config.max_rounds = mr
+            if timeout_s is not None:
+                try:
+                    ts = float(timeout_s)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("timeout_s 必须为数字（3 到 120 秒）。") from exc
+                if ts < 3.0 or ts > 120.0:
+                    raise ValueError("timeout_s 必须在 3 到 120 秒之间。")
+                self.config.timeout_s = round(ts, 1)
+            if thinking_level is not None:
+                self.config.thinking_level = validate_thinking_level(
+                    thinking_level, default=DEFAULT_GUI_THINKING_LEVEL
+                )
+            self._save()
+        return self.snapshot()
+
+    def _resolve_api_key(self) -> Tuple[str, str]:
+        if self._api_key_resolver is not None:
+            try:
+                key, src = self._api_key_resolver()
+                if key:
+                    return str(key).strip(), str(src or "runtime")
+            except Exception:
+                pass
+        for env_name in ("PARASITE_GEMINI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+            val = (os.environ.get(env_name) or "").strip()
+            if val:
+                return val, f"env:{env_name}"
+        return "", "none"
+
+    def emergency_stop(self, reason: str = "manual_emergency_stop") -> Dict[str, Any]:
+        """Abort any in-flight vision HTTP call/loop and clear all pending GUI confirmations."""
+        with self._lock:
+            self._abort_epoch += 1
+            cleared = len(self._pending_confirmations)
+            self._pending_confirmations.clear()
+            tokens = list(self._active_aborts)
+        for tok in tokens:
+            try:
+                tok.cancel(reason)
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "cleared_gui_confirmations": cleared,
+            "abort_epoch": self._abort_epoch,
+        }
+
+    def _prune_expired_confirmations_locked(self) -> None:
+        now = time.monotonic()
+        expired = [k for k, v in self._pending_confirmations.items() if now >= v.expires_at]
+        for k in expired:
+            self._pending_confirmations.pop(k, None)
+
+    def _emit_event(
+        self,
+        *,
+        status: str,
+        summary: str,
+        round_idx: int = 0,
+        max_rounds: int = 0,
+        model: str = "",
+        goal: str = "",
+        detail: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        evt = {
+            "id": uuid.uuid4().hex[:10],
+            "ts": round(time.time(), 3),
+            "tool": OPERATE_DESKTOP_TOOL_NAME,
+            "status": status,
+            "round": int(round_idx),
+            "max_rounds": int(max_rounds or self.config.max_rounds),
+            "model": str(model or ""),
+            "goal": str(goal or "")[:120],
+            "summary": str(summary or "")[:200],
+            "detail": dict(detail or {}),
+        }
+        with self._lock:
+            self._last_event = evt
+            self._audit_log.appendleft(evt)
+        if self._on_event is not None:
+            try:
+                self._on_event(dict(evt))
+            except Exception:
+                pass
+        return evt
+
+    def _set_active_state(self, active: bool, *, goal: str = "", round_idx: int = 0, model: str = "") -> None:
+        with self._lock:
+            self._active = bool(active)
+            if active:
+                self._current_goal = str(goal or "")[:120]
+                self._current_round = int(round_idx)
+                self._current_model = str(model or self.config.primary_model)
+            else:
+                self._current_round = 0
+                self._current_goal = ""
+                self._current_model = ""
+            payload = {
+                "active": self._active,
+                "goal": self._current_goal,
+                "round": self._current_round,
+                "max_rounds": self.config.max_rounds,
+                "model": self._current_model,
+            }
+        if self._on_state_change is not None:
+            try:
+                self._on_state_change(bool(active), payload)
+            except Exception:
+                pass
+
+    def snapshot(self) -> Dict[str, Any]:
+        key, key_source = self._resolve_api_key()
+        with self._lock:
+            self._prune_expired_confirmations_locked()
+            return {
+                "ready": True,
+                "version": GUI_AGENT_VERSION,
+                "tool": OPERATE_DESKTOP_TOOL_NAME,
+                **self.config.public_dict(),
+                "has_api_key": bool(key),
+                "api_key_source": key_source,
+                "plaintext_secret_persisted": False,
+                "active": bool(self._active),
+                "current_goal": self._current_goal,
+                "current_round": self._current_round,
+                "current_model": self._current_model,
+                "last_goal": self._last_goal,
+                "last_status": self._last_status,
+                "last_rounds": self._last_rounds,
+                "last_model_used": self._last_model_used,
+                "last_message": self._last_message,
+                "pending_confirmation_count": len(self._pending_confirmations),
+                "last_event": dict(self._last_event) if self._last_event else None,
+                "stats": dict(self._stats),
+            }
+
+    # ── Vision HTTP Transport (stdlib only + system proxy + thinkingConfig fallback) ──
+
+    def _default_call_gemini_vision(
+        self,
+        *,
+        model: str,
+        prompt_text: str,
+        jpeg_bytes: bytes,
+        thinking_level: str,
+        timeout_s: float,
+        abort_token: AbortToken,
+    ) -> Dict[str, Any]:
+        base = validate_http_base_url(self.config.base_url, field_name="gui_agent.base_url")
+        host = urlsplit(base).hostname
+        is_local = is_loopback_host(host)
+        if not self._allow_external and not is_local:
+            raise PermissionError("隔离测试模式禁止向外部 Gemini Vision 接口发起真实网络请求。")
+
+        api_key, _ = self._resolve_api_key()
+        if not api_key and not is_local:
+            raise RuntimeError("未检测到 GEMINI_API_KEY 环境变量或内存临时密钥，无法调用 GUI 视觉引擎。")
+
+        clean_model = _strip_model_prefix(model)
+        endpoint = f"{base}/models/{clean_model}:generateContent"
+        img_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+
+        def _invoke(use_thinking: bool) -> Dict[str, Any]:
+            gen_cfg: Dict[str, Any] = {
+                "responseMimeType": "application/json",
+                "temperature": 0.1,
+                "maxOutputTokens": 1024,
+            }
+            if use_thinking and thinking_level:
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": thinking_level}
+
+            body_obj = {
+                "systemInstruction": {
+                    "parts": [{"text": GUI_AGENT_VISION_SYSTEM_PROMPT}],
+                },
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"text": prompt_text},
+                            {
+                                "inlineData": {
+                                    "mimeType": "image/jpeg",
+                                    "data": img_b64,
+                                }
+                            },
+                        ],
+                    }
+                ],
+                "generationConfig": gen_cfg,
+            }
+            payload = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            }
+            if api_key:
+                headers["x-goog-api-key"] = api_key
+
+            conn, resp, closer = open_abortable_http(
+                endpoint,
+                method="POST",
+                body=payload,
+                headers=headers,
+                timeout=max(1.5, float(timeout_s)),
+                abort_token=abort_token,
+            )
+            try:
+                raw_bytes = resp.read(2 * 1024 * 1024)
+                raw_text = raw_bytes.decode("utf-8", "replace")
+                if resp.status != 200:
+                    safe_body = raw_text[:600].replace(api_key, "***") if api_key else raw_text[:600]
+                    raise HTTPStatusError(
+                        resp.status,
+                        f"GUI 视觉模型（{clean_model}）返回 HTTP {resp.status}：{safe_body}",
+                        body=safe_body,
+                    )
+                data = json.loads(raw_text)
+                text_out = _extract_gemini_response_text(data)
+                return parse_vision_plan_json(text_out)
+            finally:
+                try:
+                    abort_token.unregister(closer)
+                except Exception:
+                    pass
+                closer()
+
+        try:
+            return _invoke(bool(thinking_level))
+        except Exception as exc:
+            if thinking_level and _is_thinking_config_unsupported_error(exc):
+                return _invoke(False)
+            if api_key and api_key in str(exc):
+                raise RuntimeError(str(exc).replace(api_key, "***")) from None
+            raise
+
+    def _call_vision_with_failover(
+        self,
+        *,
+        round_idx: int,
+        prompt_text: str,
+        jpeg_bytes: bytes,
+        meta: Dict[str, Any],
+        timeout_s: float,
+        abort_token: AbortToken,
+    ) -> Tuple[Dict[str, Any], str, Optional[Dict[str, Any]]]:
+        with self._lock:
+            primary = self.config.primary_model or DEFAULT_GUI_PRIMARY_MODEL
+            fallback = self.config.fallback_model or ""
+            thinking_level = self.config.thinking_level
+
+        models_to_try = [primary]
+        if fallback and fallback != primary:
+            models_to_try.append(fallback)
+
+        failover_info: Optional[Dict[str, Any]] = None
+        last_exc: Optional[Exception] = None
+
+        for idx, model_id in enumerate(models_to_try):
+            if abort_token.is_cancelled():
+                raise RequestAbortedError(abort_token.reason or "emergency_stop")
+            with self._lock:
+                self._current_model = model_id
+            try:
+                if self._vision_caller is not None:
+                    raw_out = self._vision_caller(
+                        model=model_id,
+                        round_idx=round_idx,
+                        prompt_text=prompt_text,
+                        jpeg_bytes=jpeg_bytes,
+                        meta=dict(meta),
+                        thinking_level=thinking_level,
+                        timeout_s=timeout_s,
+                    )
+                    plan = parse_vision_plan_json(raw_out)
+                else:
+                    plan = self._default_call_gemini_vision(
+                        model=model_id,
+                        prompt_text=prompt_text,
+                        jpeg_bytes=jpeg_bytes,
+                        thinking_level=thinking_level,
+                        timeout_s=timeout_s,
+                        abort_token=abort_token,
+                    )
+                return plan, model_id, failover_info
+            except RequestAbortedError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                retryable, reason = _is_retryable_vision_error(exc)
+                if idx == 0 and len(models_to_try) > 1 and retryable:
+                    failover_info = {
+                        "from_model": model_id,
+                        "to_model": models_to_try[1],
+                        "reason": reason,
+                        "error": str(exc)[:180],
+                    }
+                    with self._lock:
+                        self._stats["failovers"] += 1
+                    self._emit_event(
+                        status="failover",
+                        round_idx=round_idx,
+                        model=models_to_try[1],
+                        goal=str(meta.get("goal") or ""),
+                        summary=f"GUI 引擎 第 {round_idx}/{self.config.max_rounds} 轮 · {model_id} 触发 {reason}，自动切至 {models_to_try[1]}",
+                        detail=failover_info,
+                    )
+                    continue
+                raise
+
+        assert last_exc is not None
+        raise last_exc
+
+    # ── Prompt Construction ──
+
+    @staticmethod
+    def _build_round_prompt(
+        *,
+        goal: str,
+        app_hint: str,
+        round_idx: int,
+        max_rounds: int,
+        cap: Dict[str, Any],
+        history: Sequence[Dict[str, Any]],
+        user_confirmed: bool = False,
+    ) -> str:
+        meta = cap.get("capture_meta") if isinstance(cap.get("capture_meta"), dict) else {}
+        bbox = meta.get("bbox") or {}
+        win_title = str(cap.get("window_title") or meta.get("window_title") or "")
+        proc_name = str(meta.get("process_name") or "")
+        scope = str(cap.get("scope") or "window")
+        lines = [
+            f"用户目标 (goal): {goal}",
+            f"目标应用提示 (app_hint): {app_hint or '无'}",
+            f"当前轮次: 第 {round_idx}/{max_rounds} 轮",
+            f"当前截图范围: {scope}（分辨率 {cap.get('width', 0)}x{cap.get('height', 0)}，四边已叠加 0-1000 坐标标尺）",
+            f"当前前台业务窗口: title={win_title!r}, process={proc_name!r}, bbox={json.dumps(bbox, ensure_ascii=False)}",
+        ]
+        if user_confirmed:
+            lines.append("用户确认状态: 用户已明确口头确认允许执行此前请求的高风险操作，请继续完成并验证。")
+        if app_hint and round_idx == 1:
+            hint_l = app_hint.lower()
+            if hint_l not in win_title.lower() and hint_l not in proc_name.lower():
+                lines.append(
+                    f"提示：当前前台窗口似乎不是 {app_hint}，如需切换或启动该应用，请在 steps 开头安排 focus_window 或 open_app + wait。"
+                )
+        if history:
+            lines.append("已执行历史与上一步结果 evidence:")
+            for item in history[-5:]:
+                lines.append(json.dumps(item, ensure_ascii=False))
+            lines.append("请仔细观察最新截图，验证上一步是否真正生效；确认达成才返回 status='done'，否则反思并调整策略。")
+        else:
+            lines.append("请观察当前截图，规划本轮步骤（或如目标已达成直接返回 done）。")
+        return "\n".join(lines)
+
+    # ── Fast Path Execution ──
+
+    def _run_fast_path(
+        self,
+        fp_kind: str,
+        fp_args: Dict[str, Any],
+        *,
+        goal: str,
+        confirmed: bool,
+        confirmation_token: str,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            self._stats["fast_path_hits"] += 1
+        if fp_kind == "hotkey":
+            res = self.desktop_actions.desktop_hotkey(fp_args["keys"])
+            ok = bool(res.get("ok"))
+            msg = str(res.get("message") or fp_args.get("label") or ("已执行快捷键" if ok else res.get("error") or "执行失败"))
+            status = "done" if ok else ("blocked" if res.get("blocked") else "failed")
+            return {
+                "ok": ok,
+                "status": status,
+                "message": msg,
+                "rounds": 0,
+                "model_used": "fast_path",
+                "fast_path": True,
+                "steps_executed": [{"action": "hotkey", "keys": fp_args["keys"]}],
+                "evidence": [res],
+                "requires_confirmation": False,
+                "confirmation_token": "",
+                **({"error_code": res["error_code"]} if res.get("error_code") else {}),
+            }
+
+        if fp_kind == "clear_overlay":
+            if self.screen_overlay is not None:
+                res = self.screen_overlay.clear(reason="gui_agent_clear")
+            else:
+                res = {"ok": True, "cleared_count": 0}
+            return {
+                "ok": bool(res.get("ok", True)),
+                "status": "done",
+                "message": "已清空屏幕标注。",
+                "rounds": 0,
+                "model_used": "fast_path",
+                "fast_path": True,
+                "steps_executed": [{"action": "annotate", "annotate_action": "clear"}],
+                "evidence": [res],
+                "requires_confirmation": False,
+                "confirmation_token": "",
+            }
+
+        if fp_kind == "window_action":
+            res = self.desktop_actions.desktop_window_action(fp_args["action"], fp_args.get("query", ""))
+            ok = bool(res.get("ok"))
+            msg = str(res.get("message") or res.get("error") or ("窗口操作已完成" if ok else "窗口操作失败"))
+            status = "done" if ok else ("blocked" if res.get("blocked") else "failed")
+            return {
+                "ok": ok,
+                "status": status,
+                "message": msg,
+                "rounds": 0,
+                "model_used": "fast_path",
+                "fast_path": True,
+                "steps_executed": [{"action": "window_action", "window_action": fp_args["action"], "query": fp_args.get("query", "")}],
+                "evidence": [res],
+                "requires_confirmation": False,
+                "confirmation_token": "",
+                **({"error_code": res["error_code"]} if res.get("error_code") else {}),
+            }
+
+        if fp_kind == "close_window":
+            res = self.desktop_actions.desktop_close_window(
+                fp_args["query"],
+                confirmed=confirmed,
+                confirmation_token=confirmation_token,
+            )
+            if res.get("requires_confirmation"):
+                return {
+                    "ok": False,
+                    "status": "need_confirm",
+                    "message": str(res.get("action_summary") or res.get("message") or "关闭窗口属于高风险动作，请先口头确认。"),
+                    "action_summary": str(res.get("action_summary") or ""),
+                    "rounds": 0,
+                    "model_used": "fast_path",
+                    "fast_path": True,
+                    "steps_executed": [],
+                    "evidence": [res],
+                    "requires_confirmation": True,
+                    "confirmation_token": str(res.get("confirmation_token") or ""),
+                    "expires_in_s": int(res.get("expires_in_s") or self._confirmation_ttl_s),
+                }
+            ok = bool(res.get("ok"))
+            msg = str(res.get("message") or res.get("error") or ("已关闭窗口" if ok else "关闭窗口失败"))
+            status = "done" if ok else ("blocked" if res.get("blocked") else "failed")
+            return {
+                "ok": ok,
+                "status": status,
+                "message": msg,
+                "rounds": 0,
+                "model_used": "fast_path",
+                "fast_path": True,
+                "steps_executed": [{"action": "close_window", "query": fp_args["query"]}],
+                "evidence": [res],
+                "requires_confirmation": False,
+                "confirmation_token": "",
+                **({"error_code": res["error_code"]} if res.get("error_code") else {}),
+            }
+
+        return {
+            "ok": False,
+            "status": "failed",
+            "message": f"未知快速路径：{fp_kind}",
+            "rounds": 0,
+            "model_used": "fast_path",
+            "steps_executed": [],
+            "evidence": [],
+            "requires_confirmation": False,
+            "confirmation_token": "",
+        }
+
+    # ── Main Closed-Loop Execution: run_goal ──
+
+    def run_goal(
+        self,
+        goal: str,
+        *,
+        app_hint: str = "",
+        confirmed: bool = False,
+        confirmation_token: str = "",
+        scope: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Execute a natural-language desktop GUI goal in a closed visual observe->act->verify loop."""
+        clean_goal = str(goal or "").strip()
+        clean_hint = str(app_hint or "").strip()
+        clean_tok = str(confirmation_token or "").strip()
+
+        if not clean_goal:
+            return {
+                "ok": False,
+                "status": "failed",
+                "error_code": "empty_goal",
+                "message": "请提供明确的桌面操控目标（goal）。",
+                "rounds": 0,
+                "model_used": "",
+                "steps_executed": [],
+                "evidence": [],
+                "requires_confirmation": False,
+                "confirmation_token": "",
+            }
+
+        # Master switch guardrail
+        if not self.desktop_actions.desktop_control_enabled:
+            self._emit_event(
+                status="blocked",
+                goal=clean_goal,
+                summary="桌面操控总开关已关闭，已拦截本次 GUI 视觉操作",
+                detail={"error_code": "desktop_control_disabled"},
+            )
+            return {
+                "ok": False,
+                "status": "blocked",
+                "blocked": True,
+                "error_code": "desktop_control_disabled",
+                "message": "桌面操控总开关已关闭（desktop_control_disabled），已拦截本次操作。",
+                "rounds": 0,
+                "model_used": "",
+                "steps_executed": [],
+                "evidence": [],
+                "requires_confirmation": False,
+                "confirmation_token": "",
+            }
+
+        # Check pending GUI confirmation record first (when resuming after user verbal confirmation)
+        resumed_confirm: Optional[_PendingGuiConfirmation] = None
+        if confirmed and clean_tok:
+            with self._lock:
+                self._prune_expired_confirmations_locked()
+                resumed_confirm = self._pending_confirmations.pop(clean_tok, None)
+
+        # Conservative zero-vision fast path for unambiguous single-step operations
+        if self._enable_fast_path and resumed_confirm is None:
+            fp = _match_fast_path(clean_goal, clean_hint)
+            if fp is not None:
+                fp_kind, fp_args = fp
+                # If confirmed=True with a non-GUI token (e.g. close_window token from desktop_actions), fast_path handles it!
+                with self._lock:
+                    self._stats["runs"] += 1
+                res = self._run_fast_path(
+                    fp_kind,
+                    fp_args,
+                    goal=clean_goal,
+                    confirmed=confirmed,
+                    confirmation_token=clean_tok,
+                )
+                with self._lock:
+                    self._last_goal = clean_goal
+                    self._last_status = res["status"]
+                    self._last_rounds = 0
+                    self._last_model_used = res.get("model_used", "fast_path")
+                    self._last_message = res.get("message", "")
+                    if res["status"] == "done":
+                        self._stats["succeeded"] += 1
+                    elif res["status"] == "need_confirm":
+                        self._stats["need_confirm"] += 1
+                    else:
+                        self._stats["failed"] += 1
+                self._emit_event(
+                    status="executed" if res["ok"] else res["status"],
+                    round_idx=0,
+                    model="fast_path",
+                    goal=clean_goal,
+                    summary=f"快速路径 · {res.get('message', clean_goal)}",
+                    detail={"fast_path": True, "kind": fp_kind},
+                )
+                return res
+
+        # If caller sent confirmed=True with a ga_ token that is missing/expired/cleared by emergency_stop -> reject!
+        if confirmed and resumed_confirm is None and (not clean_tok or clean_tok.startswith("ga_")):
+            err_code = "missing_confirmation_token" if not clean_tok else "invalid_or_expired_token"
+            msg = (
+                "高风险操作必须提供有效的 confirmation_token。"
+                if not clean_tok
+                else "确认令牌无效、已过期或已被急停清空，请重新确认后再执行。"
+            )
+            self._emit_event(
+                status="blocked",
+                goal=clean_goal,
+                summary=f"高风险确认令牌校验失败：{msg}",
+                detail={"error_code": err_code},
+            )
+            return {
+                "ok": False,
+                "status": "need_confirm",
+                "blocked": True,
+                "requires_confirmation": True,
+                "confirmation_token": "",
+                "error_code": err_code,
+                "message": msg,
+                "rounds": 0,
+                "model_used": "",
+                "steps_executed": [],
+                "evidence": [],
+            }
+
+        with self._run_lock:
+            return self._run_visual_loop(
+                goal=clean_goal,
+                app_hint=clean_hint,
+                confirmed=bool(confirmed),
+                confirmation_token=clean_tok,
+                resumed_confirm=resumed_confirm,
+                scope=scope,
+            )
+
+    def _run_visual_loop(
+        self,
+        *,
+        goal: str,
+        app_hint: str,
+        confirmed: bool,
+        confirmation_token: str,
+        resumed_confirm: Optional[_PendingGuiConfirmation],
+        scope: Optional[str],
+    ) -> Dict[str, Any]:
+        with self._lock:
+            self._stats["runs"] += 1
+            start_ga_epoch = self._abort_epoch
+            max_rounds = int(self.config.max_rounds)
+            total_timeout_s = float(self.config.timeout_s)
+            primary_model = self.config.primary_model or DEFAULT_GUI_PRIMARY_MODEL
+
+        start_dc_epoch = int(self.desktop_actions.snapshot().get("abort_epoch", 0))
+        abort_tok = AbortToken(generation=start_ga_epoch)
+        with self._lock:
+            self._active_aborts.append(abort_tok)
+
+        def _is_aborted() -> bool:
+            if abort_tok.is_cancelled():
+                return True
+            if not self.desktop_actions.desktop_control_enabled:
+                return True
+            with self._lock:
+                if self._abort_epoch != start_ga_epoch:
+                    return True
+            cur_dc_epoch = int(self.desktop_actions.snapshot().get("abort_epoch", 0))
+            if cur_dc_epoch != start_dc_epoch:
+                return True
+            return False
+
+        steps_executed: List[Dict[str, Any]] = []
+        evidence: List[Dict[str, Any]] = []
+        history: List[Dict[str, Any]] = []
+        thoughts: List[str] = []
+        failover_events: List[Dict[str, Any]] = []
+        model_used = primary_model
+        rounds_done = 0
+        start_ts = time.monotonic()
+        eff_scope = normalize_scope(scope, default=self.screen_vision.default_scope)
+
+        self._set_active_state(True, goal=goal, round_idx=1, model=primary_model)
+        self._emit_event(
+            status="running",
+            round_idx=1,
+            max_rounds=max_rounds,
+            model=primary_model,
+            goal=goal,
+            summary=f"GUI 引擎启动 · {primary_model}：{goal[:60]}",
+        )
+
+        try:
+            # If resuming a confirmed high-risk batch that already had concrete pending steps, execute them first!
+            if resumed_confirm is not None and resumed_confirm.pending_steps:
+                prep_steps: List[Dict[str, Any]] = []
+                for s_idx, raw_s in enumerate(resumed_confirm.pending_steps):
+                    st = dict(raw_s)
+                    if resumed_confirm.source == "desktop_actions" and s_idx == 0:
+                        st["confirmed"] = True
+                        st["confirmation_token"] = confirmation_token
+                    prep_steps.append(st)
+
+                # For vision-model-originated confirmation, temporarily approve high-risk confirmation
+                # inside desktop_act because the user explicitly confirmed this exact GUI token.
+                if resumed_confirm.source == "vision_model":
+                    act_res = self._exec_steps_user_confirmed(prep_steps)
+                else:
+                    act_res = self.desktop_actions.desktop_act(prep_steps)
+
+                steps_executed.extend(prep_steps)
+                evidence.append({"round": 0, "resumed_confirmed": True, "result": act_res})
+                history.append(
+                    {
+                        "round": 0,
+                        "resumed_confirmed": True,
+                        "steps": prep_steps,
+                        "ok": bool(act_res.get("ok")),
+                        "error_code": act_res.get("error_code", ""),
+                        "error": act_res.get("error", ""),
+                    }
+                )
+                if act_res.get("paused_by_user") or act_res.get("error_code") == "paused_by_user":
+                    return self._finalize_result(
+                        goal=goal,
+                        ok=False,
+                        status="paused_by_user",
+                        message=str(act_res.get("error") or "检测到人类接管，已立即停止操作。"),
+                        rounds=0,
+                        model_used=model_used,
+                        steps_executed=steps_executed,
+                        evidence=evidence,
+                        thoughts=thoughts,
+                        failover_events=failover_events,
+                        extra={"paused_by_user": True, "aborted": True, "error_code": "paused_by_user"},
+                    )
+                if _is_aborted() or act_res.get("aborted") or act_res.get("error_code") == "emergency_stopped":
+                    return self._finalize_result(
+                        goal=goal,
+                        ok=False,
+                        status="emergency_stopped",
+                        message="已触发急停，操作中止。",
+                        rounds=0,
+                        model_used=model_used,
+                        steps_executed=steps_executed,
+                        evidence=evidence,
+                        thoughts=thoughts,
+                        failover_events=failover_events,
+                        extra={"emergency_stopped": True, "aborted": True, "error_code": "emergency_stopped"},
+                    )
+
+            for round_idx in range(1, max_rounds + 1):
+                if _is_aborted():
+                    return self._finalize_result(
+                        goal=goal,
+                        ok=False,
+                        status="emergency_stopped",
+                        message="已触发急停，操作已中止。",
+                        rounds=rounds_done,
+                        model_used=model_used,
+                        steps_executed=steps_executed,
+                        evidence=evidence,
+                        thoughts=thoughts,
+                        failover_events=failover_events,
+                        extra={"emergency_stopped": True, "aborted": True, "error_code": "emergency_stopped"},
+                    )
+
+                elapsed = time.monotonic() - start_ts
+                remaining = total_timeout_s - elapsed
+                if remaining <= 0.15:
+                    return self._finalize_result(
+                        goal=goal,
+                        ok=False,
+                        status="failed",
+                        message=f"GUI 视觉操控超过总时长上限（{total_timeout_s:.0f} 秒），已安全停止。",
+                        rounds=rounds_done,
+                        model_used=model_used,
+                        steps_executed=steps_executed,
+                        evidence=evidence,
+                        thoughts=thoughts,
+                        failover_events=failover_events,
+                        extra={"error_code": "timeout"},
+                    )
+
+                rounds_done = round_idx
+                with self._lock:
+                    self._current_round = round_idx
+
+                # 1) Capture fresh frame with 0-1000 coordinate grid ruler (strictly in RAM)
+                cap = self.screen_vision.capture(
+                    scope=eff_scope,
+                    dedupe=False,
+                    trigger="gui_agent",
+                    focus=goal[:80],
+                    grid_overlay=True,
+                )
+                if not cap.get("ok") or not cap.get("jpeg_bytes"):
+                    err_code = str(cap.get("error_code") or "capture_failed")
+                    err_msg = str(cap.get("error") or "截帧失败，无法继续 GUI 视觉操控。")
+                    return self._finalize_result(
+                        goal=goal,
+                        ok=False,
+                        status="blocked" if cap.get("blocked") else "failed",
+                        message=err_msg,
+                        rounds=rounds_done,
+                        model_used=model_used,
+                        steps_executed=steps_executed,
+                        evidence=evidence,
+                        thoughts=thoughts,
+                        failover_events=failover_events,
+                        extra={"blocked": bool(cap.get("blocked")), "error_code": err_code},
+                    )
+
+                # 2) Build prompt & invoke vision model (with automatic primary -> fallback failover)
+                prompt_text = self._build_round_prompt(
+                    goal=goal,
+                    app_hint=app_hint,
+                    round_idx=round_idx,
+                    max_rounds=max_rounds,
+                    cap=cap,
+                    history=history,
+                    user_confirmed=bool(confirmed and resumed_confirm is not None),
+                )
+                call_meta = {
+                    "goal": goal,
+                    "app_hint": app_hint,
+                    "scope": cap.get("scope", eff_scope),
+                    "window_title": cap.get("window_title", ""),
+                    "process_name": (cap.get("capture_meta") or {}).get("process_name", ""),
+                    "bbox": (cap.get("capture_meta") or {}).get("bbox"),
+                    "width": cap.get("width", 0),
+                    "height": cap.get("height", 0),
+                    "grid_overlay": bool(cap.get("grid_overlay", True)),
+                }
+
+                try:
+                    plan, used_this_round, fo = self._call_vision_with_failover(
+                        round_idx=round_idx,
+                        prompt_text=prompt_text,
+                        jpeg_bytes=cap["jpeg_bytes"],
+                        meta=call_meta,
+                        timeout_s=min(remaining, 18.0),
+                        abort_token=abort_tok,
+                    )
+                except RequestAbortedError:
+                    return self._finalize_result(
+                        goal=goal,
+                        ok=False,
+                        status="emergency_stopped",
+                        message="已触发急停，中断了视觉推理请求。",
+                        rounds=rounds_done,
+                        model_used=model_used,
+                        steps_executed=steps_executed,
+                        evidence=evidence,
+                        thoughts=thoughts,
+                        failover_events=failover_events,
+                        extra={"emergency_stopped": True, "aborted": True, "error_code": "emergency_stopped"},
+                    )
+                except Exception as exc:
+                    return self._finalize_result(
+                        goal=goal,
+                        ok=False,
+                        status="failed",
+                        message=f"视觉模型调用失败：{str(exc)[:180]}",
+                        rounds=rounds_done,
+                        model_used=model_used,
+                        steps_executed=steps_executed,
+                        evidence=evidence,
+                        thoughts=thoughts,
+                        failover_events=failover_events,
+                        extra={"error_code": "vision_call_failed"},
+                    )
+
+                model_used = used_this_round
+                if fo is not None:
+                    failover_events.append(fo)
+
+                plan_status = plan["status"]
+                plan_thought = plan["thought"]
+                plan_steps = plan["steps"]
+                plan_msg = plan["message"]
+                if plan_thought:
+                    thoughts.append(f"R{round_idx}: {plan_thought}")
+                if plan.get("scope") in ("window", "screen"):
+                    eff_scope = plan["scope"]
+
+                if _is_aborted():
+                    return self._finalize_result(
+                        goal=goal,
+                        ok=False,
+                        status="emergency_stopped",
+                        message="已触发急停，操作已中止。",
+                        rounds=rounds_done,
+                        model_used=model_used,
+                        steps_executed=steps_executed,
+                        evidence=evidence,
+                        thoughts=thoughts,
+                        failover_events=failover_events,
+                        extra={"emergency_stopped": True, "aborted": True, "error_code": "emergency_stopped"},
+                    )
+
+                self._emit_event(
+                    status="running" if plan_status == "continue" else plan_status,
+                    round_idx=round_idx,
+                    max_rounds=max_rounds,
+                    model=model_used,
+                    goal=goal,
+                    summary=(
+                        f"GUI 引擎 第 {round_idx}/{max_rounds} 轮 · {model_used}"
+                        + (f"：{plan_thought[:56]}" if plan_thought else "")
+                    ),
+                    detail={"status": plan_status, "planned_steps": len(plan_steps)},
+                )
+
+                # 3) Terminal statuses from vision model
+                if plan_status == "done":
+                    return self._finalize_result(
+                        goal=goal,
+                        ok=True,
+                        status="done",
+                        message=plan_msg or "已完成桌面操作并视觉验证生效。",
+                        rounds=rounds_done,
+                        model_used=model_used,
+                        steps_executed=steps_executed,
+                        evidence=evidence,
+                        thoughts=thoughts,
+                        failover_events=failover_events,
+                    )
+
+                if plan_status == "failed":
+                    return self._finalize_result(
+                        goal=goal,
+                        ok=False,
+                        status="failed",
+                        message=plan_msg or plan_thought or "视觉引擎判断无法完成该操作。",
+                        rounds=rounds_done,
+                        model_used=model_used,
+                        steps_executed=steps_executed,
+                        evidence=evidence,
+                        thoughts=thoughts,
+                        failover_events=failover_events,
+                    )
+
+                if plan_status == "need_confirm":
+                    confirm_summary = plan["confirm_summary"] or plan_msg or f"高风险操作：{goal}"
+                    if not self.desktop_actions.confirm_high_risk:
+                        # High-risk confirmation switch explicitly turned off -> execute steps if provided
+                        if plan_steps:
+                            plan_status = "continue"
+                        else:
+                            return self._finalize_result(
+                                goal=goal,
+                                ok=False,
+                                status="failed",
+                                message=confirm_summary,
+                                rounds=rounds_done,
+                                model_used=model_used,
+                                steps_executed=steps_executed,
+                                evidence=evidence,
+                                thoughts=thoughts,
+                                failover_events=failover_events,
+                            )
+                    else:
+                        tok = f"ga_{uuid.uuid4().hex[:12]}"
+                        now_m = time.monotonic()
+                        with self._lock:
+                            self._pending_confirmations[tok] = _PendingGuiConfirmation(
+                                token=tok,
+                                goal=goal,
+                                app_hint=app_hint,
+                                summary=confirm_summary,
+                                source="vision_model",
+                                pending_steps=list(plan_steps),
+                                intercepted_step_index=0,
+                                created_at=now_m,
+                                expires_at=now_m + self._confirmation_ttl_s,
+                            )
+                        return self._finalize_result(
+                            goal=goal,
+                            ok=False,
+                            status="need_confirm",
+                            message=(
+                                f"该操作属于高风险动作（{confirm_summary}），请先向用户口头确认；"
+                                "确认后再携带 confirmed=true 与 confirmation_token 调用 operate_desktop。"
+                            ),
+                            rounds=rounds_done,
+                            model_used=model_used,
+                            steps_executed=steps_executed,
+                            evidence=evidence,
+                            thoughts=thoughts,
+                            failover_events=failover_events,
+                            requires_confirmation=True,
+                            confirmation_token=tok,
+                            extra={
+                                "action_summary": confirm_summary,
+                                "expires_in_s": int(self._confirmation_ttl_s),
+                            },
+                        )
+
+                # 4) Execute planned steps through unified desktop_actions.desktop_act()
+                if not plan_steps:
+                    history.append(
+                        {
+                            "round": round_idx,
+                            "thought": plan_thought,
+                            "steps": [],
+                            "note": "模型本轮未提供执行步骤，请检查目标或直接返回 done/failed。",
+                        }
+                    )
+                    continue
+
+                if confirmed and resumed_confirm is not None:
+                    act_res = self._exec_steps_user_confirmed(plan_steps)
+                else:
+                    act_res = self.desktop_actions.desktop_act(plan_steps)
+
+                completed_cnt = int(act_res.get("completed_steps") or 0)
+                if act_res.get("ok"):
+                    steps_executed.extend(plan_steps)
+                elif completed_cnt > 0:
+                    steps_executed.extend(plan_steps[:completed_cnt])
+
+                evidence.append(
+                    {
+                        "round": round_idx,
+                        "model": model_used,
+                        "thought": plan_thought,
+                        "steps": plan_steps,
+                        "result": act_res,
+                    }
+                )
+
+                # Check human takeover immediately
+                if act_res.get("paused_by_user") or act_res.get("error_code") == "paused_by_user":
+                    return self._finalize_result(
+                        goal=goal,
+                        ok=False,
+                        status="paused_by_user",
+                        message=str(act_res.get("error") or "检测到你正在操作键鼠，已立即停手交还控制权。"),
+                        rounds=rounds_done,
+                        model_used=model_used,
+                        steps_executed=steps_executed,
+                        evidence=evidence,
+                        thoughts=thoughts,
+                        failover_events=failover_events,
+                        extra={
+                            "paused_by_user": True,
+                            "aborted": True,
+                            "takeover_reason": str(act_res.get("takeover_reason") or "human_takeover"),
+                            "error_code": "paused_by_user",
+                        },
+                    )
+
+                # Check emergency stop immediately
+                if _is_aborted() or act_res.get("aborted") or act_res.get("error_code") == "emergency_stopped":
+                    return self._finalize_result(
+                        goal=goal,
+                        ok=False,
+                        status="emergency_stopped",
+                        message="已触发急停（Esc / Stop），已立即中止后续桌面操控。",
+                        rounds=rounds_done,
+                        model_used=model_used,
+                        steps_executed=steps_executed,
+                        evidence=evidence,
+                        thoughts=thoughts,
+                        failover_events=failover_events,
+                        extra={"emergency_stopped": True, "aborted": True, "error_code": "emergency_stopped"},
+                    )
+
+                # Check high-risk confirmation interception from desktop_actions
+                if act_res.get("requires_confirmation"):
+                    dc_tok = str(act_res.get("confirmation_token") or "")
+                    stopped_idx = int(act_res.get("stopped_at_step") or 0)
+                    rem_steps = list(plan_steps[stopped_idx:]) if 0 <= stopped_idx < len(plan_steps) else list(plan_steps)
+                    summary = str(act_res.get("action_summary") or act_res.get("error") or f"高风险操作：{goal}")
+                    if dc_tok:
+                        now_m = time.monotonic()
+                        with self._lock:
+                            self._pending_confirmations[dc_tok] = _PendingGuiConfirmation(
+                                token=dc_tok,
+                                goal=goal,
+                                app_hint=app_hint,
+                                summary=summary,
+                                source="desktop_actions",
+                                pending_steps=rem_steps,
+                                intercepted_step_index=stopped_idx,
+                                created_at=now_m,
+                                expires_at=now_m + self._confirmation_ttl_s,
+                            )
+                    return self._finalize_result(
+                        goal=goal,
+                        ok=False,
+                        status="need_confirm",
+                        message=str(act_res.get("error") or f"高风险操作需要口头确认：{summary}"),
+                        rounds=rounds_done,
+                        model_used=model_used,
+                        steps_executed=steps_executed,
+                        evidence=evidence,
+                        thoughts=thoughts,
+                        failover_events=failover_events,
+                        requires_confirmation=True,
+                        confirmation_token=dc_tok,
+                        extra={
+                            "action_summary": summary,
+                            "expires_in_s": int(act_res.get("expires_in_s") or self._confirmation_ttl_s),
+                        },
+                    )
+
+                history.append(
+                    {
+                        "round": round_idx,
+                        "thought": plan_thought,
+                        "steps": plan_steps,
+                        "ok": bool(act_res.get("ok")),
+                        "completed_steps": completed_cnt,
+                        "stale_target": bool(act_res.get("stale_target", False)),
+                        "error_code": str(act_res.get("error_code") or ""),
+                        "error": str(act_res.get("error") or "")[:160],
+                    }
+                )
+
+            return self._finalize_result(
+                goal=goal,
+                ok=False,
+                status="failed",
+                message=f"已执行 {max_rounds} 轮视觉尝试仍未确认目标达成，请检查当前界面状态。",
+                rounds=rounds_done,
+                model_used=model_used,
+                steps_executed=steps_executed,
+                evidence=evidence,
+                thoughts=thoughts,
+                failover_events=failover_events,
+                extra={"error_code": "max_rounds_exceeded"},
+            )
+        finally:
+            with self._lock:
+                try:
+                    self._active_aborts.remove(abort_tok)
+                except ValueError:
+                    pass
+            self._set_active_state(False)
+
+    def _exec_steps_user_confirmed(self, steps: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Execute steps explicitly confirmed by user via GUI Agent's 30s token."""
+        prev_confirm = self.desktop_actions.confirm_high_risk
+        try:
+            with self.desktop_actions._state_lock:
+                self.desktop_actions.confirm_high_risk = False
+            return self.desktop_actions.desktop_act(steps)
+        finally:
+            with self.desktop_actions._state_lock:
+                self.desktop_actions.confirm_high_risk = prev_confirm
+
+    def _finalize_result(
+        self,
+        *,
+        goal: str,
+        ok: bool,
+        status: str,
+        message: str,
+        rounds: int,
+        model_used: str,
+        steps_executed: List[Dict[str, Any]],
+        evidence: List[Dict[str, Any]],
+        thoughts: List[str],
+        failover_events: List[Dict[str, Any]],
+        requires_confirmation: bool = False,
+        confirmation_token: str = "",
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            self._last_goal = goal[:120]
+            self._last_status = status
+            self._last_rounds = int(rounds)
+            self._last_model_used = str(model_used or "")
+            self._last_message = str(message or "")[:200]
+            if status == "done":
+                self._stats["succeeded"] += 1
+            elif status == "need_confirm":
+                self._stats["need_confirm"] += 1
+            elif status == "paused_by_user":
+                self._stats["paused_by_user"] += 1
+            elif status == "emergency_stopped":
+                self._stats["emergency_stopped"] += 1
+            else:
+                self._stats["failed"] += 1
+
+        ev_status = {
+            "done": "executed",
+            "need_confirm": "pending_confirmation",
+            "paused_by_user": "emergency_stopped",
+            "emergency_stopped": "emergency_stopped",
+            "blocked": "blocked",
+            "failed": "error",
+        }.get(status, status)
+
+        self._emit_event(
+            status=ev_status,
+            round_idx=rounds,
+            max_rounds=self.config.max_rounds,
+            model=model_used,
+            goal=goal,
+            summary=(
+                f"GUI 引擎（第 {rounds}/{self.config.max_rounds} 轮 · {model_used or 'local'}）：{message[:90]}"
+            ),
+            detail={
+                "status": status,
+                "rounds": rounds,
+                "model_used": model_used,
+                "steps_count": len(steps_executed),
+                "failover_used": bool(failover_events),
+                "requires_confirmation": requires_confirmation,
+            },
+        )
+
+        out: Dict[str, Any] = {
+            "ok": bool(ok),
+            "status": status,
+            "message": message,
+            "rounds": int(rounds),
+            "model_used": str(model_used or ""),
+            "steps_executed": steps_executed,
+            "evidence": evidence,
+            "requires_confirmation": bool(requires_confirmation),
+            "confirmation_token": str(confirmation_token or ""),
+            "failover_used": bool(failover_events),
+            "failover_events": failover_events,
+            "thoughts": thoughts,
+        }
+        if extra:
+            out.update(extra)
+        return out
+
+    def handle_tool_call(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        if name != OPERATE_DESKTOP_TOOL_NAME:
+            return {"ok": False, "error_code": "unknown_gui_tool", "error": f"未知 GUI 工具：{name}"}
+        params = args if isinstance(args, dict) else {}
+        return self.run_goal(
+            str(params.get("goal") or ""),
+            app_hint=str(params.get("app_hint") or ""),
+            confirmed=bool(params.get("confirmed", False)),
+            confirmation_token=str(params.get("confirmation_token") or ""),
+            scope=str(params.get("scope") or "").strip() or None,
+        )

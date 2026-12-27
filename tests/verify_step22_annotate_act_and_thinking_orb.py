@@ -493,8 +493,7 @@ def run_unit_tests() -> None:
     assert len(build_desktop_tool_declarations()) == 10
     live_decls = build_live_tool_declarations()
     live_names = [d["name"] for d in live_decls]
-    assert len(live_names) == 15, live_names
-    assert SCREEN_OVERLAY_TOOL_NAME in live_names and "desktop_act" in live_names, live_names
+    assert len(live_names) == 5 and "operate_desktop" in live_names and "look_at_screen" in live_names, live_names
 
     # 2. Verify Overlay ExStyle bitmask (click-through + no-activate + topmost + toolwindow + layered)
     assert (OVERLAY_REQUIRED_EX_STYLE & WS_EX_LAYERED) == WS_EX_LAYERED
@@ -782,8 +781,8 @@ def run_e2e_and_visual_tests() -> None:
             st0 = _api_get(base_url, "/api/status")
             assert st0["backend_version"] >= 37, st0
             assert st0["three_tier_architecture"]["version"] >= 37
-            assert len(st0["gemini_live"]["tools"]) == 15, st0["gemini_live"]["tools"]
-            assert "desktop_annotate" in st0["gemini_live"]["tools"] and "desktop_act" in st0["gemini_live"]["tools"]
+            assert len(st0["gemini_live"]["tools"]) == 5, st0["gemini_live"]["tools"]
+            assert "operate_desktop" in st0["gemini_live"]["tools"] and "look_at_screen" in st0["gemini_live"]["tools"]
             assert st0["screen_overlay"]["ready"] is True and st0["screen_overlay"]["version"] >= 37
 
             # 2. Headless Edge visual check BEFORE connecting Gemini Live!
@@ -898,9 +897,9 @@ def run_e2e_and_visual_tests() -> None:
             _wait_until(lambda: len(mock_live.setup_messages) >= 1, msg="No setup received")
             setup = mock_live.setup_messages[-1]
             decls = {d["name"] for d in setup["tools"][0]["functionDeclarations"]}
-            assert len(decls) == 15 and "desktop_annotate" in decls and "desktop_act" in decls, decls
+            assert len(decls) == 5 and "operate_desktop" in decls and "look_at_screen" in decls, decls
             sys_prompt = setup["systemInstruction"]["parts"][0]["text"]
-            for kw in ("desktop_act", "desktop_annotate", "stale_target", "paused_by_user"):
+            for kw in ("operate_desktop", "look_at_screen", "paused_by_user", "confirmation_token"):
                 assert kw in sys_prompt, f"Missing '{kw}' in system prompt"
 
             mock_live.send_tool_call("v37_c1", "look_at_screen", {"scope": "window"})

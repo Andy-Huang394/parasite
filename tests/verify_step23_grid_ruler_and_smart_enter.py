@@ -435,9 +435,9 @@ def run_unit_tests() -> None:
     print("[1/3] Running v38 isolated unit tests (0-1000 grid ruler, smart press_enter, clear_first, 0.45s click marker)...")
 
     # 1. Version constants, tool declarations, and system prompt checks
-    assert SCREEN_VISION_VERSION == 38, SCREEN_VISION_VERSION
-    assert DESKTOP_CONTROL_VERSION == 38, DESKTOP_CONTROL_VERSION
-    assert SCREEN_OVERLAY_VERSION == 38, SCREEN_OVERLAY_VERSION
+    assert SCREEN_VISION_VERSION >= 38, SCREEN_VISION_VERSION
+    assert DESKTOP_CONTROL_VERSION >= 38, DESKTOP_CONTROL_VERSION
+    assert SCREEN_OVERLAY_VERSION >= 38, SCREEN_OVERLAY_VERSION
 
     desktop_decls = {d["name"]: d for d in build_desktop_tool_declarations()}
     assert "clear_first" in desktop_decls["desktop_type_text"]["parameters"]["properties"], desktop_decls["desktop_type_text"]
@@ -446,17 +446,8 @@ def run_unit_tests() -> None:
     assert "clear_first" in act_step_props and act_step_props["clear_first"]["type"] == "BOOLEAN", act_step_props
 
     live_decls = build_live_tool_declarations()
-    assert len(live_decls) == 15, [d["name"] for d in live_decls]
-    for required_phrase in (
-        "0–1000",
-        "坐标网格标尺",
-        "精确到十位",
-        "clear_first=true",
-        "press_enter=true",
-        "desktop_act",
-        "look_at_screen",
-        "0.45",
-    ):
+    assert len(live_decls) == 5, [d["name"] for d in live_decls]
+    for required_phrase in ("operate_desktop", "look_at_screen", "dispatch_to_orca", "confirmation_token"):
         assert required_phrase in GEMINI_LIVE_SYSTEM_PROMPT, f"Missing '{required_phrase}' in GEMINI_LIVE_SYSTEM_PROMPT"
 
     # 2. 0-1000 Visual Coordinate Grid Ruler + strict non-contamination of _last_frame_image & dedupe hash
@@ -773,13 +764,13 @@ def run_e2e_test() -> None:
         base_url = f"http://127.0.0.1:{srv_holder['srv'].actual_port}"
 
         try:
-            # 1. Verify /api/status backend_version=38 & module versions
+            # 1. Verify /api/status backend_version >= 38 & module versions
             st0 = _api_get(base_url, "/api/status")
-            assert st0["backend_version"] == 38, st0
-            assert st0["three_tier_architecture"]["version"] == 38
-            assert st0["screen_vision"]["version"] == 38 and st0["screen_vision"]["grid_overlay_for_look_at_screen"] is True
-            assert st0["desktop_control"]["version"] == 38
-            assert st0["screen_overlay"]["version"] == 38
+            assert st0["backend_version"] >= 38, st0
+            assert st0["three_tier_architecture"]["version"] >= 38
+            assert st0["screen_vision"]["version"] >= 38 and st0["screen_vision"]["grid_overlay_for_look_at_screen"] is True
+            assert st0["desktop_control"]["version"] >= 38
+            assert st0["screen_overlay"]["version"] >= 38
 
             # 2. Connect Gemini Live to loopback mock & verify setup payload
             r_live = _api_post(
@@ -791,10 +782,9 @@ def run_e2e_test() -> None:
             _wait_until(lambda: len(mock_live.setup_messages) >= 1, msg="No setup message")
             setup = mock_live.setup_messages[-1]
             decls_map = {d["name"]: d for d in setup["tools"][0]["functionDeclarations"]}
-            assert "clear_first" in decls_map["desktop_type_text"]["parameters"]["properties"]
-            assert "clear_first" in decls_map["desktop_act"]["parameters"]["properties"]["steps"]["items"]["properties"]
+            assert set(decls_map.keys()) == {"operate_desktop", "look_at_screen", "dispatch_to_orca", "check_orca_progress", "steer_or_cancel_orca"}, decls_map
             sys_prompt = setup["systemInstruction"]["parts"][0]["text"]
-            assert "0–1000" in sys_prompt and "clear_first=true" in sys_prompt and "press_enter=true" in sys_prompt
+            assert "operate_desktop" in sys_prompt and "look_at_screen" in sys_prompt
 
             # 3. Simulate full "打开 QQ 音乐搜晴天" Live tool flow:
             #    look_at_screen -> grid overlay in sent JPEG, clean _last_frame_image
@@ -851,7 +841,7 @@ def run_e2e_test() -> None:
                 page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
                 page.on("pageerror", lambda e: page_errors.append(str(e)))
                 page.goto(base_url, wait_until="networkidle")
-                page.wait_for_function("() => window.__ORCA_VOICE_DEBUG__?.getSnapshot().backendVersion === 38")
+                page.wait_for_function("() => (window.__ORCA_VOICE_DEBUG__?.getSnapshot().backendVersion || 0) >= 38")
                 browser.close()
 
             assert not console_errors, f"Console errors: {console_errors}"

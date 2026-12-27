@@ -181,6 +181,10 @@ from screen_overlay import (  # noqa: E402
     SCREEN_OVERLAY_TOOL_NAME,
     ScreenOverlayManager,
 )
+from gui_agent import (  # noqa: E402
+    GuiAgentManager,
+    OPERATE_DESKTOP_TOOL_NAME,
+)
 from urllib.parse import urlsplit  # noqa: E402
 
 # Binary frame header: >IIBB (generation: uint32, seq: uint32, kind: uint8, flags: uint8)
@@ -1315,6 +1319,8 @@ class VoiceCompanionBridge:
         screen_grabber: Optional[Any] = None,
         screen_window_provider: Optional[Any] = None,
         screen_overlay_backend: Optional[Any] = None,
+        gui_vision_caller: Optional[Callable[..., Any]] = None,
+        gui_agent_enable_fast_path: bool = True,
         focus_prefs_path: Optional[Path] = None,
         smart_turn_model_path: Optional[Path] = None,
         skip_smart_turn_warm: bool = False,
@@ -1480,6 +1486,18 @@ class VoiceCompanionBridge:
             ),
             overlay_manager=self.screen_overlay,
             on_act_state_change=self._on_desktop_act_state_change,
+        )
+        self.gui_agent = GuiAgentManager(
+            desktop_actions=self.desktop_actions,
+            screen_vision=self.screen_vision,
+            screen_overlay=self.screen_overlay,
+            config_path=effective_dc_cfg,
+            api_key_resolver=self._resolve_gui_agent_api_key,
+            vision_caller=gui_vision_caller,
+            on_event=self._on_gui_agent_event,
+            on_state_change=self._on_gui_agent_state_change,
+            allow_external=not self.fake_mic,
+            enable_fast_path=gui_agent_enable_fast_path,
         )
         self._watch_lock = threading.RLock()
         self._watch_stop_evt = threading.Event()
@@ -2855,12 +2873,70 @@ class VoiceCompanionBridge:
         if snapshot_out:
             self._emit_turn(gen, result=snapshot_out, route="gemini_live", reason_code="gemini_live")
 
+    def _resolve_gui_agent_api_key(self) -> Tuple[str, str]:
+        key, src = self.voice_engine.gemini_live.resolve_api_key()
+        if key:
+            return key, src
+        try:
+            gem_backend = self.chat_backends.backends.get("gemini_native")
+            if gem_backend is not None and hasattr(gem_backend, "config"):
+                k2, s2 = gem_backend.config.resolve_api_key()
+                if k2:
+                    return k2, s2
+        except Exception:
+            pass
+        for env_name in ("PARASITE_GEMINI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+            val = (os.environ.get(env_name) or "").strip()
+            if val:
+                return val, f"env:{env_name}"
+        return "", "none"
+
+    def _on_gui_agent_event(self, evt: Dict[str, Any]) -> None:
+        if self._shutdown.is_set():
+            return
+        with self.epoch.lock:
+            gen = self.epoch.value
+        snap = self.get_desktop_control_snapshot()
+        self._record_telemetry(
+            "gui_agent_event",
+            gen,
+            status=str(evt.get("status") or ""),
+            round=int(evt.get("round") or 0),
+            model=str(evt.get("model") or ""),
+            summary=str(evt.get("summary") or "")[:160],
+        )
+        self._broadcast_json(
+            {
+                "type": "desktop_action_event",
+                "generation": gen,
+                "event": dict(evt),
+                "desktop_control": snap,
+                "gui_agent": snap.get("gui_agent"),
+                "mono_ms": self._now_ms(),
+            }
+        )
+
+    def _on_gui_agent_state_change(self, active: bool, info: Dict[str, Any]) -> None:
+        if self._shutdown.is_set():
+            return
+        with self.epoch.lock:
+            gen = self.epoch.value
+        self._broadcast_json(
+            {
+                "type": "desktop_act_status",
+                "generation": gen,
+                "active": bool(active),
+                "gui_agent": dict(info or {}),
+                "mono_ms": self._now_ms(),
+            }
+        )
+
     def _on_desktop_action_event(self, evt: Dict[str, Any]) -> None:
         if self._shutdown.is_set():
             return
         with self.epoch.lock:
             gen = self.epoch.value
-        snap = self.desktop_actions.snapshot()
+        snap = self.get_desktop_control_snapshot()
         self._record_telemetry(
             "desktop_action_event",
             gen,
@@ -2923,18 +2999,46 @@ class VoiceCompanionBridge:
         return self.screen_overlay.clear(reason=reason)
 
     def get_desktop_control_snapshot(self) -> Dict[str, Any]:
-        return self.desktop_actions.snapshot()
+        snap = self.desktop_actions.snapshot()
+        ga_snap = self.gui_agent.snapshot()
+        snap["gui_agent"] = ga_snap
+        snap["desktop_act_active"] = bool(snap.get("desktop_act_active") or ga_snap.get("active"))
+        return snap
 
     def set_desktop_control(
         self,
         *,
         desktop_control_enabled: Optional[bool] = None,
         confirm_high_risk: Optional[bool] = None,
+        gui_agent: Optional[Dict[str, Any]] = None,
+        gui_primary_model: Optional[str] = None,
+        gui_fallback_model: Optional[str] = None,
+        gui_max_rounds: Optional[int] = None,
+        gui_timeout_s: Optional[float] = None,
+        gui_thinking_level: Optional[str] = None,
     ) -> Dict[str, Any]:
-        snap = self.desktop_actions.update_settings(
-            desktop_control_enabled=desktop_control_enabled,
-            confirm_high_risk=confirm_high_risk,
-        )
+        if desktop_control_enabled is not None or confirm_high_risk is not None:
+            self.desktop_actions.update_settings(
+                desktop_control_enabled=desktop_control_enabled,
+                confirm_high_risk=confirm_high_risk,
+            )
+            if desktop_control_enabled is False:
+                self.gui_agent.emergency_stop(reason="desktop_control_disabled")
+        ga_dict = gui_agent if isinstance(gui_agent, dict) else {}
+        pm = gui_primary_model if gui_primary_model is not None else ga_dict.get("primary_model")
+        fm = gui_fallback_model if gui_fallback_model is not None else ga_dict.get("fallback_model")
+        mr = gui_max_rounds if gui_max_rounds is not None else ga_dict.get("max_rounds")
+        ts = gui_timeout_s if gui_timeout_s is not None else ga_dict.get("timeout_s")
+        tl = gui_thinking_level if gui_thinking_level is not None else ga_dict.get("thinking_level")
+        if any(v is not None for v in (pm, fm, mr, ts, tl)):
+            self.gui_agent.update_config(
+                primary_model=pm,
+                fallback_model=fm,
+                max_rounds=mr,
+                timeout_s=ts,
+                thinking_level=tl,
+            )
+        snap = self.get_desktop_control_snapshot()
         with self.epoch.lock:
             gen = self.epoch.value
         self._record_telemetry(
@@ -2942,6 +3046,7 @@ class VoiceCompanionBridge:
             gen,
             desktop_control_enabled=snap["desktop_control_enabled"],
             confirm_high_risk=snap["confirm_high_risk"],
+            gui_primary_model=snap["gui_agent"]["primary_model"],
         )
         self._broadcast_json(
             {
@@ -2954,14 +3059,18 @@ class VoiceCompanionBridge:
         return snap
 
     def emergency_stop_desktop(self, reason: str = "manual_emergency_stop") -> Dict[str, Any]:
+        ga_res = self.gui_agent.emergency_stop(reason=reason)
         res = self.desktop_actions.emergency_stop(reason=reason)
+        merged_dc = self.get_desktop_control_snapshot()
+        res["desktop_control"] = merged_dc
+        res["cleared_gui_confirmations"] = int(ga_res.get("cleared_gui_confirmations") or 0)
         with self.epoch.lock:
             gen = self.epoch.value
         self._broadcast_json(
             {
                 "type": "desktop_control_updated",
                 "generation": gen,
-                "desktop_control": res["desktop_control"],
+                "desktop_control": merged_dc,
                 "emergency_stopped": True,
                 "reason": reason,
                 "mono_ms": self._now_ms(),
@@ -3293,8 +3402,53 @@ class VoiceCompanionBridge:
             name=name,
             args_keys=sorted(list(args.keys())),
         )
+        if name == OPERATE_DESKTOP_TOOL_NAME:
+            res = self.gui_agent.handle_tool_call(name, args)
+            self._record_telemetry(
+                "gemini_live_operate_desktop",
+                gen,
+                call_id=call_id,
+                ok=bool(res.get("ok")),
+                status=str(res.get("status") or ""),
+                rounds=int(res.get("rounds") or 0),
+                model_used=str(res.get("model_used") or ""),
+                requires_confirmation=bool(res.get("requires_confirmation")),
+                paused_by_user=bool(res.get("paused_by_user")),
+                failover_used=bool(res.get("failover_used")),
+            )
+            if res.get("requires_confirmation"):
+                self._append_session_log(
+                    "待确认",
+                    f"GUI 操控：{res.get('action_summary') or res.get('message') or '需要用户口头确认'}",
+                    kind="route",
+                    generation=gen,
+                )
+            elif res.get("paused_by_user"):
+                self._append_session_log(
+                    "已停手",
+                    str(res.get("message") or "检测到人类接管，已停手"),
+                    kind="route",
+                    generation=gen,
+                )
+            elif res.get("ok"):
+                self._append_session_log(
+                    "GUI 视觉操控",
+                    f"{res.get('message') or '已完成'}（{res.get('rounds', 0)} 轮 · {res.get('model_used') or 'fast_path'}）",
+                    kind="route",
+                    generation=gen,
+                )
+            else:
+                self._append_session_log(
+                    "GUI 操控未完成",
+                    str(res.get("message") or res.get("error_code") or "未能完成"),
+                    kind="route",
+                    generation=gen,
+                )
+            self._live_client.send_tool_response(call_id, name, res)
+            return
+
         if name == "dispatch_to_orca":
-            task_desc = str(args.get("task_description") or "").strip()
+            task_desc = str(args.get("task_description") or args.get("task") or "").strip()
             sub_intent = str(args.get("sub_intent") or "general").strip()
             if not task_desc:
                 self._live_client.send_tool_response(
@@ -4700,10 +4854,11 @@ class VoiceCompanionBridge:
             )
             return {
                 "type": "init",
-                "backend_version": 38,
+                "backend_version": 39,
                 "voice_engine_mode": self.voice_engine.voice_engine_mode,
                 "gemini_live": self.get_gemini_live_snapshot(),
                 "desktop_control": self.get_desktop_control_snapshot(),
+                "gui_agent": self.gui_agent.snapshot(),
                 "screen_vision": self.get_screen_vision_snapshot(),
                 "screen_overlay": self.get_screen_overlay_snapshot(),
                 "session_resumption": self._live_client.session_resumption_snapshot(),
@@ -4717,7 +4872,7 @@ class VoiceCompanionBridge:
                 "dual_brain": dual_snap,
                 "decision_router": dr_snap,
                 "three_tier_architecture": {
-                    "version": 38,
+                    "version": 39,
                     "ready": True,
                     "decision_router_backend": dr_snap["backend"],
                     "decision_router_labels": dr_snap["labels"],

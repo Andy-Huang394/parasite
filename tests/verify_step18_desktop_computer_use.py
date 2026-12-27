@@ -1054,13 +1054,14 @@ def run_e2e_test() -> None:
             assert dc0["desktop_control_enabled"] is True and dc0["confirm_high_risk"] is True, dc0
             assert set(dc0["tools"]) == set(DESKTOP_TOOL_NAMES) and len(dc0["tools"]) >= 7, dc0
             gl0 = st0["gemini_live"]
-            expected_all = {
+            expected_v39_live = {
+                "operate_desktop",
+                "look_at_screen",
                 "dispatch_to_orca",
                 "check_orca_progress",
                 "steer_or_cancel_orca",
-                SCREEN_VISION_TOOL_NAME,
-            } | set(DESKTOP_TOOL_NAMES)
-            assert expected_all.issubset(set(gl0["tools"])) and len(gl0["tools"]) >= 11, gl0
+            }
+            assert set(gl0["tools"]) == expected_v39_live and len(gl0["tools"]) == 5, gl0
 
             dc_api = _api_get(base_url, "/api/desktop_control")
             assert dc_api["ok"] is True and dc_api["desktop_control_enabled"] is True, dc_api
@@ -1073,22 +1074,22 @@ def run_e2e_test() -> None:
             )
             assert res_live["ok"] is True and res_live["gemini_live"]["connected"] is True, res_live
 
-            # Verify BidiGenerateContent setup payload contains all 11 tools + window action & division-of-labor system prompt
+            # Verify BidiGenerateContent setup payload contains the 5 slim v39 high-level tools + mouth-brain prompt
             _wait_until(lambda: len(mock_live.setup_messages) >= 1, msg="No Gemini Live setup sent")
             setup = mock_live.setup_messages[-1]
             tool_decls = setup["tools"][0]["functionDeclarations"]
             decl_map = {d["name"]: d for d in tool_decls}
-            assert expected_all.issubset(set(decl_map.keys())) and len(decl_map) >= 11, decl_map
+            assert set(decl_map.keys()) == expected_v39_live and len(decl_map) == 5, decl_map
             assert decl_map["dispatch_to_orca"]["behavior"] == "NON_BLOCKING", decl_map["dispatch_to_orca"]
-            wa_enum = decl_map["desktop_window_action"]["parameters"]["properties"]["action"]["enum"]
+            desktop_decls_map = {d["name"]: d for d in build_desktop_tool_declarations()}
+            wa_enum = desktop_decls_map["desktop_window_action"]["parameters"]["properties"]["action"]["enum"]
             assert set(wa_enum) == set(WINDOW_ACTIONS), wa_enum
             sys_prompt = setup["systemInstruction"]["parts"][0]["text"]
             assert (
-                "desktop_open_app" in sys_prompt
-                and "desktop_window_action" in sys_prompt
+                "operate_desktop" in sys_prompt
                 and "confirmation_token" in sys_prompt
                 and "dispatch_to_orca" in sys_prompt
-                and "orca computer" in sys_prompt
+                and "look_at_screen" in sys_prompt
             ), sys_prompt
 
             # 2. Launch Headless Edge Playwright to verify Dark + Light Drawer UI & real-time WS events

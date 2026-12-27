@@ -70,6 +70,8 @@ class CompanionServer:
         screen_grabber: Optional[Any] = None,
         screen_window_provider: Optional[Any] = None,
         screen_overlay_backend: Optional[Any] = None,
+        gui_vision_caller: Optional[Callable[..., Any]] = None,
+        gui_agent_enable_fast_path: bool = True,
         focus_prefs_path: Optional[Path] = None,
         smart_turn_model_path: Optional[Path] = None,
         skip_smart_turn_warm: bool = False,
@@ -127,6 +129,8 @@ class CompanionServer:
             screen_grabber=screen_grabber,
             screen_window_provider=screen_window_provider,
             screen_overlay_backend=screen_overlay_backend,
+            gui_vision_caller=gui_vision_caller,
+            gui_agent_enable_fast_path=gui_agent_enable_fast_path,
             focus_prefs_path=focus_prefs_path,
             smart_turn_model_path=smart_turn_model_path,
             skip_smart_turn_warm=skip_smart_turn_warm,
@@ -698,6 +702,32 @@ class CompanionServer:
                 self.bridge.set_desktop_control,
                 desktop_control_enabled=body.get("desktop_control_enabled"),
                 confirm_high_risk=body.get("confirm_high_risk"),
+                gui_agent=body.get("gui_agent") if isinstance(body.get("gui_agent"), dict) else None,
+                gui_primary_model=(
+                    body.get("gui_primary_model")
+                    if "gui_primary_model" in body
+                    else body.get("primary_model")
+                ),
+                gui_fallback_model=(
+                    body.get("gui_fallback_model")
+                    if "gui_fallback_model" in body
+                    else body.get("fallback_model")
+                ),
+                gui_max_rounds=(
+                    body.get("gui_max_rounds")
+                    if "gui_max_rounds" in body
+                    else body.get("max_rounds")
+                ),
+                gui_timeout_s=(
+                    body.get("gui_timeout_s")
+                    if "gui_timeout_s" in body
+                    else body.get("timeout_s")
+                ),
+                gui_thinking_level=(
+                    body.get("gui_thinking_level")
+                    if "gui_thinking_level" in body
+                    else body.get("thinking_level")
+                ),
             )
             return web.json_response({"ok": True, **snap})
         except ValueError as exc:
@@ -1059,6 +1089,32 @@ class CompanionServer:
                             self.bridge.set_desktop_control,
                             desktop_control_enabled=cmd.get("desktop_control_enabled"),
                             confirm_high_risk=cmd.get("confirm_high_risk"),
+                            gui_agent=cmd.get("gui_agent") if isinstance(cmd.get("gui_agent"), dict) else None,
+                            gui_primary_model=(
+                                cmd.get("gui_primary_model")
+                                if "gui_primary_model" in cmd
+                                else cmd.get("primary_model")
+                            ),
+                            gui_fallback_model=(
+                                cmd.get("gui_fallback_model")
+                                if "gui_fallback_model" in cmd
+                                else cmd.get("fallback_model")
+                            ),
+                            gui_max_rounds=(
+                                cmd.get("gui_max_rounds")
+                                if "gui_max_rounds" in cmd
+                                else cmd.get("max_rounds")
+                            ),
+                            gui_timeout_s=(
+                                cmd.get("gui_timeout_s")
+                                if "gui_timeout_s" in cmd
+                                else cmd.get("timeout_s")
+                            ),
+                            gui_thinking_level=(
+                                cmd.get("gui_thinking_level")
+                                if "gui_thinking_level" in cmd
+                                else cmd.get("thinking_level")
+                            ),
                         )
                     except ValueError as exc:
                         await ws.send_str(

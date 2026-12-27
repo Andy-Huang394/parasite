@@ -56,7 +56,7 @@ from screen_frames import (
 )
 
 
-DESKTOP_CONTROL_VERSION = 38
+DESKTOP_CONTROL_VERSION = 39
 CONFIRMATION_TOKEN_TTL_S = 30.0
 DEFAULT_MAX_CLICK_STEPS = 5
 DEFAULT_MAX_ACT_STEPS = 12
@@ -90,6 +90,8 @@ ACT_SUPPORTED_ACTIONS: Tuple[str, ...] = (
     "open_app",
     "focus_window",
     "window_action",
+    "close_window",
+    "web_search",
     "annotate",
     "wait",
 )
@@ -103,6 +105,7 @@ HIGH_RISK_CLICK_KEYWORDS: Tuple[str, ...] = (
     "转账",
     "汇款",
     "下单",
+    "购买",
     "提交订单",
     "确认支付",
     "立即购买",
@@ -113,9 +116,19 @@ HIGH_RISK_CLICK_KEYWORDS: Tuple[str, ...] = (
     "永久删除",
     "彻底删除",
     "卸载",
-    "清空",
+    "清空回收站",
+    "清空数据",
+    "清空记录",
+    "清空数据库",
+    "清空聊天记录",
+    "清空历史",
+    "清空文件夹",
+    "清空目录",
+    "清空磁盘",
     "格式化",
     "销毁",
+    "对外发送",
+    "群发",
     "确认发送",
     "发送消息",
     "发送邮件",
@@ -134,7 +147,13 @@ HIGH_RISK_CLICK_KEYWORDS: Tuple[str, ...] = (
     "format",
     "wipe",
     "clear all",
+    "empty recycle bin",
+    "empty trash",
+    "clear data",
+    "clear history",
     "confirm send",
+    "send externally",
+    "broadcast",
 )
 
 # Outbound messaging / mail / payment sensitive processes for smart press_enter=True risk grading.
@@ -2903,15 +2922,21 @@ class DesktopActionManager:
     def _save(self) -> None:
         if self.config_path is None:
             return
-        payload = {
-            "desktop_control_enabled": bool(self.desktop_control_enabled),
-            "confirm_high_risk": bool(self.confirm_high_risk),
-            "version": DESKTOP_CONTROL_VERSION,
-        }
+        existing: Dict[str, Any] = {}
+        if self.config_path.is_file():
+            try:
+                parsed = json.loads(self.config_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    existing = dict(parsed)
+            except (OSError, ValueError):
+                existing = {}
+        existing["desktop_control_enabled"] = bool(self.desktop_control_enabled)
+        existing["confirm_high_risk"] = bool(self.confirm_high_risk)
+        existing["version"] = DESKTOP_CONTROL_VERSION
         try:
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.config_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             tmp.replace(self.config_path)
         except OSError:
             pass
@@ -5071,6 +5096,19 @@ class DesktopActionManager:
                             or ""
                         )
                         step_res = self.desktop_window_action(wa_op, str(raw_step.get("query") or ""))
+                        had_visual_action = True
+                    elif act == "close_window":
+                        step_res = self.desktop_close_window(
+                            str(raw_step.get("query") or ""),
+                            confirmed=bool(raw_step.get("confirmed", False)),
+                            confirmation_token=str(raw_step.get("confirmation_token") or ""),
+                        )
+                        had_visual_action = True
+                    elif act == "web_search":
+                        step_res = self.desktop_web_search(
+                            str(raw_step.get("query") or ""),
+                            str(raw_step.get("engine") or "google"),
+                        )
                         had_visual_action = True
                     elif act == "annotate":
                         if self._overlay_manager is None:

@@ -1809,6 +1809,9 @@ html[data-state="error"] .dock-ptt-btn {
   color: var(--sub);
   line-height: 1.38;
 }
+.dc-gui-model-field {
+  margin-bottom: 0;
+}
 .dc-actions-row {
   display: flex;
   align-items: center;
@@ -1861,11 +1864,22 @@ html[data-state="error"] .dock-ptt-btn {
   color: #a7f3d0;
 }
 .dc-status-bar[data-status="executed"] .dc-status-dot { background: #34d399; }
+.dc-status-bar[data-status="running"] {
+  border-color: rgba(96, 158, 255, 0.4);
+  background: rgba(96, 158, 255, 0.09);
+  color: #bfdbfe;
+}
+.dc-status-bar[data-status="running"] .dc-status-dot {
+  background: #609eff;
+  animation: visionPulse 1.3s ease-in-out infinite;
+}
+.dc-status-bar[data-status="failover"],
 .dc-status-bar[data-status="pending_confirmation"] {
   border-color: rgba(245, 158, 11, 0.42);
   background: rgba(245, 158, 11, 0.09);
   color: #fde68a;
 }
+.dc-status-bar[data-status="failover"] .dc-status-dot,
 .dc-status-bar[data-status="pending_confirmation"] .dc-status-dot { background: #f59e0b; }
 .dc-status-bar[data-status="blocked"],
 .dc-status-bar[data-status="emergency_stopped"],
@@ -3004,6 +3018,12 @@ html[data-theme="light"] .dc-status-bar[data-status="executed"] {
   background: rgba(16, 185, 129, 0.09);
   color: #065f46;
 }
+html[data-theme="light"] .dc-status-bar[data-status="running"] {
+  border-color: rgba(37, 99, 235, 0.34);
+  background: rgba(59, 130, 246, 0.10);
+  color: #1e40af;
+}
+html[data-theme="light"] .dc-status-bar[data-status="failover"],
 html[data-theme="light"] .dc-status-bar[data-status="pending_confirmation"] {
   border-color: rgba(217, 119, 6, 0.36);
   background: rgba(245, 158, 11, 0.11);

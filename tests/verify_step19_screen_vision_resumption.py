@@ -704,13 +704,13 @@ def run_e2e_test() -> None:
             sr0 = st0["session_resumption"]
             assert sr0["enabled"] is True and sr0["context_window_compression"]["enabled"] is True, sr0
 
-            expected_all_10 = {"dispatch_to_orca", "check_orca_progress", "steer_or_cancel_orca", SCREEN_VISION_TOOL_NAME} | set(DESKTOP_TOOL_NAMES)
-            assert expected_all_10.issubset(set(st0["gemini_live"]["tools"])), st0["gemini_live"]["tools"]
+            expected_v39_live = {"operate_desktop", "dispatch_to_orca", "check_orca_progress", "steer_or_cancel_orca", SCREEN_VISION_TOOL_NAME}
+            assert set(st0["gemini_live"]["tools"]) == expected_v39_live, st0["gemini_live"]["tools"]
 
             sv_api = _api_get(base_url, "/api/screen_vision")
             assert sv_api["ok"] is True and sv_api["screen_vision_enabled"] is True
 
-            # 2. Connect Gemini Live -> inspect setup payload (contextWindowCompression + sessionResumption + 10 tools + prompt)
+            # 2. Connect Gemini Live -> inspect setup payload (contextWindowCompression + sessionResumption + 5 slim v39 tools + prompt)
             res_live = _api_post(
                 base_url,
                 "/api/voice_engine",
@@ -723,7 +723,7 @@ def run_e2e_test() -> None:
             assert cwc.get("triggerTokens", 0) >= 8000 and (cwc.get("slidingWindow") or {}).get("targetTokens", 0) >= 4000, setup0
             assert "sessionResumption" in setup0 and isinstance(setup0["sessionResumption"], dict), setup0
             decl_names = {d["name"] for d in setup0["tools"][0]["functionDeclarations"]}
-            assert expected_all_10.issubset(decl_names), decl_names
+            assert decl_names == expected_v39_live, decl_names
             sys_prompt = setup0["systemInstruction"]["parts"][0]["text"]
             assert "look_at_screen" in sys_prompt and "严禁调用" in sys_prompt and "不要瞎猜" not in sys_prompt or "严禁瞎猜" in sys_prompt, sys_prompt
 

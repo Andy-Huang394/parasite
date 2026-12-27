@@ -349,6 +349,7 @@ const els = {
   desktopControlBadge: document.getElementById('desktop-control-badge'),
   drwChkDesktopControl: document.getElementById('drw-chk-desktop-control'),
   drwChkDesktopConfirmHighRisk: document.getElementById('drw-chk-desktop-confirm-high-risk'),
+  drwSelGuiModel: document.getElementById('drw-sel-gui-model'),
   drwBtnDesktopEmergencyStop: document.getElementById('drw-btn-desktop-emergency-stop'),
   desktopActionStatusBar: document.getElementById('desktop-action-status-bar'),
   desktopActionStatusText: document.getElementById('desktop-action-status-text'),
@@ -2682,6 +2683,21 @@ function connectWs() {
 
     if (msg.type === 'desktop_act_status') {
       sphere.setDesktopActActive?.(Boolean(msg.active));
+      if (msg.gui_agent && typeof msg.gui_agent === 'object' && desktopControlState) {
+        desktopControlState = {
+          ...desktopControlState,
+          desktop_act_active: Boolean(msg.active),
+          gui_agent: {
+            ...(desktopControlState.gui_agent || {}),
+            active: Boolean(msg.active),
+            current_round: Number(msg.gui_agent.round || 0),
+            max_rounds: Number(msg.gui_agent.max_rounds || desktopControlState.gui_agent?.max_rounds || 6),
+            current_model: msg.gui_agent.model || desktopControlState.gui_agent?.primary_model || '',
+            current_goal: msg.gui_agent.goal || '',
+          },
+        };
+        syncDesktopControlUi(desktopControlState);
+      }
       notifyHostOrbActivity();
       return;
     }
@@ -3935,14 +3951,18 @@ els.drwBtnRefreshLiveModels?.addEventListener('click', async () => {
   }
 });
 
-// ── Desktop Computer Use Fast-Hand Card (v32) ──
+// ── Desktop Computer Use & GUI Agent Card (v39) ──
 function syncDesktopControlUi(dcState, explicitEvent = null) {
   if (!dcState || typeof dcState !== 'object') return;
   desktopControlState = dcState;
   const enabled = Boolean(dcState.desktop_control_enabled);
   const confirmHigh = Boolean(dcState.confirm_high_risk);
-  const pendingCount = Number(dcState.pending_confirmation_count || 0);
+  const ga = dcState.gui_agent && typeof dcState.gui_agent === 'object' ? dcState.gui_agent : null;
+  const pendingCount = Number(dcState.pending_confirmation_count || 0) + Number(ga?.pending_confirmation_count || 0);
   const abortFlag = Boolean(dcState.abort_flag);
+  const guiActive = Boolean(ga?.active);
+  const primaryModel = (ga?.primary_model || 'gemini-3-flash-preview').trim();
+  const fallbackModel = (ga?.fallback_model || 'gemini-3.5-flash-lite').trim();
 
   if (els.desktopControlCard) {
     els.desktopControlCard.dataset.enabled = String(enabled);
@@ -3954,9 +3974,24 @@ function syncDesktopControlUi(dcState, explicitEvent = null) {
     els.drwChkDesktopConfirmHighRisk.checked = confirmHigh;
     els.drwChkDesktopConfirmHighRisk.disabled = !enabled;
   }
+  if (els.drwSelGuiModel) {
+    const hasOpt = Array.from(els.drwSelGuiModel.options).some((o) => o.value === primaryModel);
+    if (!hasOpt && primaryModel) {
+      const opt = document.createElement('option');
+      opt.value = primaryModel;
+      opt.textContent = primaryModel;
+      els.drwSelGuiModel.appendChild(opt);
+    }
+    if (primaryModel) {
+      els.drwSelGuiModel.value = primaryModel;
+    }
+    els.drwSelGuiModel.disabled = !enabled;
+  }
   if (els.desktopControlBadge) {
     if (!enabled) {
       els.desktopControlBadge.textContent = '已关闭 · 全拦截';
+    } else if (guiActive) {
+      els.desktopControlBadge.textContent = `GUI 执行中 (R${ga.current_round || 1}/${ga.max_rounds || 6})`;
     } else if (pendingCount > 0) {
       els.desktopControlBadge.textContent = `待口头确认 (${pendingCount})`;
     } else if (abortFlag) {
@@ -3965,21 +4000,33 @@ function syncDesktopControlUi(dcState, explicitEvent = null) {
       els.desktopControlBadge.textContent = confirmHigh ? '已启用 · 护栏开启' : '已启用 · 免确认';
     }
   }
-  const latest = explicitEvent || dcState.last_event || null;
+  const latest = explicitEvent || ga?.last_event || dcState.last_event || null;
   if (els.desktopActionStatusBar && els.desktopActionStatusText) {
     if (!enabled) {
       els.desktopActionStatusBar.dataset.status = 'blocked';
       els.desktopActionStatusText.textContent = latest?.summary
         ? `总开关已关闭 · ${latest.summary}`
-        : '总开关已关闭：已拦截全部 7 项桌面快手工具';
+        : '总开关已关闭：已拦截全部桌面与 GUI 视觉操控';
+    } else if (guiActive) {
+      els.desktopActionStatusBar.dataset.status = 'running';
+      const curRound = Number(ga.current_round || 1);
+      const maxRounds = Number(ga.max_rounds || 6);
+      const curModel = ga.current_model || primaryModel;
+      els.desktopActionStatusText.textContent = latest?.summary
+        ? latest.summary
+        : `GUI 引擎 第 ${curRound}/${maxRounds} 轮 · ${curModel}`;
     } else if (latest && latest.summary) {
       els.desktopActionStatusBar.dataset.status = latest.status || 'idle';
-      els.desktopActionStatusText.textContent = latest.summary;
+      const hasMeta = latest.model && !latest.summary.includes(latest.model);
+      const roundTag = latest.round ? `第 ${latest.round}/${latest.max_rounds || ga?.max_rounds || 6} 轮 · ` : '';
+      els.desktopActionStatusText.textContent = hasMeta
+        ? `${roundTag}${latest.model} · ${latest.summary}`
+        : latest.summary;
     } else {
       els.desktopActionStatusBar.dataset.status = 'idle';
       els.desktopActionStatusText.textContent = confirmHigh
-        ? '就绪：7 项快手工具待命（三级安全护栏已开启）'
-        : '就绪：7 项快手工具待命（高风险二次确认已关闭）';
+        ? `就绪：GUI 视觉引擎待命（${primaryModel} · 自动兜底 ${fallbackModel}）`
+        : `就绪：GUI 视觉引擎待命（${primaryModel} · 免确认模式）`;
     }
   }
 }
@@ -4011,6 +4058,10 @@ els.drwChkDesktopControl?.addEventListener('change', () => {
 
 els.drwChkDesktopConfirmHighRisk?.addEventListener('change', () => {
   applyDesktopControlUpdate({ confirm_high_risk: Boolean(els.drwChkDesktopConfirmHighRisk.checked) });
+});
+
+els.drwSelGuiModel?.addEventListener('change', () => {
+  applyDesktopControlUpdate({ gui_primary_model: String(els.drwSelGuiModel.value || '').trim() });
 });
 
 els.drwBtnDesktopEmergencyStop?.addEventListener('click', () => {

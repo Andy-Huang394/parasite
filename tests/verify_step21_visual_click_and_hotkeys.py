@@ -487,7 +487,13 @@ def run_unit_tests() -> None:
     assert len(decls) >= 9
     assert "desktop_click" in DESKTOP_TOOL_NAMES and "desktop_hotkey" in DESKTOP_TOOL_NAMES
     live_decls = build_live_tool_declarations()
-    assert len(live_decls) >= 13, [d["name"] for d in live_decls]
+    assert [d["name"] for d in live_decls] == [
+        "operate_desktop",
+        "look_at_screen",
+        "dispatch_to_orca",
+        "check_orca_progress",
+        "steer_or_cancel_orca",
+    ], [d["name"] for d in live_decls]
 
     # ── 2. Pure normalized -> physical coordinate mapping (High-DPI & multi-monitor) ──
     # 150% DPI window bbox: 2400x1500 physical pixels at (300, 150)
@@ -643,7 +649,7 @@ def run_unit_tests() -> None:
 
         # ── 8. High-risk click secondary confirmation (flag + keywords) ────────
         dc_mgr.reset_turn_click_budget()
-        for kw_reason in ("点击付款按钮", "确认支付 99 元", "点击转账", "点击永久删除文件", "点击卸载程序", "清空列表", "确认发送消息", "提交订单"):
+        for kw_reason in ("点击付款按钮", "确认支付 99 元", "点击转账", "点击永久删除文件", "点击卸载程序", "清空回收站", "确认发送消息", "提交订单"):
             hr, trig = detect_high_risk_click(kw_reason, high_risk=False)
             assert hr is True and trig, f"Failed to detect high-risk click: {kw_reason}"
 
@@ -866,9 +872,9 @@ def run_e2e_tests() -> None:
             assert len(dc0["tools"]) >= 9 and "desktop_click" in dc0["tools"] and "desktop_hotkey" in dc0["tools"], dc0
             assert dc0["max_click_steps"] == 5 and dc0["turn_click_count"] == 0, dc0
             gl0 = st0["gemini_live"]
-            assert len(gl0["tools"]) >= 13, gl0["tools"]
+            assert len(gl0["tools"]) == 5 and "operate_desktop" in gl0["tools"], gl0["tools"]
 
-            # 2. Connect Gemini Live to loopback mock & verify setup payload (13 tools + 3-tier prompt)
+            # 2. Connect Gemini Live to loopback mock & verify setup payload (5 slim v39 tools)
             res_live = _api_post(
                 base_url,
                 "/api/voice_engine",
@@ -879,15 +885,12 @@ def run_e2e_tests() -> None:
             setup = mock_live.setup_messages[-1]
             decls = setup["tools"][0]["functionDeclarations"]
             decl_names = {d["name"] for d in decls}
-            assert len(decl_names) >= 13 and "desktop_click" in decl_names and "desktop_hotkey" in decl_names, decl_names
+            assert decl_names == {"operate_desktop", "look_at_screen", "dispatch_to_orca", "check_orca_progress", "steer_or_cancel_orca"}, decl_names
             sys_prompt = setup["systemInstruction"]["parts"][0]["text"]
             for required_kw in (
-                "desktop_hotkey",
-                "media_play_pause",
-                "desktop_click",
+                "operate_desktop",
                 "look_at_screen",
                 "dispatch_to_orca",
-                "high_risk=true",
                 "confirmation_token",
             ):
                 assert required_kw in sys_prompt, f"Missing '{required_kw}' in system prompt"
