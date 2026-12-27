@@ -57,7 +57,12 @@
 
 ## 核心亮点
 
-- **并列双语音引擎一键切换（本地双脑模式 ↔ Gemini Live 全双工）**：默认使用**本地双脑模式**（CPU ASR + Breeze TTS + 三层双脑），可在设置抽屉第 2 页顶部液态墨滴滑块一键切换为 **Gemini Live 全双工**（基于 `aiohttp` WebSocket 直连 `BidiGenerateContent`）：16kHz PCM ~100ms 块实时直推、24kHz PCM 零转码直通播放与电平驱动（不占 Breeze 显存、不占本地 ASR CPU）、实时双语字幕与毫秒级打断清空，并原生集成 **11 项原生工具（按需看屏 `look_at_screen` + 7 项桌面快手工具 + 3 项后台 Orca 慢脑工具）**。
+- **并列双语音引擎一键切换（本地双脑模式 ↔ Gemini Live 全双工）**：默认使用**本地双脑模式**（CPU ASR + Breeze TTS + 三层双脑），可在设置抽屉第 2 页顶部液态墨滴滑块一键切换为 **Gemini Live 全双工**（基于 `aiohttp` WebSocket 直连 `BidiGenerateContent`）：16kHz PCM ~100ms 块实时直推、24kHz PCM 零转码直通播放与电平驱动（不占 Breeze 显存、不占本地 ASR CPU）、实时双语字幕与毫秒级打断清空，并原生集成 **13 项原生工具（按需看屏 `look_at_screen` + 9 项桌面快手工具 + 3 项后台 Orca 慢脑工具）**。
+- **v36 视觉归一化坐标鼠标点击（`desktop_click`）与安全快捷键/媒体键（`desktop_hotkey`）闭环**：
+  - **高 DPI 零偏移视觉点击（`desktop_click`）**：`screen_frames.py` 在每次成功截帧时记录内存元数据 `get_last_capture_meta()`（`scope`、物理像素 `bbox`、`window_title`、`hwnd`、`timestamp`），将模型给出的 `0–1000` 归一化坐标无损映射回 DWM 物理屏幕像素（彻底消除 125%/150% DPI 缩放偏差），通过纯 `ctypes` `SetCursorPos + SendInput` 支持左键/双击/右键点击；打通「打开 QQ 音乐 → `look_at_screen` 看图定位搜索框 → `desktop_click` 点击搜索栏 → `desktop_type_text` 搜歌 → `look_at_screen` 确认结果 → `desktop_click` 点播放」的 1–4 步视觉点击闭环。
+  - **四重点击安全护栏**：① 严禁点击落入 `parasite` 自身窗口或敏感隐私黑名单窗口（密码管理器/无痕窗口）；② 单轮语音会话内连续自动点击超过 5 步（`max_click_steps=5`，新一轮用户发言自动调用 `reset_turn_click_budget()` 重置）立即熔断拦截并要求用户确认；③ `high_risk=true` 或 `reason` 命中高风险关键词（付款/支付/转账/删除/卸载/清空/确认发送/提交订单等）强制走 30 秒一次性 `confirmation_token` 口头二次确认；④ 全程受总开关与 `emergency_stop()` 急停约束。
+  - **零视觉延迟媒体键与安全快捷键（`desktop_hotkey`）**：白名单放行媒体/音量键（`media_play_pause` / `media_next` / `media_prev` / `volume_up` / `volume_down` / `volume_mute`，对应 `VK_MEDIA_*` / `VK_VOLUME_*`）与常用导航/搜索键（`ctrl+f` / `ctrl+l` / `ctrl+a` / `ctrl+c` / `ctrl+v` / `ctrl+z` / `enter` / `esc` / `tab` / `space` / `backspace` / 方向键 / `pageup` / `pagedown`），显式拦截 `alt+f4` / `win+r` / `win+l` / `ctrl+alt+del` / `ctrl+shift+esc` / `shift+delete` 等危险系统组合键。
+  - **三层协作分工**：切歌/暂停/调音量优先 `desktop_hotkey`（零视觉延迟）→ 1–4 步明确界面点击走 `look_at_screen` + `desktop_click` 视觉闭环 → 5 步以上超长流程、密集表格或跨软件复杂搬运统一调用 `dispatch_to_orca` 交由后台 `bot:parasite` 慢脑处理。
 - **v35 圆脸小人持续盯屏戴/摘眼镜弹簧动效与悬浮球右键快捷项**：
   - **极简圆角细框眼镜与物理弹簧**：为圆脸小人（同时适配 1180×720 / 460×720 主舞台与 62px 纯圆透明悬浮球，明暗双主题自动反色——暗色白脸配纯黑镜框、浅色黑脸配纯白镜框）打造极简圆角细框、精致鼻梁桥、淡色半透明镜片与 45° 反光斜线；开启持续盯屏时眼镜从上方带弹性微过冲滑落并触发轻眨对焦与克制反光微扫，关闭或 Live 断开/切回本地时轻盈上抬淡出摘下；单次按需看屏（`look_at_screen` 或手动抓帧）触发约 1.3 秒的「戴一下看一眼再摘下」反馈；断联敲晕态自动歪斜淡出不遮挡晕眼表情。
   - **悬浮球右键快捷盯屏菜单**：62px 悬浮球右键菜单新增动态切换的「开启持续盯屏（戴上眼镜）/ 关闭持续盯屏（摘下眼镜）」与「看一眼屏幕（1 帧）」快捷项，全程与 `/api/status`、`/api/screen_vision` 及 `screen_vision_event` 实时同步。
@@ -231,9 +236,9 @@ orca-voice-companion-ui/
 ├── decision_router.py            # Tier 1 独立决策路由（rules / ollama / jev_compat）
 ├── dual_brain.py                 # Tier 2 快脑主备自动故障转移与 SharedContextLedger
 ├── chat_backends.py              # Gemini Native / OpenAI Compat / Ollama 流式客户端 + Keep-Alive
-├── gemini_live_client.py         # Gemini Live (BidiGenerateContent) 全双工 WebSocket 客户端、11 原生工具与长会话续命
-├── screen_frames.py              # v33 屏幕视觉内存截帧（ctypes Win32 高 DPI Z-order 自跳过、敏感黑名单与 64x36 去重）
-├── desktop_actions.py            # v34 桌面快手操控（Computer Use · 7 项标准库工具 + 通用窗口布局操控 + 三级安全护栏 + 急停）
+├── gemini_live_client.py         # Gemini Live (BidiGenerateContent) 全双工 WebSocket 客户端、13 原生工具与长会话续命
+├── screen_frames.py              # v36 屏幕视觉内存截帧（ctypes Win32 高 DPI 物理 bbox 元数据、Z-order 自跳过、敏感黑名单与 64x36 去重）
+├── desktop_actions.py            # v36 桌面快手操控（Computer Use · 9 项标准库工具：视觉点击/媒体快捷键/窗口布局 + 三级安全护栏 + 5 步熔断 + 急停）
 ├── orca_targets.py               # Orca Bot / Session 只读发现与切窗聚焦计划
 ├── agent_command_policy.py       # 高危命令拦截、交付物识别与口语化清洗提炼
 ├── progress_observer.py          # 后台任务里程碑进度观察器
@@ -251,7 +256,7 @@ orca-voice-companion-ui/
 ├── web/                          # 前端静态资源（index.html / styles.css / app.js / sphere.js / audio-player.js / window-shell.js / assets/）
 ├── scripts/
 │   └── download_models.py        # 本地 CPU 语音模型一键下载脚本（支持 --hf-mirror）
-├── tests/                        # 24 套隔离自动化回归测试（0 WinMM / 0 真实外发 / 0 真实截屏与桌面操控 / 0 控制台报错）
+├── tests/                        # 25 套隔离自动化回归测试（0 WinMM / 0 真实外发 / 0 真实截屏与桌面操控 / 0 控制台报错）
 ├── docs/images/                  # 脱敏界面预览图
 ├── presets.example.json          # 脱敏通用音色预设模板
 ├── requirements.txt              # Python 运行依赖
@@ -262,7 +267,7 @@ orca-voice-companion-ui/
 
 ## 自动化回归测试
 
-全部 24 套隔离回归脚本位于 [`tests/`](tests/) 目录，全程使用内存假麦桩（`--fake-mic`）、Mock 抓帧器、Mock 桌面执行器与本地模拟服务（`--offline-breeze`），保证 **0 WinMM 硬件调用、0 真实截屏与桌面操控、0 真实外部发送、0 控制台错误、0 污染本机配置**：
+全部 25 套隔离回归脚本位于 [`tests/`](tests/) 目录，全程使用内存假麦桩（`--fake-mic`）、Mock 抓帧器、Mock 桌面执行器与本地模拟服务（`--offline-breeze`），保证 **0 WinMM 硬件调用、0 真实截屏与桌面操控、0 真实外部发送、0 控制台错误、0 污染本机配置**：
 
 ```powershell
 # 运行单个端到端验收示例（需安装 playwright 与 Microsoft Edge）
@@ -271,6 +276,7 @@ python -B tests/verify_step17_gemini_live_duplex.py
 python -B tests/verify_step18_desktop_computer_use.py
 python -B tests/verify_step19_screen_vision_resumption.py
 python -B tests/verify_step20_glasses_watch_ux.py
+python -B tests/verify_step21_visual_click_and_hotkeys.py
 ```
 
 ---

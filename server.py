@@ -668,6 +668,10 @@ class CompanionServer:
                 await asyncio.to_thread(self.bridge.desktop_actions.clear_emergency_stop)
                 snap = self.bridge.get_desktop_control_snapshot()
                 return web.json_response({"ok": True, **snap})
+            if action == "reset_click_budget":
+                prev = await asyncio.to_thread(self.bridge.desktop_actions.reset_turn_click_budget, "manual_api")
+                snap = self.bridge.get_desktop_control_snapshot()
+                return web.json_response({"ok": True, "previous_click_count": prev, **snap})
             snap = await asyncio.to_thread(
                 self.bridge.set_desktop_control,
                 desktop_control_enabled=body.get("desktop_control_enabled"),

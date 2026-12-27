@@ -568,11 +568,11 @@ def run_unit_tests() -> None:
             self_pid=99991,
         )
 
-        # Verify declarations & default config (7 desktop tools in v34)
+        # Verify declarations & default config (7+ desktop tools since v34)
         decls = build_desktop_tool_declarations()
         assert [d["name"] for d in decls] == list(DESKTOP_TOOL_NAMES), decls
-        assert len(decls) == 7
-        assert DESKTOP_CONTROL_VERSION == 34
+        assert len(decls) >= 7
+        assert DESKTOP_CONTROL_VERSION >= 34
         assert mgr.desktop_control_enabled is True
         assert mgr.confirm_high_risk is True
         for expected_alias in (
@@ -1039,17 +1039,17 @@ def run_e2e_test() -> None:
             assert st0["backend_version"] >= 34, st0
             assert st0["three_tier_architecture"]["version"] >= 34, st0["three_tier_architecture"]
             dc0 = st0["desktop_control"]
-            assert dc0["ready"] is True and dc0["version"] == 34, dc0
+            assert dc0["ready"] is True and dc0["version"] >= 34, dc0
             assert dc0["desktop_control_enabled"] is True and dc0["confirm_high_risk"] is True, dc0
-            assert set(dc0["tools"]) == set(DESKTOP_TOOL_NAMES) and len(dc0["tools"]) == 7, dc0
+            assert set(dc0["tools"]) == set(DESKTOP_TOOL_NAMES) and len(dc0["tools"]) >= 7, dc0
             gl0 = st0["gemini_live"]
-            expected_all_11 = {
+            expected_all = {
                 "dispatch_to_orca",
                 "check_orca_progress",
                 "steer_or_cancel_orca",
                 SCREEN_VISION_TOOL_NAME,
             } | set(DESKTOP_TOOL_NAMES)
-            assert set(gl0["tools"]) == expected_all_11 and len(gl0["tools"]) == 11, gl0
+            assert set(gl0["tools"]) == expected_all and len(gl0["tools"]) >= 11, gl0
 
             dc_api = _api_get(base_url, "/api/desktop_control")
             assert dc_api["ok"] is True and dc_api["desktop_control_enabled"] is True, dc_api
@@ -1067,7 +1067,7 @@ def run_e2e_test() -> None:
             setup = mock_live.setup_messages[-1]
             tool_decls = setup["tools"][0]["functionDeclarations"]
             decl_map = {d["name"]: d for d in tool_decls}
-            assert set(decl_map.keys()) == expected_all_11 and len(decl_map) == 11, decl_map
+            assert set(decl_map.keys()) == expected_all and len(decl_map) >= 11, decl_map
             assert decl_map["dispatch_to_orca"]["behavior"] == "NON_BLOCKING", decl_map["dispatch_to_orca"]
             wa_enum = decl_map["desktop_window_action"]["parameters"]["properties"]["action"]["enum"]
             assert set(wa_enum) == set(WINDOW_ACTIONS), wa_enum

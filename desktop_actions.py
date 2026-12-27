@@ -26,6 +26,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, field
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -43,9 +44,22 @@ try:
 except ImportError:  # pragma: no cover - Windows stdlib
     winreg = None
 
+from screen_frames import (
+    DEFAULT_SENSITIVE_KEYWORDS,
+    _win32_inspect_hwnd,
+    ensure_dpi_awareness,
+    enumerate_windows_z_order_win32,
+    get_last_capture_meta as get_standalone_last_capture_meta,
+    get_virtual_screen_rect_win32,
+    match_sensitive_window,
+    select_target_business_window,
+)
 
-DESKTOP_CONTROL_VERSION = 34
+
+DESKTOP_CONTROL_VERSION = 36
 CONFIRMATION_TOKEN_TTL_S = 30.0
+DEFAULT_MAX_CLICK_STEPS = 5
+DEFAULT_CAPTURE_META_MAX_AGE_S = 30.0
 MAX_AUDIT_LOG = 30
 MAX_LIST_WINDOWS = 40
 MAX_TYPE_TEXT_CHARS = 4000
@@ -58,7 +72,152 @@ DESKTOP_TOOL_NAMES: Tuple[str, ...] = (
     "desktop_web_search",
     "desktop_type_text",
     "desktop_close_window",
+    "desktop_click",
+    "desktop_hotkey",
 )
+
+CLICK_SCOPES: Tuple[str, ...] = ("window", "screen")
+CLICK_BUTTONS: Tuple[str, ...] = ("left", "double", "right")
+
+HIGH_RISK_CLICK_KEYWORDS: Tuple[str, ...] = (
+    "付款",
+    "支付",
+    "转账",
+    "汇款",
+    "下单",
+    "提交订单",
+    "确认支付",
+    "立即购买",
+    "结算",
+    "充值",
+    "删除",
+    "删掉",
+    "永久删除",
+    "彻底删除",
+    "卸载",
+    "清空",
+    "格式化",
+    "销毁",
+    "确认发送",
+    "发送消息",
+    "发送邮件",
+    "同意授权",
+    "允许访问",
+    "pay",
+    "payment",
+    "checkout",
+    "transfer",
+    "purchase",
+    "buy now",
+    "place order",
+    "delete",
+    "uninstall",
+    "erase",
+    "format",
+    "wipe",
+    "clear all",
+    "confirm send",
+)
+
+# Whitelisted safe single keys & key combos -> (Win32 VK sequence, category, extended_main_key)
+SAFE_HOTKEY_SPECS: Dict[str, Tuple[Tuple[int, ...], str, bool]] = {
+    # Media & volume keys (zero visual latency)
+    "media_play_pause": ((0xB3,), "media", True),
+    "media_next": ((0xB0,), "media", True),
+    "media_prev": ((0xB1,), "media", True),
+    "volume_up": ((0xAF,), "media", True),
+    "volume_down": ((0xAE,), "media", True),
+    "volume_mute": ((0xAD,), "media", True),
+    # Safe navigation / search / editing keys
+    "ctrl+f": ((0x11, 0x46), "navigation", False),
+    "ctrl+l": ((0x11, 0x4C), "navigation", False),
+    "ctrl+a": ((0x11, 0x41), "editing", False),
+    "ctrl+c": ((0x11, 0x43), "editing", False),
+    "ctrl+v": ((0x11, 0x56), "editing", False),
+    "ctrl+z": ((0x11, 0x5A), "editing", False),
+    "enter": ((0x0D,), "navigation", False),
+    "esc": ((0x1B,), "navigation", False),
+    "tab": ((0x09,), "navigation", False),
+    "space": ((0x20,), "navigation", False),
+    "backspace": ((0x08,), "editing", False),
+    "up": ((0x26,), "navigation", True),
+    "down": ((0x28,), "navigation", True),
+    "left": ((0x25,), "navigation", True),
+    "right": ((0x27,), "navigation", True),
+    "pageup": ((0x21,), "navigation", True),
+    "pagedown": ((0x22,), "navigation", True),
+}
+
+SAFE_HOTKEY_NAMES: Tuple[str, ...] = tuple(SAFE_HOTKEY_SPECS.keys())
+
+# Explicitly blocked dangerous system / destructive shortcuts
+DANGEROUS_HOTKEYS = frozenset(
+    {
+        "alt+f4",
+        "win+r",
+        "win+l",
+        "win+x",
+        "win+d",
+        "win+e",
+        "win+tab",
+        "win+pause",
+        "ctrl+alt+delete",
+        "ctrl+alt+end",
+        "ctrl+shift+esc",
+        "shift+delete",
+        "alt+tab",
+        "alt+esc",
+        "ctrl+w",
+        "ctrl+q",
+        "ctrl+shift+q",
+    }
+)
+
+_HOTKEY_TOKEN_ALIASES: Dict[str, str] = {
+    "control": "ctrl",
+    "lctrl": "ctrl",
+    "rctrl": "ctrl",
+    "menu": "alt",
+    "lalt": "alt",
+    "ralt": "alt",
+    "lshift": "shift",
+    "rshift": "shift",
+    "windows": "win",
+    "lwin": "win",
+    "rwin": "win",
+    "meta": "win",
+    "super": "win",
+    "cmd": "win",
+    "return": "enter",
+    "escape": "esc",
+    "del": "delete",
+    "pgup": "pageup",
+    "page_up": "pageup",
+    "prior": "pageup",
+    "pgdn": "pagedown",
+    "page_down": "pagedown",
+    "next": "pagedown",
+    "play_pause": "media_play_pause",
+    "media_play": "media_play_pause",
+    "playpause": "media_play_pause",
+    "next_track": "media_next",
+    "media_next_track": "media_next",
+    "prev_track": "media_prev",
+    "previous_track": "media_prev",
+    "media_prev_track": "media_prev",
+    "media_previous": "media_prev",
+    "vol_up": "volume_up",
+    "vol_down": "volume_down",
+    "vol_mute": "volume_mute",
+    "mute": "volume_mute",
+    "arrow_up": "up",
+    "arrow_down": "down",
+    "arrow_left": "left",
+    "arrow_right": "right",
+    "back": "backspace",
+}
+
+_MODIFIER_ORDER: Tuple[str, ...] = ("ctrl", "alt", "shift", "win")
 
 WINDOW_ACTIONS: Tuple[str, ...] = (
     "minimize",
@@ -569,7 +728,7 @@ WINDOW_QUERY_ALIASES: Dict[str, Tuple[str, ...]] = {
 
 
 def build_desktop_tool_declarations() -> List[Dict[str, Any]]:
-    """Return the 7 Gemini Live native Function Calling declarations for fast-hand Computer Use."""
+    """Return the 9 Gemini Live native Function Calling declarations for fast-hand Computer Use."""
     return [
         {
             "name": "desktop_open_app",
@@ -736,6 +895,76 @@ def build_desktop_tool_declarations() -> List[Dict[str, Any]]:
                     },
                 },
                 "required": ["query"],
+            },
+        },
+        {
+            "name": "desktop_click",
+            "description": (
+                "【视觉归一化坐标鼠标点击】基于最近一次 `look_at_screen` 看到的画面，使用 0–1000 归一化坐标"
+                "（左上角 0,0，右下角 1000,1000）在目标窗口或全屏执行精确鼠标左键/双击/右键点击。"
+                "每次点击前必须先看最新屏幕帧确认坐标；严禁点击 parasite 自身或敏感隐私窗口（密码管理器/无痕窗口）。"
+                "单轮语音会话连续自动点击上限 5 步（超限自动熔断）；涉及付款/支付/转账/删除/卸载/清空/确认发送/提交订单等高风险点击"
+                "必须传 `high_risk=true` 并写清 `reason`，先拿到 `confirmation_token` 口头向用户确认同意后再携带 `confirmed=true` 与令牌执行。"
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "x_norm": {
+                        "type": "NUMBER",
+                        "description": "水平归一化坐标，范围 0 到 1000（0=最左，1000=最右）。",
+                    },
+                    "y_norm": {
+                        "type": "NUMBER",
+                        "description": "垂直归一化坐标，范围 0 到 1000（0=最顶，1000=最底）。",
+                    },
+                    "scope": {
+                        "type": "STRING",
+                        "enum": ["window", "screen"],
+                        "description": "坐标参考范围：window 对应最近活动业务窗口（默认），screen 对应全屏/虚拟桌面。",
+                    },
+                    "button": {
+                        "type": "STRING",
+                        "enum": ["left", "double", "right"],
+                        "description": "鼠标按键动作：left（左键单击，默认）、double（左键双击）、right（右键单击）。",
+                    },
+                    "reason": {
+                        "type": "STRING",
+                        "description": "简短说明点击目标与意图（例如「点击 QQ 音乐搜索框」「点击播放按钮」）。",
+                    },
+                    "high_risk": {
+                        "type": "BOOLEAN",
+                        "description": "若点击涉及付款/删除/卸载/发送/提交订单等不可逆操作，必须设为 true 走二次确认。默认 false。",
+                    },
+                    "confirmed": {
+                        "type": "BOOLEAN",
+                        "description": "仅在高风险点击获得用户明确口头同意后设为 true。",
+                    },
+                    "confirmation_token": {
+                        "type": "STRING",
+                        "description": "上一次高风险点击返回的短期确认令牌（30 秒有效）。",
+                    },
+                },
+                "required": ["x_norm", "y_norm"],
+            },
+        },
+        {
+            "name": "desktop_hotkey",
+            "description": (
+                "【低风险直做】发送白名单安全媒体键与常用导航/搜索快捷键（零视觉延迟，无需截屏）。"
+                "支持媒体键：media_play_pause / media_next / media_prev / volume_up / volume_down / volume_mute；"
+                "支持导航与编辑键：ctrl+f / ctrl+l / ctrl+a / ctrl+c / ctrl+v / ctrl+z / enter / esc / tab / space / "
+                "backspace / up / down / left / right / pageup / pagedown。"
+                "显式拒绝 alt+f4 / win+r / win+l / ctrl+alt+del / ctrl+shift+esc / shift+delete 等危险系统组合键。"
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "keys": {
+                        "type": "STRING",
+                        "description": "要发送的白名单按键或组合键，例如 media_play_pause、media_next、volume_up、ctrl+f、enter、space。",
+                    },
+                },
+                "required": ["keys"],
             },
         },
     ]
@@ -961,6 +1190,134 @@ def _score_window_match(win: Dict[str, Any], query: str) -> int:
     return best
 
 
+def _extract_bbox_tuple(raw_bbox: Any) -> Optional[Tuple[int, int, int, int]]:
+    """Normalize a bbox dict `{left, top, right, bottom}` or 4-sequence into a valid `(l, t, r, b)` tuple."""
+    if isinstance(raw_bbox, dict):
+        try:
+            l = int(raw_bbox["left"])
+            t = int(raw_bbox["top"])
+            r = int(raw_bbox["right"])
+            b = int(raw_bbox["bottom"])
+        except (KeyError, TypeError, ValueError):
+            return None
+    elif isinstance(raw_bbox, (tuple, list)) and len(raw_bbox) == 4:
+        try:
+            l, t, r, b = (int(raw_bbox[0]), int(raw_bbox[1]), int(raw_bbox[2]), int(raw_bbox[3]))
+        except (TypeError, ValueError):
+            return None
+    else:
+        return None
+    if (r - l) < 16 or (b - t) < 16:
+        return None
+    return (l, t, r, b)
+
+
+def map_normalized_to_physical(
+    x_norm: float,
+    y_norm: float,
+    bbox: Any,
+) -> Tuple[int, int]:
+    """Map 0..1000 normalized coordinates to exact physical screen pixels inside `bbox` (zero DPI drift)."""
+    rect = _extract_bbox_tuple(bbox)
+    if rect is None:
+        raise ValueError("无效的物理像素边界矩形（bbox）。")
+    if isinstance(x_norm, bool) or isinstance(y_norm, bool):
+        raise ValueError("坐标必须为 0 到 1000 之间的数字。")
+    try:
+        xn = float(x_norm)
+        yn = float(y_norm)
+    except (TypeError, ValueError):
+        raise ValueError("坐标必须为 0 到 1000 之间的数字。") from None
+    if not (math.isfinite(xn) and math.isfinite(yn)):
+        raise ValueError("坐标不能为 NaN 或无穷大。")
+    if xn < 0.0 or xn > 1000.0 or yn < 0.0 or yn > 1000.0:
+        raise ValueError("归一化坐标 x_norm 与 y_norm 必须在 0 到 1000 之间。")
+    left, top, right, bottom = rect
+    width = right - left
+    height = bottom - top
+    px = left + int(round((xn / 1000.0) * width))
+    py = top + int(round((yn / 1000.0) * height))
+    px = max(left, min(right - 1, px))
+    py = max(top, min(bottom - 1, py))
+    return (px, py)
+
+
+def detect_high_risk_click(reason: str = "", high_risk: bool = False) -> Tuple[bool, str]:
+    """Return `(True, trigger_reason)` if a click requires secondary confirmation."""
+    if bool(high_risk):
+        return True, "explicit_high_risk"
+    clean = str(reason or "").strip().lower()
+    if not clean:
+        return False, ""
+    for kw in HIGH_RISK_CLICK_KEYWORDS:
+        if kw.lower() in clean:
+            return True, kw
+    return False, ""
+
+
+def normalize_and_validate_hotkey(keys: Any) -> Dict[str, Any]:
+    """Normalize a hotkey string/list and classify it against explicit blocklist & safe allowlist."""
+    if isinstance(keys, (list, tuple)):
+        raw = "+".join(str(k or "").strip() for k in keys if str(k or "").strip())
+    else:
+        raw = str(keys or "").strip()
+    if not raw:
+        return {
+            "ok": False,
+            "blocked": False,
+            "error_code": "empty_hotkey",
+            "error": "快捷键参数 keys 不能为空。",
+        }
+    parts = [p.strip().lower() for p in re.split(r"[\+\s]+", raw) if p.strip()]
+    if not parts:
+        return {
+            "ok": False,
+            "blocked": False,
+            "error_code": "empty_hotkey",
+            "error": "快捷键参数 keys 无效。",
+        }
+    mapped = [_HOTKEY_TOKEN_ALIASES.get(p, p) for p in parts]
+    mods: List[str] = []
+    non_mods: List[str] = []
+    for tok in mapped:
+        if tok in _MODIFIER_ORDER:
+            if tok not in mods:
+                mods.append(tok)
+        else:
+            non_mods.append(tok)
+    ordered_mods = [m for m in _MODIFIER_ORDER if m in mods]
+    canonical = "+".join(ordered_mods + non_mods)
+
+    if canonical in DANGEROUS_HOTKEYS or "win" in ordered_mods:
+        return {
+            "ok": False,
+            "blocked": True,
+            "canonical": canonical,
+            "error_code": "dangerous_hotkey_blocked",
+            "error": f"出于安全策略，已显式拒绝危险系统组合键：{canonical}",
+        }
+
+    spec = SAFE_HOTKEY_SPECS.get(canonical)
+    if spec is None:
+        return {
+            "ok": False,
+            "blocked": True,
+            "canonical": canonical,
+            "error_code": "hotkey_not_allowed",
+            "error": f"快捷键「{canonical}」不在白名单安全按键范围内，已拒绝执行。",
+        }
+
+    vks, category, extended = spec
+    return {
+        "ok": True,
+        "blocked": False,
+        "canonical": canonical,
+        "vks": vks,
+        "category": category,
+        "extended": extended,
+    }
+
+
 def find_best_matching_window(
     windows: Sequence[Dict[str, Any]],
     query: str,
@@ -1014,6 +1371,22 @@ class DesktopExecutor(Protocol):
         *,
         is_aborted: Callable[[], bool],
     ) -> Dict[str, Any]: ...
+    def click_at(
+        self,
+        x: int,
+        y: int,
+        *,
+        button: str = "left",
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]: ...
+    def send_hotkey(
+        self,
+        canonical_keys: str,
+        vks: Sequence[int],
+        *,
+        extended: bool = False,
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]: ...
 
 
 class NullBlockedDesktopExecutor:
@@ -1063,6 +1436,32 @@ class NullBlockedDesktopExecutor:
     ) -> Dict[str, Any]:
         return {"ok": False, "error_code": "isolated_executor_blocked", "error": "隔离测试模式禁止关闭真实窗口。"}
 
+    def click_at(
+        self,
+        x: int,
+        y: int,
+        *,
+        button: str = "left",
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]:
+        return {"ok": False, "error_code": "isolated_executor_blocked", "error": "隔离测试模式禁止真实鼠标点击。"}
+
+    def send_hotkey(
+        self,
+        canonical_keys: str,
+        vks: Sequence[int],
+        *,
+        extended: bool = False,
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]:
+        return {"ok": False, "error_code": "isolated_executor_blocked", "error": "隔离测试模式禁止发送真实系统快捷键。"}
+
+    def get_screen_rect(self) -> Optional[Tuple[int, int, int, int]]:
+        return (0, 0, 1920, 1080)
+
+    def window_at_point(self, x: int, y: int) -> Optional[Dict[str, Any]]:
+        return None
+
 
 # ── Real Windows ctypes / Win32 Executor ─────────────────────────────────────────
 
@@ -1083,8 +1482,15 @@ if os.name == "nt":
     _CF_UNICODETEXT = 13
     _GMEM_MOVEABLE = 0x0002
     _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    _INPUT_MOUSE = 0
     _INPUT_KEYBOARD = 1
+    _KEYEVENTF_EXTENDEDKEY = 0x0001
     _KEYEVENTF_KEYUP = 0x0002
+    _MOUSEEVENTF_LEFTDOWN = 0x0002
+    _MOUSEEVENTF_LEFTUP = 0x0004
+    _MOUSEEVENTF_RIGHTDOWN = 0x0008
+    _MOUSEEVENTF_RIGHTUP = 0x0010
+    _GA_ROOT = 2
     _VK_CONTROL = 0x11
     _VK_V = 0x56
     _VK_RETURN = 0x0D
@@ -1194,6 +1600,12 @@ if os.name == "nt":
         wintypes.UINT,
     ]
     _user32.SetWindowPos.restype = wintypes.BOOL
+    _user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+    _user32.SetCursorPos.restype = wintypes.BOOL
+    _user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    _user32.WindowFromPoint.restype = wintypes.HWND
+    _user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    _user32.GetAncestor.restype = wintypes.HWND
 
 
 class Win32DesktopExecutor:
@@ -1771,6 +2183,123 @@ class Win32DesktopExecutor:
             "process_name": window_info.get("process_name", ""),
         }
 
+    def get_top_business_window(self, *, self_pid: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """Return top-most visible non-parasite non-shell window with accurate DWM physical rect."""
+        if os.name != "nt":
+            return None
+        z_wins = enumerate_windows_z_order_win32()
+        return select_target_business_window(z_wins, self_pid=self_pid)
+
+    def get_screen_rect(self) -> Optional[Tuple[int, int, int, int]]:
+        """Return physical-pixel virtual screen bounding box (or primary screen fallback)."""
+        if os.name != "nt":
+            return None
+        return get_virtual_screen_rect_win32()
+
+    def window_at_point(self, x: int, y: int) -> Optional[Dict[str, Any]]:
+        """Inspect top-level window located at physical pixel `(x, y)`."""
+        if os.name != "nt":
+            return None
+        ensure_dpi_awareness()
+        try:
+            pt = wintypes.POINT(int(x), int(y))
+            hwnd = int(_user32.WindowFromPoint(pt) or 0)
+            if not hwnd:
+                return None
+            root = int(_user32.GetAncestor(wintypes.HWND(hwnd), _GA_ROOT) or hwnd)
+            return _win32_inspect_hwnd(root)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _send_mouse_flags(flags_seq: Sequence[int]) -> int:
+        arr = (_INPUT * len(flags_seq))()
+        for idx, fl in enumerate(flags_seq):
+            arr[idx].type = _INPUT_MOUSE
+            arr[idx].union.mi = _MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=fl, time=0, dwExtraInfo=0)
+        return int(_user32.SendInput(len(flags_seq), arr, ctypes.sizeof(_INPUT)))
+
+    def click_at(
+        self,
+        x: int,
+        y: int,
+        *,
+        button: str = "left",
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]:
+        if os.name != "nt":
+            return {"ok": False, "error_code": "unsupported_os", "error": "仅支持 Windows 桌面。"}
+        if is_aborted():
+            return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+        ensure_dpi_awareness()
+        px, py = int(x), int(y)
+        try:
+            if not _user32.SetCursorPos(px, py):
+                return {"ok": False, "error_code": "set_cursor_failed", "error": "移动鼠标光标到目标位置失败。"}
+            if is_aborted():
+                return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+            if button == "right":
+                sent = self._send_mouse_flags([_MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP])
+            elif button == "double":
+                sent1 = self._send_mouse_flags([_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP])
+                time.sleep(0.025)
+                if is_aborted():
+                    return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+                sent2 = self._send_mouse_flags([_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP])
+                sent = sent1 + sent2
+            else:
+                sent = self._send_mouse_flags([_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP])
+            if sent <= 0:
+                return {"ok": False, "error_code": "send_input_failed", "error": "发送鼠标点击事件失败。"}
+            return {
+                "ok": True,
+                "x": px,
+                "y": py,
+                "button": button,
+                "events_sent": sent,
+                "method": "SetCursorPos+SendInput",
+            }
+        except Exception as exc:
+            return {"ok": False, "error_code": "click_failed", "error": f"鼠标点击执行失败：{exc}"}
+
+    def send_hotkey(
+        self,
+        canonical_keys: str,
+        vks: Sequence[int],
+        *,
+        extended: bool = False,
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]:
+        if os.name != "nt":
+            return {"ok": False, "error_code": "unsupported_os", "error": "仅支持 Windows 桌面。"}
+        if is_aborted():
+            return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+        vk_list = [int(v) for v in vks if int(v) > 0]
+        if not vk_list:
+            return {"ok": False, "error_code": "invalid_hotkey", "error": "无效的虚拟键码序列。"}
+        try:
+            events: List[Tuple[int, int]] = []
+            last_idx = len(vk_list) - 1
+            for idx, vk in enumerate(vk_list):
+                ext = _KEYEVENTF_EXTENDEDKEY if (extended and idx == last_idx) else 0
+                events.append((vk, ext))
+            for idx in range(last_idx, -1, -1):
+                vk = vk_list[idx]
+                ext = _KEYEVENTF_EXTENDEDKEY if (extended and idx == last_idx) else 0
+                events.append((vk, ext | _KEYEVENTF_KEYUP))
+            sent = self._send_key_combo(events)
+            if sent <= 0:
+                return {"ok": False, "error_code": "send_input_failed", "error": "发送快捷键事件失败。"}
+            return {
+                "ok": True,
+                "keys": canonical_keys,
+                "vks": vk_list,
+                "events_sent": sent,
+                "method": "SendInput",
+            }
+        except Exception as exc:
+            return {"ok": False, "error_code": "hotkey_failed", "error": f"发送快捷键失败：{exc}"}
+
 
 # ── Pending Confirmation Token & Manager ─────────────────────────────────────────
 
@@ -1807,12 +2336,21 @@ class DesktopActionManager:
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         confirmation_ttl_s: float = CONFIRMATION_TOKEN_TTL_S,
         self_pid: Optional[int] = None,
+        get_last_capture_meta: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
+        sensitive_keywords_provider: Optional[Callable[[], Sequence[str]]] = None,
+        max_click_steps: int = DEFAULT_MAX_CLICK_STEPS,
+        capture_meta_max_age_s: float = DEFAULT_CAPTURE_META_MAX_AGE_S,
     ):
         self.config_path = Path(config_path) if config_path is not None else None
         self._executor: DesktopExecutor = executor if executor is not None else Win32DesktopExecutor()
         self._on_event = on_event
         self._confirmation_ttl_s = max(0.05, float(confirmation_ttl_s))
         self._self_pid = self_pid
+        self._get_last_capture_meta = get_last_capture_meta
+        self._sensitive_keywords_provider = sensitive_keywords_provider
+        self._max_click_steps = max(1, int(max_click_steps))
+        self._capture_meta_max_age_s = max(0.5, float(capture_meta_max_age_s))
+        self._turn_click_count: int = 0
 
         self._state_lock = threading.RLock()
         self._exec_lock = threading.Lock()
@@ -1943,6 +2481,83 @@ class DesktopActionManager:
         with self._state_lock:
             self._abort_flag.clear()
 
+    def reset_turn_click_budget(self, reason: str = "new_user_turn") -> int:
+        """Reset the per-turn automatic click step counter when a new user voice/text turn begins."""
+        with self._state_lock:
+            prev = self._turn_click_count
+            self._turn_click_count = 0
+            return prev
+
+    def _current_sensitive_keywords(self) -> List[str]:
+        if self._sensitive_keywords_provider is not None:
+            try:
+                kws = list(self._sensitive_keywords_provider() or [])
+                if kws:
+                    return kws
+            except Exception:
+                pass
+        return list(DEFAULT_SENSITIVE_KEYWORDS)
+
+    def _resolve_fresh_capture_meta(self) -> Optional[Dict[str, Any]]:
+        meta: Optional[Dict[str, Any]] = None
+        if self._get_last_capture_meta is not None:
+            try:
+                meta = self._get_last_capture_meta()
+            except Exception:
+                meta = None
+        else:
+            meta = get_standalone_last_capture_meta()
+        if not isinstance(meta, dict):
+            return None
+        if _extract_bbox_tuple(meta.get("bbox")) is None:
+            return None
+        has_ts = False
+        if meta.get("monotonic_ts") is not None:
+            try:
+                age_mono = time.monotonic() - float(meta["monotonic_ts"])
+                has_ts = True
+                if age_mono > self._capture_meta_max_age_s or age_mono < -5.0:
+                    return None
+            except (TypeError, ValueError):
+                return None
+        if meta.get("timestamp") is not None:
+            try:
+                age_wall = time.time() - float(meta["timestamp"])
+                has_ts = True
+                if age_wall > self._capture_meta_max_age_s or age_wall < -60.0:
+                    return None
+            except (TypeError, ValueError):
+                return None
+        if not has_ts:
+            return None
+        return meta
+
+    def _inspect_window_at_point(
+        self,
+        px: int,
+        py: int,
+        cached_windows: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        fn = getattr(self._executor, "window_at_point", None)
+        if callable(fn):
+            try:
+                hit = fn(px, py)
+                if isinstance(hit, dict):
+                    return hit
+            except Exception:
+                pass
+        wins = cached_windows if cached_windows is not None else (self._executor.list_windows("") or [])
+        for w in wins:
+            if not isinstance(w, dict) or w.get("minimized") is True or w.get("visible") is False:
+                continue
+            rect = _extract_bbox_tuple(w.get("rect"))
+            if rect is None:
+                continue
+            l, t, r, b = rect
+            if l <= px < r and t <= py < b:
+                return dict(w)
+        return None
+
     def emergency_stop(self, reason: str = "manual_emergency_stop") -> Dict[str, Any]:
         """Set abort flag, immediately clear all pending confirmation tokens, and abort queued actions."""
         with self._state_lock:
@@ -2002,6 +2617,8 @@ class DesktopActionManager:
                 "running_tool": self._running_tool,
                 "pending_confirmations": pending,
                 "pending_confirmation_count": len(pending),
+                "turn_click_count": self._turn_click_count,
+                "max_click_steps": self._max_click_steps,
                 "tools": list(DESKTOP_TOOL_NAMES),
                 "last_event": dict(self._last_event) if self._last_event is not None else None,
                 "audit_log": list(self._audit_log),
@@ -2813,6 +3430,396 @@ class DesktopActionManager:
 
         return self._run_guarded("desktop_close_window", "high", _exec)
 
+    def desktop_click(
+        self,
+        x_norm: Any,
+        y_norm: Any,
+        scope: str = "window",
+        button: str = "left",
+        reason: str = "",
+        high_risk: bool = False,
+        confirmed: bool = False,
+        confirmation_token: str = "",
+    ) -> Dict[str, Any]:
+        clean_scope = str(scope or "window").strip().lower()
+        clean_button = str(button or "left").strip().lower()
+        clean_reason = str(reason or "").strip()
+        is_high_risk, risk_trigger = detect_high_risk_click(clean_reason, high_risk=bool(high_risk))
+        risk_level = "high" if is_high_risk else "low"
+
+        def _exec(is_aborted: Callable[[], bool]) -> Dict[str, Any]:
+            if is_aborted():
+                return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+
+            # 1. Strict parameter validation
+            if isinstance(x_norm, bool) or isinstance(y_norm, bool):
+                return {"ok": False, "error_code": "invalid_coordinates", "error": "坐标 x_norm 与 y_norm 必须为 0 到 1000 之间的数字。"}
+            try:
+                xn = float(x_norm)
+                yn = float(y_norm)
+            except (TypeError, ValueError):
+                return {"ok": False, "error_code": "invalid_coordinates", "error": "坐标 x_norm 与 y_norm 必须为 0 到 1000 之间的数字。"}
+            if not (math.isfinite(xn) and math.isfinite(yn)) or xn < 0.0 or xn > 1000.0 or yn < 0.0 or yn > 1000.0:
+                self._record_event(
+                    tool="desktop_click",
+                    status="error",
+                    risk_level=risk_level,
+                    summary=f"点击坐标越界：({x_norm}, {y_norm})",
+                    detail={"error_code": "invalid_coordinates"},
+                )
+                return {"ok": False, "error_code": "invalid_coordinates", "error": "归一化坐标 x_norm 与 y_norm 必须在 0 到 1000 之间。"}
+
+            if clean_scope not in CLICK_SCOPES:
+                return {
+                    "ok": False,
+                    "error_code": "invalid_scope",
+                    "error": f"不支持的点击范围「{clean_scope}」，可选：window 或 screen。",
+                }
+            if clean_button not in CLICK_BUTTONS:
+                return {
+                    "ok": False,
+                    "error_code": "invalid_button",
+                    "error": f"不支持的鼠标按键「{clean_button}」，可选：left / double / right。",
+                }
+
+            sensitive_kws = self._current_sensitive_keywords()
+            meta = self._resolve_fresh_capture_meta()
+            all_wins_cache: Optional[List[Dict[str, Any]]] = None
+
+            def _get_wins() -> List[Dict[str, Any]]:
+                nonlocal all_wins_cache
+                if all_wins_cache is None:
+                    all_wins_cache = list(self._executor.list_windows("") or [])
+                return all_wins_cache
+
+            # 2. Resolve physical pixel bbox (zero DPI drift)
+            bbox: Optional[Tuple[int, int, int, int]] = None
+            bbox_source = ""
+            target_win: Optional[Dict[str, Any]] = None
+
+            if clean_scope == "window":
+                if meta is not None and meta.get("scope") == "window":
+                    bbox = _extract_bbox_tuple(meta.get("bbox"))
+                    if bbox is not None:
+                        bbox_source = "last_capture_meta"
+                        target_win = {
+                            "hwnd": int(meta.get("hwnd") or 0),
+                            "title": str(meta.get("window_title") or ""),
+                            "process_name": str(meta.get("process_name") or ""),
+                            "rect": bbox,
+                        }
+                if bbox is None:
+                    top_fn = getattr(self._executor, "get_top_business_window", None)
+                    if callable(top_fn):
+                        try:
+                            target_win = top_fn(self_pid=self._self_pid)
+                        except TypeError:
+                            target_win = top_fn()
+                    else:
+                        for w in _get_wins():
+                            if not isinstance(w, dict) or w.get("minimized") is True or w.get("visible") is False:
+                                continue
+                            if is_self_parasite_window(w, self_pid=self._self_pid):
+                                continue
+                            if is_protected_shell_window(w):
+                                continue
+                            if _extract_bbox_tuple(w.get("rect")) is not None:
+                                target_win = dict(w)
+                                break
+                    if isinstance(target_win, dict):
+                        bbox = _extract_bbox_tuple(target_win.get("rect"))
+                        if bbox is not None:
+                            bbox_source = "fallback_top_window"
+                if bbox is None:
+                    self._record_event(
+                        tool="desktop_click",
+                        status="error",
+                        risk_level=risk_level,
+                        summary="未能获取可点击的活动业务窗口坐标范围",
+                        detail={"error_code": "window_bbox_unavailable"},
+                    )
+                    return {
+                        "ok": False,
+                        "error_code": "window_bbox_unavailable",
+                        "error": "未找到最近看屏记录或可见业务窗口边界，请先调用 look_at_screen 确认画面后再点击。",
+                    }
+            else:
+                if meta is not None and meta.get("scope") == "screen":
+                    bbox = _extract_bbox_tuple(meta.get("bbox"))
+                    if bbox is not None:
+                        bbox_source = "last_capture_meta"
+                if bbox is None:
+                    scr_fn = getattr(self._executor, "get_screen_rect", None)
+                    if callable(scr_fn):
+                        bbox = _extract_bbox_tuple(scr_fn())
+                        if bbox is not None:
+                            bbox_source = "fallback_virtual_screen"
+                if bbox is None:
+                    bbox = (0, 0, 1920, 1080)
+                    bbox_source = "fallback_default_screen"
+
+            # 3. Map normalized 0..1000 coordinates to physical pixels
+            px, py = map_normalized_to_physical(xn, yn, bbox)
+
+            # 4. Target window & hit-point safety guardrails (parasite self + sensitive blocklist)
+            if isinstance(target_win, dict):
+                if is_self_parasite_window(target_win, self_pid=self._self_pid):
+                    self._record_event(
+                        tool="desktop_click",
+                        status="blocked",
+                        risk_level="high",
+                        summary=f"禁止点击 parasite 自身窗口：({px}, {py})",
+                        detail={"error_code": "protected_window", "x": px, "y": py},
+                    )
+                    return {
+                        "ok": False,
+                        "blocked": True,
+                        "error_code": "protected_window",
+                        "error": "目标窗口属于 parasite 自身，已禁止点击。",
+                    }
+                matched_kw = match_sensitive_window(target_win, sensitive_kws)
+                if matched_kw is not None:
+                    self._record_event(
+                        tool="desktop_click",
+                        status="blocked",
+                        risk_level="high",
+                        summary=f"隐私拦截点击敏感窗口（{matched_kw}）",
+                        detail={"error_code": "blocked_sensitive_window", "matched_keyword": matched_kw, "x": px, "y": py},
+                    )
+                    return {
+                        "ok": False,
+                        "blocked": True,
+                        "error_code": "blocked_sensitive_window",
+                        "matched_keyword": matched_kw,
+                        "window_title": str(target_win.get("title") or ""),
+                        "error": f"目标窗口命中敏感隐私黑名单（{matched_kw}），已禁止点击。",
+                    }
+
+            hit_win = self._inspect_window_at_point(px, py, cached_windows=_get_wins())
+            if isinstance(hit_win, dict):
+                if is_self_parasite_window(hit_win, self_pid=self._self_pid):
+                    self._record_event(
+                        tool="desktop_click",
+                        status="blocked",
+                        risk_level="high",
+                        summary=f"点击坐标落入 parasite 自身窗口，已拦截：({px}, {py})",
+                        detail={"error_code": "protected_window", "x": px, "y": py, "window_title": hit_win.get("title", "")},
+                    )
+                    return {
+                        "ok": False,
+                        "blocked": True,
+                        "error_code": "protected_window",
+                        "error": "点击坐标落入 parasite 自身窗口，已禁止点击。",
+                    }
+                hit_kw = match_sensitive_window(hit_win, sensitive_kws)
+                if hit_kw is not None:
+                    self._record_event(
+                        tool="desktop_click",
+                        status="blocked",
+                        risk_level="high",
+                        summary=f"点击坐标落入敏感隐私窗口（{hit_kw}），已拦截",
+                        detail={"error_code": "blocked_sensitive_window", "matched_keyword": hit_kw, "x": px, "y": py},
+                    )
+                    return {
+                        "ok": False,
+                        "blocked": True,
+                        "error_code": "blocked_sensitive_window",
+                        "matched_keyword": hit_kw,
+                        "window_title": str(hit_win.get("title") or ""),
+                        "error": f"点击坐标落入敏感隐私窗口（{hit_kw}），已禁止点击。",
+                    }
+
+            # 5. Anti-infinite-loop circuit breaker (max 5 consecutive clicks per voice turn)
+            with self._state_lock:
+                cur_steps = self._turn_click_count
+                max_steps = self._max_click_steps
+            if cur_steps >= max_steps:
+                self._record_event(
+                    tool="desktop_click",
+                    status="blocked",
+                    risk_level="high",
+                    summary=f"单轮连续自动点击已达上限（{max_steps} 次），已自动熔断拦截",
+                    detail={
+                        "error_code": "click_step_limit_reached",
+                        "turn_click_count": cur_steps,
+                        "max_click_steps": max_steps,
+                        "x": px,
+                        "y": py,
+                    },
+                )
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "circuit_broken": True,
+                    "error_code": "click_step_limit_reached",
+                    "turn_click_count": cur_steps,
+                    "max_click_steps": max_steps,
+                    "error": f"本轮语音会话连续自动点击已达上限（{max_steps} 次），已自动熔断拦截；请先向用户确认是否继续，或等待用户新一轮发言后再执行。",
+                }
+
+            # 6. High-risk click secondary confirmation (30s single-use token)
+            win_desc = str((hit_win or target_win or {}).get("title") or ("全屏" if clean_scope == "screen" else "活动窗口"))
+            if is_high_risk:
+                fp = json.dumps(
+                    {
+                        "x_norm": round(xn, 2),
+                        "y_norm": round(yn, 2),
+                        "scope": clean_scope,
+                        "button": clean_button,
+                        "reason": clean_reason.lower(),
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                reason_hint = clean_reason or f"高风险位置 ({int(round(xn))}, {int(round(yn))})"
+                gate = self._check_or_issue_confirmation(
+                    tool_name="desktop_click",
+                    fingerprint=fp,
+                    summary=f"在「{win_desc}」执行高风险点击：{reason_hint}",
+                    confirmed=bool(confirmed),
+                    confirmation_token=str(confirmation_token or ""),
+                    meta={
+                        "x_norm": round(xn, 2),
+                        "y_norm": round(yn, 2),
+                        "x": px,
+                        "y": py,
+                        "scope": clean_scope,
+                        "button": clean_button,
+                        "reason": clean_reason,
+                        "risk_trigger": risk_trigger,
+                    },
+                )
+                if gate is not None:
+                    return gate
+
+            # 7. Execute click via injected executor
+            res = self._executor.click_at(px, py, button=clean_button, is_aborted=is_aborted)
+            if res.get("ok"):
+                with self._state_lock:
+                    self._turn_click_count += 1
+                    new_count = self._turn_click_count
+                btn_label = {"left": "左键点击", "double": "双击", "right": "右键点击"}.get(clean_button, clean_button)
+                detail_str = f"（{clean_reason}）" if clean_reason else ""
+                self._record_event(
+                    tool="desktop_click",
+                    status="executed",
+                    risk_level=risk_level,
+                    summary=f"已在「{win_desc}」{btn_label} ({px}, {py}){detail_str} [{new_count}/{max_steps}]",
+                    detail={
+                        "x_norm": round(xn, 2),
+                        "y_norm": round(yn, 2),
+                        "x": px,
+                        "y": py,
+                        "scope": clean_scope,
+                        "button": clean_button,
+                        "reason": clean_reason,
+                        "bbox": list(bbox),
+                        "bbox_source": bbox_source,
+                        "window_title": win_desc,
+                        "turn_click_count": new_count,
+                        "max_click_steps": max_steps,
+                    },
+                )
+                return {
+                    **res,
+                    "ok": True,
+                    "x_norm": round(xn, 2),
+                    "y_norm": round(yn, 2),
+                    "x": px,
+                    "y": py,
+                    "scope": clean_scope,
+                    "button": clean_button,
+                    "reason": clean_reason,
+                    "bbox": list(bbox),
+                    "bbox_source": bbox_source,
+                    "window_title": win_desc,
+                    "turn_click_count": new_count,
+                    "max_click_steps": max_steps,
+                }
+            if res.get("aborted"):
+                self._record_event(
+                    tool="desktop_click",
+                    status="emergency_stopped",
+                    risk_level=risk_level,
+                    summary=f"鼠标点击已急停中止：({px}, {py})",
+                )
+                return res
+            self._record_event(
+                tool="desktop_click",
+                status="error",
+                risk_level=risk_level,
+                summary=f"鼠标点击失败：{res.get('error', '')}",
+                detail={"error_code": res.get("error_code", "click_failed"), "x": px, "y": py},
+            )
+            return res
+
+        return self._run_guarded("desktop_click", risk_level, _exec)
+
+    def desktop_hotkey(self, keys: Any) -> Dict[str, Any]:
+        def _exec(is_aborted: Callable[[], bool]) -> Dict[str, Any]:
+            if is_aborted():
+                return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+
+            parsed = normalize_and_validate_hotkey(keys)
+            if not parsed.get("ok"):
+                err_code = str(parsed.get("error_code") or "hotkey_not_allowed")
+                is_blocked = bool(parsed.get("blocked"))
+                canon = str(parsed.get("canonical") or keys)
+                self._record_event(
+                    tool="desktop_hotkey",
+                    status="blocked" if is_blocked else "error",
+                    risk_level="high" if err_code == "dangerous_hotkey_blocked" else "low",
+                    summary=f"已拦截快捷键：{canon}（{err_code}）" if is_blocked else f"快捷键参数无效：{keys}",
+                    detail={"error_code": err_code, "keys": canon},
+                )
+                return {
+                    "ok": False,
+                    "blocked": is_blocked,
+                    "error_code": err_code,
+                    "keys": canon,
+                    "error": str(parsed.get("error") or "快捷键不允许执行。"),
+                }
+
+            canon = str(parsed["canonical"])
+            vks = tuple(parsed["vks"])
+            category = str(parsed["category"])
+            extended = bool(parsed["extended"])
+
+            res = self._executor.send_hotkey(canon, vks, extended=extended, is_aborted=is_aborted)
+            if res.get("ok"):
+                self._record_event(
+                    tool="desktop_hotkey",
+                    status="executed",
+                    risk_level="low",
+                    summary=f"已发送快捷键：{canon}",
+                    detail={"keys": canon, "category": category, "vks": list(vks)},
+                )
+                return {
+                    **res,
+                    "ok": True,
+                    "keys": canon,
+                    "category": category,
+                    "vks": list(vks),
+                }
+            if res.get("aborted"):
+                self._record_event(
+                    tool="desktop_hotkey",
+                    status="emergency_stopped",
+                    risk_level="low",
+                    summary=f"快捷键动作已急停中止：{canon}",
+                )
+                return res
+            self._record_event(
+                tool="desktop_hotkey",
+                status="error",
+                risk_level="low",
+                summary=f"发送快捷键失败：{canon}（{res.get('error', '')}）",
+                detail={"error_code": res.get("error_code", "hotkey_failed"), "keys": canon},
+            )
+            return res
+
+        return self._run_guarded("desktop_hotkey", "low", _exec)
+
     # ── Unified Tool Dispatcher for Gemini Live ──────────────────────────────────
 
     def handle_tool_call(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -2847,4 +3854,17 @@ class DesktopActionManager:
                 confirmed=bool(params.get("confirmed", False)),
                 confirmation_token=str(params.get("confirmation_token") or ""),
             )
+        if name == "desktop_click":
+            return self.desktop_click(
+                params.get("x_norm"),
+                params.get("y_norm"),
+                scope=str(params.get("scope") or "window"),
+                button=str(params.get("button") or "left"),
+                reason=str(params.get("reason") or ""),
+                high_risk=bool(params.get("high_risk", False)),
+                confirmed=bool(params.get("confirmed", False)),
+                confirmation_token=str(params.get("confirmation_token") or ""),
+            )
+        if name == "desktop_hotkey":
+            return self.desktop_hotkey(params.get("keys"))
         return {"ok": False, "error_code": "unknown_desktop_tool", "error": f"未知桌面工具：{name}"}

@@ -410,10 +410,10 @@ def run_e2e_test() -> None:
         base_url = f"http://127.0.0.1:{companion_srv.actual_port}"
 
         try:
-            # 1. Verify backend_version=35
+            # 1. Verify backend_version>=35
             st0 = _api_get(base_url, "/api/status")
-            assert st0["backend_version"] == 35, st0
-            assert st0["three_tier_architecture"]["version"] == 35, st0
+            assert st0["backend_version"] >= 35, st0
+            assert st0["three_tier_architecture"]["version"] >= 35, st0
 
             # Connect Gemini Live (mock loopback)
             res_live = _api_post(
@@ -435,7 +435,7 @@ def run_e2e_test() -> None:
                 page.on("pageerror", lambda e: page_errors.append(str(e)))
 
                 page.goto(base_url, wait_until="networkidle")
-                page.wait_for_function("() => (window.__ORCA_VOICE_DEBUG__?.getSnapshot().backendVersion || 0) === 35")
+                page.wait_for_function("() => (window.__ORCA_VOICE_DEBUG__?.getSnapshot().backendVersion || 0) >= 35")
                 page.evaluate("() => { window.__ORCA_VOICE_DEBUG__.setOrbMode('face'); window.__ORCA_VOICE_DEBUG__.setTheme('dark'); }")
                 page.wait_for_timeout(200)
 

@@ -1438,6 +1438,8 @@ class VoiceCompanionBridge:
             config_path=effective_dc_cfg,
             executor=effective_dc_exec,
             on_event=self._on_desktop_action_event,
+            get_last_capture_meta=lambda: self.screen_vision.get_last_capture_meta(),
+            sensitive_keywords_provider=lambda: list(self.screen_vision.sensitive_keywords),
         )
         effective_sv_cfg = (
             Path(screen_vision_config_path)
@@ -1931,6 +1933,7 @@ class VoiceCompanionBridge:
             revision = self.chat_policy_revision
             confirmed_rev = revision if (allow_chat and self.auto_send_on_release) else None
         self._cancel_aborts(reason=f"{source}_new_turn", keep_generation=token)
+        self.desktop_actions.reset_turn_click_budget(reason=f"{source}_new_turn")
         self._append_session_log("文本", clean, kind="user", generation=token)
         if self.is_gemini_live_mode():
             with self._live_lock:
@@ -2782,9 +2785,12 @@ class VoiceCompanionBridge:
     def _on_live_input_transcription(self, text: str, finished: bool) -> None:
         if not self.is_gemini_live_mode() or self._shutdown.is_set():
             return
+        started_new_user_turn = False
         with self._live_lock:
             self._live_muted_until_turn_complete = False
             if text:
+                if not self._live_input_text.strip() and text.strip():
+                    started_new_user_turn = True
                 if self._live_input_text and text.startswith(self._live_input_text):
                     self._live_input_text = text
                 else:
@@ -2793,6 +2799,8 @@ class VoiceCompanionBridge:
             should_log = bool(finished and snapshot_text and not self._live_input_logged)
             if should_log:
                 self._live_input_logged = True
+        if started_new_user_turn:
+            self.desktop_actions.reset_turn_click_budget(reason="live_user_speech")
         with self.epoch.lock:
             gen = self.epoch.value
         if snapshot_text:
@@ -3117,6 +3125,7 @@ class VoiceCompanionBridge:
         if not self.is_gemini_live_mode() or self._shutdown.is_set():
             return
         self.desktop_actions.emergency_stop(reason="live_interrupted")
+        self.desktop_actions.reset_turn_click_budget(reason="live_interrupted")
         with self._live_lock:
             self._live_speaking_gen = None
             self._live_output_text = ""
@@ -4599,7 +4608,7 @@ class VoiceCompanionBridge:
             )
             return {
                 "type": "init",
-                "backend_version": 35,
+                "backend_version": 36,
                 "voice_engine_mode": self.voice_engine.voice_engine_mode,
                 "gemini_live": self.get_gemini_live_snapshot(),
                 "desktop_control": self.get_desktop_control_snapshot(),
@@ -4615,7 +4624,7 @@ class VoiceCompanionBridge:
                 "dual_brain": dual_snap,
                 "decision_router": dr_snap,
                 "three_tier_architecture": {
-                    "version": 35,
+                    "version": 36,
                     "ready": True,
                     "decision_router_backend": dr_snap["backend"],
                     "decision_router_labels": dr_snap["labels"],
@@ -5748,6 +5757,7 @@ class VoiceCompanionBridge:
             self.last_reason_code = ""
             self.last_error = ""
         self._cancel_aborts(reason="start_recording", keep_generation=token)
+        self.desktop_actions.reset_turn_click_budget(reason="ptt_start")
         self._trigger_restore_parasite(token, reason="ptt_start_recording")
 
         if live_mode:

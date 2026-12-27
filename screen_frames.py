@@ -347,6 +347,15 @@ if os.name == "nt":
     _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     _user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
     _user32.GetWindowLongW.restype = ctypes.c_long
+    _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _user32.GetSystemMetrics.restype = ctypes.c_int
+
+    _SM_CXSCREEN = 0
+    _SM_CYSCREEN = 1
+    _SM_XVIRTUALSCREEN = 76
+    _SM_YVIRTUALSCREEN = 77
+    _SM_CXVIRTUALSCREEN = 78
+    _SM_CYVIRTUALSCREEN = 79
 
     _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     _kernel32.OpenProcess.restype = wintypes.HANDLE
@@ -368,6 +377,30 @@ if os.name == "nt":
             wintypes.DWORD,
         ]
         _dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+
+
+def get_virtual_screen_rect_win32() -> Optional[Tuple[int, int, int, int]]:
+    """Return physical-pixel virtual screen bounding box (left, top, right, bottom) on Windows."""
+    if os.name != "nt":
+        return None
+    ensure_dpi_awareness()
+    try:
+        vx = int(_user32.GetSystemMetrics(_SM_XVIRTUALSCREEN))
+        vy = int(_user32.GetSystemMetrics(_SM_YVIRTUALSCREEN))
+        vw = int(_user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN))
+        vh = int(_user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN))
+        if vw >= 16 and vh >= 16:
+            return (vx, vy, vx + vw, vy + vh)
+    except Exception:
+        pass
+    try:
+        pw = int(_user32.GetSystemMetrics(_SM_CXSCREEN))
+        ph = int(_user32.GetSystemMetrics(_SM_CYSCREEN))
+        if pw >= 16 and ph >= 16:
+            return (0, 0, pw, ph)
+    except Exception:
+        pass
+    return None
 
 
 def _win32_get_window_rect(hwnd: int) -> Optional[Tuple[int, int, int, int]]:
@@ -546,10 +579,68 @@ def _encode_image_to_jpeg(
     return jpeg_bytes, rgb.width, rgb.height, sig_md5, thumb_bytes
 
 
-# Standalone module-level dedupe state (for direct `capture_frame()` API callers)
+# Standalone module-level dedupe & last-capture metadata state (for direct `capture_frame()` API callers)
 _standalone_lock = threading.Lock()
 _standalone_last_md5: Optional[str] = None
 _standalone_last_thumb: Optional[bytes] = None
+_standalone_last_capture_meta: Optional[Dict[str, Any]] = None
+
+
+def _build_capture_meta(
+    *,
+    scope: str,
+    phys_bbox: Optional[Tuple[int, int, int, int]],
+    window_title: str,
+    process_name: str,
+    hwnd: int,
+    width: int,
+    height: int,
+    timestamp: Optional[float] = None,
+    monotonic_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    ts = round(time.time(), 3) if timestamp is None else float(timestamp)
+    mono = time.monotonic() if monotonic_ts is None else float(monotonic_ts)
+    bbox_dict: Optional[Dict[str, int]] = None
+    if phys_bbox is not None and _is_valid_bbox(phys_bbox):
+        bbox_dict = {
+            "left": int(phys_bbox[0]),
+            "top": int(phys_bbox[1]),
+            "right": int(phys_bbox[2]),
+            "bottom": int(phys_bbox[3]),
+        }
+    return {
+        "scope": normalize_scope(scope),
+        "bbox": bbox_dict,
+        "window_title": str(window_title or ""),
+        "process_name": str(process_name or ""),
+        "hwnd": int(hwnd or 0),
+        "timestamp": ts,
+        "monotonic_ts": mono,
+        "width": int(width or 0),
+        "height": int(height or 0),
+    }
+
+
+def _copy_capture_meta(meta: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not isinstance(meta, dict):
+        return None
+    out = dict(meta)
+    if isinstance(meta.get("bbox"), dict):
+        out["bbox"] = dict(meta["bbox"])
+    return out
+
+
+def get_last_capture_meta() -> Optional[Dict[str, Any]]:
+    """Return a shallow-safe copy of the most recent successful capture metadata in RAM, or None."""
+    with _standalone_lock:
+        return _copy_capture_meta(_standalone_last_capture_meta)
+
+
+def reset_last_capture_meta() -> None:
+    """Clear the module-level last capture metadata."""
+    global _standalone_last_capture_meta
+    with _standalone_lock:
+        _standalone_last_capture_meta = None
 
 
 def reset_capture_dedupe() -> None:
@@ -706,6 +797,30 @@ def capture_frame_detailed(
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
+    # Resolve physical pixel bbox for 0-1000 normalized coordinate mapping (zero DPI drift)
+    phys_bbox: Optional[Tuple[int, int, int, int]] = None
+    if bbox is not None and _is_valid_bbox(bbox):
+        phys_bbox = (int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3]))
+    else:
+        raw_w = int(getattr(raw_img, "width", 0) or width)
+        raw_h = int(getattr(raw_img, "height", 0) or height)
+        if grabber is None:
+            virt = get_virtual_screen_rect_win32()
+            if virt is not None:
+                phys_bbox = virt
+        if phys_bbox is None and raw_w >= 16 and raw_h >= 16:
+            phys_bbox = (0, 0, raw_w, raw_h)
+
+    capture_meta = _build_capture_meta(
+        scope=actual_scope,
+        phys_bbox=phys_bbox,
+        window_title=window_title,
+        process_name=process_name,
+        hwnd=window_hwnd,
+        width=width,
+        height=height,
+    )
+
     if dedupe_state is not None:
         prev_md5 = dedupe_state.get("last_md5")
         prev_thumb = dedupe_state.get("last_thumb")
@@ -720,6 +835,7 @@ def capture_frame_detailed(
                     "process_name": process_name,
                     "window_hwnd": window_hwnd,
                     "bbox": list(bbox) if bbox else None,
+                    "capture_meta": _copy_capture_meta(capture_meta),
                     "bytes": 0,
                     "width": width,
                     "height": height,
@@ -729,8 +845,9 @@ def capture_frame_detailed(
         dedupe_state["last_md5"] = sig_md5
         dedupe_state["last_thumb"] = thumb_bytes
     else:
-        global _standalone_last_md5, _standalone_last_thumb
+        global _standalone_last_md5, _standalone_last_thumb, _standalone_last_capture_meta
         with _standalone_lock:
+            _standalone_last_capture_meta = _copy_capture_meta(capture_meta)
             if dedupe and _standalone_last_md5 is not None:
                 if (
                     sig_md5 == _standalone_last_md5
@@ -745,6 +862,7 @@ def capture_frame_detailed(
                         "process_name": process_name,
                         "window_hwnd": window_hwnd,
                         "bbox": list(bbox) if bbox else None,
+                        "capture_meta": _copy_capture_meta(capture_meta),
                         "bytes": 0,
                         "width": width,
                         "height": height,
@@ -763,6 +881,7 @@ def capture_frame_detailed(
         "process_name": process_name,
         "window_hwnd": window_hwnd,
         "bbox": list(bbox) if bbox else None,
+        "capture_meta": _copy_capture_meta(capture_meta),
         "bytes": len(jpeg_bytes),
         "width": width,
         "height": height,
@@ -850,6 +969,7 @@ class ScreenVisionManager:
         self._last_window_title: str = ""
         self._last_scope: str = DEFAULT_CAPTURE_SCOPE
         self._last_capture_at: Optional[float] = None
+        self._last_capture_meta: Optional[Dict[str, Any]] = None
         self._last_event: Optional[Dict[str, Any]] = None
         self._audit_log: Deque[Dict[str, Any]] = deque(maxlen=MAX_SCREEN_AUDIT_LOG)
 
@@ -925,6 +1045,11 @@ class ScreenVisionManager:
         with self._lock:
             self._dedupe_state["last_md5"] = None
             self._dedupe_state["last_thumb"] = None
+
+    def get_last_capture_meta(self) -> Optional[Dict[str, Any]]:
+        """Return the latest successful capture metadata (scope, physical bbox, window_title, hwnd, timestamp)."""
+        with self._lock:
+            return _copy_capture_meta(self._last_capture_meta)
 
     def update_settings(
         self,
@@ -1083,6 +1208,8 @@ class ScreenVisionManager:
             with self._lock:
                 self._frames_deduped += 1
                 self._last_capture_ms = res.get("elapsed_ms")
+                if isinstance(res.get("capture_meta"), dict):
+                    self._last_capture_meta = _copy_capture_meta(res["capture_meta"])
             if emit_dedupe_event:
                 self._emit_event(
                     {
@@ -1104,6 +1231,8 @@ class ScreenVisionManager:
             self._last_window_title = str(res.get("window_title") or "")[:100]
             self._last_scope = str(res.get("scope") or eff_scope)
             self._last_capture_at = round(time.time(), 3)
+            if isinstance(res.get("capture_meta"), dict):
+                self._last_capture_meta = _copy_capture_meta(res["capture_meta"])
 
         if focus:
             res["focus"] = str(focus)[:120]
@@ -1165,6 +1294,7 @@ class ScreenVisionManager:
                 "last_window_title": self._last_window_title,
                 "last_scope": self._last_scope,
                 "last_capture_at": self._last_capture_at,
+                "last_capture_meta": _copy_capture_meta(self._last_capture_meta),
                 "in_memory_only": True,
                 "disk_persisted_frames": 0,
                 "free_tier_notice": "截帧仅在内存流转、绝不落盘；Google Gemini 免费层数据可能用于改进服务，处理敏感内容建议切付费层或关闭看屏。",
