@@ -56,7 +56,7 @@ from screen_frames import (
 )
 
 
-DESKTOP_CONTROL_VERSION = 37
+DESKTOP_CONTROL_VERSION = 38
 CONFIRMATION_TOKEN_TTL_S = 30.0
 DEFAULT_MAX_CLICK_STEPS = 5
 DEFAULT_MAX_ACT_STEPS = 12
@@ -136,6 +136,109 @@ HIGH_RISK_CLICK_KEYWORDS: Tuple[str, ...] = (
     "clear all",
     "confirm send",
 )
+
+# Outbound messaging / mail / payment sensitive processes for smart press_enter=True risk grading.
+# Uses EXACT process name or stem matching ONLY (never naive substring!) so qqmusic.exe is NEVER
+# misclassified as qq.exe chat!
+OUTBOUND_SEND_PROCESS_EXACT = frozenset(
+    {
+        "wechat.exe",
+        "wechat",
+        "weixin.exe",
+        "weixin",
+        "wxwork.exe",
+        "wxwork",
+        "qq.exe",
+        "qq",
+        "tim.exe",
+        "tim",
+        "feishu.exe",
+        "feishu",
+        "lark.exe",
+        "lark",
+        "dingtalk.exe",
+        "dingtalk",
+        "dingtalklauncher.exe",
+        "dingtalklauncher",
+        "telegram.exe",
+        "telegram",
+        "discord.exe",
+        "discord",
+        "slack.exe",
+        "slack",
+        "outlook.exe",
+        "outlook",
+        "olk.exe",
+        "olk",
+        "hxoutlook.exe",
+        "hxoutlook",
+        "thunderbird.exe",
+        "thunderbird",
+        "foxmail.exe",
+        "foxmail",
+        "whatsapp.exe",
+        "whatsapp",
+        "signal.exe",
+        "signal",
+        "teams.exe",
+        "teams",
+        "ms-teams.exe",
+        "ms-teams",
+        "skype.exe",
+        "skype",
+        "line.exe",
+        "line",
+    }
+)
+
+# Window title keywords indicating outbound social messaging, email compose, or payment/checkout
+OUTBOUND_SEND_TITLE_KEYWORDS: Tuple[str, ...] = (
+    "wechat",
+    "weixin",
+    "微信",
+    "企业微信",
+    "腾讯qq",
+    "feishu",
+    "飞书",
+    "lark",
+    "dingtalk",
+    "钉钉",
+    "telegram",
+    "discord",
+    "slack",
+    "whatsapp",
+    "outlook",
+    "thunderbird",
+    "foxmail",
+    "gmail",
+    "webmail",
+    "邮箱",
+    "支付",
+    "付款",
+    "结算",
+    "下单",
+    "转账",
+    "汇款",
+    "收银台",
+    "提交订单",
+    "确认支付",
+    "立即购买",
+    "支付宝",
+    "alipay",
+    "checkout",
+    "payment",
+    "pay now",
+    "place order",
+    "transfer",
+)
+
+# Token-boundary regexes for short English words so "qqmusic" / "QQ音乐" / "Runtime" / "thumbnail" never false-match
+_QQ_CHAT_TITLE_RE = re.compile(
+    r"(?<![a-z0-9])qq(?![a-z0-9])(?!\s*(?:音乐|music|浏览器|browser|影音|player|游戏|game|拼音|输入法))",
+    re.I,
+)
+_TIM_CHAT_TITLE_RE = re.compile(r"(?<![a-z0-9])tim(?![a-z0-9])", re.I)
+_MAIL_TITLE_RE = re.compile(r"(?<![a-z0-9])(?:e-?mail|webmail|gmail|foxmail|mail)(?![a-z0-9])", re.I)
 
 # Whitelisted safe single keys & key combos -> (Win32 VK sequence, category, extended_main_key)
 SAFE_HOTKEY_SPECS: Dict[str, Tuple[Tuple[int, ...], str, bool]] = {
@@ -857,9 +960,10 @@ def build_desktop_tool_declarations() -> List[Dict[str, Any]]:
             "name": "desktop_type_text",
             "description": (
                 "向当前活动窗口或指定窗口输入中英文文本（通过剪贴板安全粘贴并恢复原剪贴板）。"
-                "当 press_enter=false 时为低风险直做；当 press_enter=true（会立即回车发送/提交）时为高风险动作，"
-                "必须先拿到 requires_confirmation 返回的 confirmation_token 并口头征得用户明确同意后，"
-                "再携带 confirmed=true 与 confirmation_token 调用执行。"
+                "支持可选 clear_first=true（粘贴前先发 Ctrl+A 全选清空输入框原有残留文字，搜索框换歌/重新搜索时强烈推荐）。"
+                "智能分级 press_enter=true：在非敏感搜索/编辑窗口（如 QQMusic.exe、网易云音乐、Chrome/Edge 常规搜索页、资源管理器、VS Code、记事本等）"
+                "判定为低风险搜索/换行操作直接放行；在对外发送/支付敏感窗口（微信/WeChat/QQ.exe/TIM/飞书/钉钉/Telegram/Discord/Slack/邮箱/支付结算等）"
+                "仍严格走高风险 30 秒一次性 confirmation_token 二次确认。"
             ),
             "parameters": {
                 "type": "OBJECT",
@@ -872,9 +976,13 @@ def build_desktop_tool_declarations() -> List[Dict[str, Any]]:
                         "type": "STRING",
                         "description": "可选：先切换并聚焦的目标窗口标题或进程名；留空则直接输入当前前台窗口。",
                     },
+                    "clear_first": {
+                        "type": "BOOLEAN",
+                        "description": "粘贴前是否先发 Ctrl+A 全选清空输入框原有残留文字再 Ctrl+V 粘贴（搜索框换歌/重新搜索时推荐设为 true）。默认 false。",
+                    },
                     "press_enter": {
                         "type": "BOOLEAN",
-                        "description": "输入后是否按下回车键（true 属于高风险动作，须先口头确认）。默认 false。",
+                        "description": "输入后是否按下回车键。非敏感搜索/编辑窗口直接放行；微信/QQ聊天/飞书/钉钉/邮箱/支付等对外发送窗口须先口头确认。默认 false。",
                     },
                     "confirmed": {
                         "type": "BOOLEAN",
@@ -1035,7 +1143,8 @@ def build_desktop_tool_declarations() -> List[Dict[str, Any]]:
                                 "amount": {"type": "NUMBER", "description": "scroll 滚动格数，默认 3。"},
                                 "text": {"type": "STRING", "description": "type_text 输入内容或 annotate 标注文字。"},
                                 "target_window": {"type": "STRING", "description": "type_text 可选目标窗口。"},
-                                "press_enter": {"type": "BOOLEAN", "description": "type_text 是否回车（true 属高风险）。"},
+                                "clear_first": {"type": "BOOLEAN", "description": "type_text 粘贴前是否先发 Ctrl+A 全选清空原有残留文字（搜索栏搜歌/重搜推荐 true）。默认 false。"},
+                                "press_enter": {"type": "BOOLEAN", "description": "type_text 是否回车（非敏感搜索/编辑窗直接放行；社交聊天/邮箱/支付窗口须口头二次确认）。"},
                                 "keys": {"type": "STRING", "description": "hotkey 白名单按键或组合键。"},
                                 "app_name": {"type": "STRING", "description": "open_app 应用名称。"},
                                 "query": {"type": "STRING", "description": "focus_window / window_action 窗口关键词。"},
@@ -1345,6 +1454,62 @@ def detect_high_risk_click(reason: str = "", high_risk: bool = False) -> Tuple[b
     return False, ""
 
 
+def classify_enter_risk(
+    win: Optional[Dict[str, Any]],
+    *,
+    target_hint: str = "",
+) -> Tuple[bool, str]:
+    """Classify whether `press_enter=True` on `win` is high-risk (outbound chat/mail/payment) or low-risk (search/edit).
+
+    Guarantees:
+    - Exact process/stem check (`qq.exe` != `qqmusic.exe`): QQMusic.exe, CloudMusic.exe, Chrome/Edge search,
+      Explorer, VS Code, Notepad, Obsidian are classified as low-risk search/newline enters.
+    - Outbound chat/mail apps (`WeChat`/`Weixin`/`QQ.exe`/`TIM`/`Feishu`/`Lark`/`DingTalk`/`Telegram`/
+      `Discord`/`Slack`/`Outlook`/`Thunderbird`/`Foxmail`) or payment/checkout/mail titles are strictly
+      classified as high-risk and require confirmation when `confirm_high_risk=True`.
+    - Fails closed (`True, "unknown_active_window"`) if neither window metadata nor target hint is available.
+    """
+    proc_raw = ""
+    title_raw = ""
+    if isinstance(win, dict):
+        proc_raw = str(win.get("process_name") or "").strip().lower()
+        title_raw = str(win.get("title") or "").strip().lower()
+
+    hint_raw = str(target_hint or "").strip().lower()
+
+    if not proc_raw and not title_raw and not hint_raw:
+        return True, "unknown_active_window"
+
+    # 1. Exact process name / stem matching (strictly separates qq.exe from qqmusic.exe!)
+    if proc_raw:
+        proc_base = os.path.basename(proc_raw)
+        proc_stem = proc_base[:-4] if proc_base.endswith(".exe") else proc_base
+        if proc_base in OUTBOUND_SEND_PROCESS_EXACT or proc_stem in OUTBOUND_SEND_PROCESS_EXACT:
+            return True, f"process:{proc_base}"
+
+    # 2. Check target_hint exact process/app token if window process wasn't matched
+    if hint_raw and not proc_raw:
+        hint_base = os.path.basename(hint_raw)
+        hint_stem = hint_base[:-4] if hint_base.endswith(".exe") else hint_base
+        if hint_base in OUTBOUND_SEND_PROCESS_EXACT or hint_stem in OUTBOUND_SEND_PROCESS_EXACT:
+            return True, f"target_hint:{hint_base}"
+
+    # 3. Title (and fallback hint) keyword + token-boundary matching (catches web chat/mail & payment pages)
+    text_to_scan = title_raw if title_raw else hint_raw
+    if text_to_scan:
+        for kw in OUTBOUND_SEND_TITLE_KEYWORDS:
+            if kw in text_to_scan:
+                return True, f"title:{kw}"
+        if _QQ_CHAT_TITLE_RE.search(text_to_scan):
+            return True, "title:qq"
+        if _TIM_CHAT_TITLE_RE.search(text_to_scan):
+            return True, "title:tim"
+        if _MAIL_TITLE_RE.search(text_to_scan):
+            return True, "title:mail"
+
+    return False, "non_sensitive_window"
+
+
 def normalize_and_validate_hotkey(keys: Any) -> Dict[str, Any]:
     """Normalize a hotkey string/list and classify it against explicit blocklist & safe allowlist."""
     if isinstance(keys, (list, tuple)):
@@ -1451,6 +1616,7 @@ class DesktopExecutor(Protocol):
         text: str,
         *,
         press_enter: bool = False,
+        clear_first: bool = False,
         target_window: Optional[Dict[str, Any]] = None,
         is_aborted: Callable[[], bool],
     ) -> Dict[str, Any]: ...
@@ -1512,6 +1678,7 @@ class NullBlockedDesktopExecutor:
         text: str,
         *,
         press_enter: bool = False,
+        clear_first: bool = False,
         target_window: Optional[Dict[str, Any]] = None,
         is_aborted: Callable[[], bool],
     ) -> Dict[str, Any]:
@@ -1608,6 +1775,7 @@ if os.name == "nt":
     _VK_RBUTTON = 0x02
     _VK_ESCAPE = 0x1B
     _VK_CONTROL = 0x11
+    _VK_A = 0x41
     _VK_V = 0x56
     _VK_RETURN = 0x0D
 
@@ -2232,6 +2400,7 @@ class Win32DesktopExecutor:
         text: str,
         *,
         press_enter: bool = False,
+        clear_first: bool = False,
         target_window: Optional[Dict[str, Any]] = None,
         is_aborted: Callable[[], bool],
     ) -> Dict[str, Any]:
@@ -2255,6 +2424,18 @@ class Win32DesktopExecutor:
         try:
             if is_aborted():
                 return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+            if clear_first:
+                self._send_key_combo(
+                    [
+                        (_VK_CONTROL, 0),
+                        (_VK_A, 0),
+                        (_VK_A, _KEYEVENTF_KEYUP),
+                        (_VK_CONTROL, _KEYEVENTF_KEYUP),
+                    ]
+                )
+                time.sleep(0.03)
+                if is_aborted():
+                    return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
             self._send_key_combo(
                 [
                     (_VK_CONTROL, 0),
@@ -2270,6 +2451,7 @@ class Win32DesktopExecutor:
             return {
                 "ok": True,
                 "chars": len(text),
+                "clear_first": bool(clear_first),
                 "press_enter": bool(press_enter),
                 "target_window": target_window.get("title") if isinstance(target_window, dict) else "",
                 "clipboard_restored": True,
@@ -3601,18 +3783,66 @@ class DesktopActionManager:
 
         return self._run_guarded("desktop_web_search", "low", _exec)
 
+    def _resolve_active_window_for_type_text(self) -> Optional[Dict[str, Any]]:
+        """Best-effort inspection of the current foreground business window for smart press_enter classification."""
+        fg_fn = getattr(self._executor, "get_foreground_window", None)
+        if callable(fg_fn):
+            try:
+                fg = fg_fn(self_pid=self._self_pid)
+            except TypeError:
+                try:
+                    fg = fg_fn()
+                except Exception:
+                    fg = None
+            except Exception:
+                fg = None
+            if isinstance(fg, dict) and not is_self_parasite_window(fg, self_pid=self._self_pid):
+                return fg
+        meta = self._resolve_fresh_capture_meta()
+        if isinstance(meta, dict) and (meta.get("window_title") or meta.get("process_name")):
+            return {
+                "hwnd": int(meta.get("hwnd") or 0),
+                "title": str(meta.get("window_title") or ""),
+                "process_name": str(meta.get("process_name") or ""),
+            }
+        top_fn = getattr(self._executor, "get_top_business_window", None)
+        if callable(top_fn):
+            try:
+                tw = top_fn(self_pid=self._self_pid)
+            except TypeError:
+                try:
+                    tw = top_fn()
+                except Exception:
+                    tw = None
+            except Exception:
+                tw = None
+            if isinstance(tw, dict) and not is_self_parasite_window(tw, self_pid=self._self_pid):
+                return tw
+        try:
+            wins = self._executor.list_windows("") or []
+        except Exception:
+            wins = []
+        for w in wins:
+            if not isinstance(w, dict) or w.get("minimized") is True or w.get("visible") is False:
+                continue
+            if is_self_parasite_window(w, self_pid=self._self_pid) or is_protected_shell_window(w):
+                continue
+            return dict(w)
+        return None
+
     def desktop_type_text(
         self,
         text: str,
         target_window: str = "",
         press_enter: bool = False,
+        clear_first: bool = False,
         confirmed: bool = False,
         confirmation_token: str = "",
     ) -> Dict[str, Any]:
         raw_text = "" if text is None else str(text)
         target_q = str(target_window or "").strip()
         do_enter = bool(press_enter)
-        risk_level = "high" if do_enter else "low"
+        do_clear = bool(clear_first)
 
         def _exec(is_aborted: Callable[[], bool]) -> Dict[str, Any]:
             if not raw_text:
@@ -3632,58 +3862,115 @@ class DesktopActionManager:
                     self._record_event(
                         tool="desktop_type_text",
                         status="error",
-                        risk_level=risk_level,
+                        risk_level="high" if do_enter else "low",
                         summary=f"输入失败，未找到目标窗口：{target_q}",
                     )
                     return {"ok": False, "error_code": "window_not_found", "error": f"未找到目标窗口「{target_q}」。"}
 
+            active_win = matched_win if matched_win is not None else self._resolve_active_window_for_type_text()
+            is_sensitive_enter = False
+            enter_risk_reason = "no_enter"
             if do_enter:
-                tgt_desc = matched_win.get("title", target_q) if matched_win else "当前活动窗口"
+                is_sensitive_enter, enter_risk_reason = classify_enter_risk(active_win, target_hint=target_q)
+            effective_risk = "high" if (do_enter and is_sensitive_enter) else "low"
+
+            if do_enter and is_sensitive_enter:
+                tgt_desc = (
+                    (matched_win.get("title") if matched_win else "")
+                    or (active_win.get("title") if isinstance(active_win, dict) else "")
+                    or target_q
+                    or "当前活动窗口"
+                )
                 preview = raw_text[:40] + ("…" if len(raw_text) > 40 else "")
-                fp = json.dumps({"text": raw_text, "target": target_q.lower(), "press_enter": True}, ensure_ascii=False, sort_keys=True)
+                fp = json.dumps(
+                    {
+                        "text": raw_text,
+                        "target": target_q.lower(),
+                        "press_enter": True,
+                        "clear_first": do_clear,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
                 gate = self._check_or_issue_confirmation(
                     tool_name="desktop_type_text",
                     fingerprint=fp,
                     summary=f"向「{tgt_desc}」输入并回车发送：「{preview}」",
                     confirmed=bool(confirmed),
                     confirmation_token=str(confirmation_token or ""),
-                    meta={"target_window": tgt_desc, "press_enter": True, "chars": len(raw_text)},
+                    meta={
+                        "target_window": tgt_desc,
+                        "press_enter": True,
+                        "clear_first": do_clear,
+                        "chars": len(raw_text),
+                        "enter_risk_reason": enter_risk_reason,
+                    },
                 )
                 if gate is not None:
+                    gate["enter_risk_level"] = "high"
+                    gate["enter_risk_reason"] = enter_risk_reason
                     return gate
 
-            res = self._executor.type_text(
-                raw_text,
-                press_enter=do_enter,
-                target_window=matched_win,
-                is_aborted=is_aborted,
-            )
+            try:
+                res = self._executor.type_text(
+                    raw_text,
+                    press_enter=do_enter,
+                    clear_first=do_clear,
+                    target_window=matched_win,
+                    is_aborted=is_aborted,
+                )
+            except TypeError:
+                res = self._executor.type_text(
+                    raw_text,
+                    press_enter=do_enter,
+                    target_window=matched_win,
+                    is_aborted=is_aborted,
+                )
             if res.get("ok"):
-                tgt_desc = matched_win.get("title", "") if matched_win else "当前窗口"
+                tgt_desc = (
+                    (matched_win.get("title", "") if matched_win else "")
+                    or (active_win.get("title", "") if isinstance(active_win, dict) else "")
+                    or "当前窗口"
+                )
+                res.setdefault("clear_first", do_clear)
+                res["enter_risk_level"] = effective_risk
+                res["enter_risk_reason"] = enter_risk_reason
                 self._record_event(
                     tool="desktop_type_text",
                     status="executed",
-                    risk_level=risk_level,
-                    summary=f"已向「{tgt_desc}」输入 {len(raw_text)} 字" + ("并回车" if do_enter else ""),
-                    detail={"target_window": tgt_desc, "chars": len(raw_text), "press_enter": do_enter},
+                    risk_level=effective_risk,
+                    summary=(
+                        f"已向「{tgt_desc}」"
+                        + ("清空并" if do_clear else "")
+                        + f"输入 {len(raw_text)} 字"
+                        + ("并回车" if do_enter else "")
+                    ),
+                    detail={
+                        "target_window": tgt_desc,
+                        "chars": len(raw_text),
+                        "clear_first": do_clear,
+                        "press_enter": do_enter,
+                        "enter_risk_level": effective_risk,
+                        "enter_risk_reason": enter_risk_reason,
+                    },
                 )
             elif res.get("aborted"):
                 self._record_event(
                     tool="desktop_type_text",
                     status="emergency_stopped",
-                    risk_level=risk_level,
+                    risk_level=effective_risk,
                     summary="输入文本动作已急停中止",
                 )
             else:
                 self._record_event(
                     tool="desktop_type_text",
                     status="error",
-                    risk_level=risk_level,
+                    risk_level=effective_risk,
                     summary=f"输入文本失败：{res.get('error', '')}",
                 )
             return res
 
-        return self._run_guarded("desktop_type_text", risk_level, _exec)
+        return self._run_guarded("desktop_type_text", "low", _exec)
 
     def desktop_close_window(
         self,
@@ -4165,6 +4452,20 @@ class DesktopActionManager:
                 with self._state_lock:
                     self._turn_click_count += 1
                     new_count = self._turn_click_count
+                click_marker_info: Optional[Dict[str, Any]] = None
+                if self._overlay_manager is not None:
+                    flash_fn = getattr(self._overlay_manager, "flash_click_marker", None)
+                    if callable(flash_fn):
+                        try:
+                            click_marker_info = flash_fn(
+                                px,
+                                py,
+                                duration_s=0.45,
+                                color="red",
+                                button=clean_button,
+                            )
+                        except Exception:
+                            click_marker_info = None
                 btn_label = {"left": "左键点击", "double": "双击", "right": "右键点击"}.get(clean_button, clean_button)
                 detail_str = f"（{clean_reason}）" if clean_reason else ""
                 self._record_event(
@@ -4185,6 +4486,7 @@ class DesktopActionManager:
                         "window_title": win_desc,
                         "turn_click_count": new_count,
                         "max_click_steps": max_steps,
+                        "click_marker_flashed": bool(isinstance(click_marker_info, dict) and click_marker_info.get("ok")),
                     },
                 )
                 return {
@@ -4202,6 +4504,7 @@ class DesktopActionManager:
                     "window_title": win_desc,
                     "turn_click_count": new_count,
                     "max_click_steps": max_steps,
+                    "click_marker": click_marker_info,
                 }
             if res.get("aborted"):
                 self._record_event(
@@ -4748,6 +5051,7 @@ class DesktopActionManager:
                             str(raw_step.get("text") or ""),
                             target_window=str(raw_step.get("target_window") or ""),
                             press_enter=bool(raw_step.get("press_enter", False)),
+                            clear_first=bool(raw_step.get("clear_first", False)),
                             confirmed=bool(raw_step.get("confirmed", False)),
                             confirmation_token=str(raw_step.get("confirmation_token") or ""),
                         )
@@ -4941,6 +5245,7 @@ class DesktopActionManager:
                 str(params.get("text") or ""),
                 target_window=str(params.get("target_window") or ""),
                 press_enter=bool(params.get("press_enter", False)),
+                clear_first=bool(params.get("clear_first", False)),
                 confirmed=bool(params.get("confirmed", False)),
                 confirmation_token=str(params.get("confirmation_token") or ""),
             )

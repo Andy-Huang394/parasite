@@ -153,6 +153,17 @@ class MockDesktopExecutor:
                 "rect": (200, 150, 1000, 750),
             },
             {
+                "hwnd": 1010,
+                "title": "微信",
+                "process_name": "Weixin.exe",
+                "class_name": "WeChatMainWndForPC",
+                "pid": 2010,
+                "minimized": False,
+                "maximized": False,
+                "work_area": (0, 0, 1920, 1040),
+                "rect": (300, 120, 1180, 820),
+            },
+            {
                 "hwnd": 1004,
                 "title": "Orca - Workspace",
                 "process_name": "Orca.exe",
@@ -804,27 +815,27 @@ def run_unit_tests() -> None:
         assert mock_exec.clipboard_content == orig_clip, "Clipboard was not restored!"
         assert len(mock_exec.typed_events) == 1 and mock_exec.typed_events[0]["target_window"] == "项目设计文档 - Obsidian"
 
-        # 4. High-risk confirmation token flow: desktop_type_text(press_enter=True)
-        r_type_hi = mgr.desktop_type_text("请发送这条消息", target_window="Obsidian", press_enter=True)
+        # 4. High-risk confirmation token flow: desktop_type_text(press_enter=True) on sensitive chat window (WeChat/Weixin)
+        r_type_hi = mgr.desktop_type_text("请发送这条消息", target_window="微信", press_enter=True)
         assert r_type_hi["ok"] is False and r_type_hi["requires_confirmation"] is True, r_type_hi
         tok_type = r_type_hi["confirmation_token"]
         assert tok_type.startswith("dc_"), tok_type
         assert len(mock_exec.typed_events) == 1  # Not executed yet
 
         # Forged / missing / mismatched tokens MUST be rejected
-        r_forged = mgr.desktop_type_text("请发送这条消息", target_window="Obsidian", press_enter=True, confirmed=True, confirmation_token="dc_forged")
+        r_forged = mgr.desktop_type_text("请发送这条消息", target_window="微信", press_enter=True, confirmed=True, confirmation_token="dc_forged")
         assert r_forged["ok"] is False and r_forged["error_code"] == "invalid_or_expired_token", r_forged
-        r_mismatch = mgr.desktop_type_text("篡改内容", target_window="Obsidian", press_enter=True, confirmed=True, confirmation_token=tok_type)
+        r_mismatch = mgr.desktop_type_text("篡改内容", target_window="微信", press_enter=True, confirmed=True, confirmation_token=tok_type)
         assert r_mismatch["ok"] is False and r_mismatch["error_code"] == "token_mismatch", r_mismatch
         assert len(mock_exec.typed_events) == 1
 
         # Valid confirmation executes once
-        r_type_ok = mgr.desktop_type_text("请发送这条消息", target_window="Obsidian", press_enter=True, confirmed=True, confirmation_token=tok_type)
+        r_type_ok = mgr.desktop_type_text("请发送这条消息", target_window="微信", press_enter=True, confirmed=True, confirmation_token=tok_type)
         assert r_type_ok["ok"] is True and r_type_ok["press_enter"] is True, r_type_ok
         assert len(mock_exec.typed_events) == 2
 
         # Replay of consumed token MUST fail
-        r_replay = mgr.desktop_type_text("请发送这条消息", target_window="Obsidian", press_enter=True, confirmed=True, confirmation_token=tok_type)
+        r_replay = mgr.desktop_type_text("请发送这条消息", target_window="微信", press_enter=True, confirmed=True, confirmation_token=tok_type)
         assert r_replay["ok"] is False and r_replay["error_code"] == "invalid_or_expired_token", r_replay
 
         # Expired token test (TTL = 0.35s in this unit manager)

@@ -43,7 +43,7 @@ from screen_frames import (
 )
 
 
-SCREEN_OVERLAY_VERSION = 37
+SCREEN_OVERLAY_VERSION = 38
 SCREEN_OVERLAY_TOOL_NAME = "desktop_annotate"
 SCREEN_OVERLAY_TOOL_NAMES: Tuple[str, ...] = (SCREEN_OVERLAY_TOOL_NAME,)
 
@@ -52,6 +52,11 @@ ANNOTATE_SCOPES: Tuple[str, ...] = ("window", "screen")
 DEFAULT_ANNOTATE_DURATION_S = 12.0
 MIN_ANNOTATE_DURATION_S = 1.0
 MAX_ANNOTATE_DURATION_S = 60.0
+DEFAULT_CLICK_MARKER_DURATION_S = 0.45
+MIN_CLICK_MARKER_DURATION_S = 0.1
+MAX_CLICK_MARKER_DURATION_S = 3.0
+DEFAULT_CLICK_MARKER_RADIUS_PX = 20
+MAX_ACTIVE_CLICK_MARKERS = 6
 MAX_ACTIVE_ANNOTATIONS = 20
 MAX_OVERLAY_AUDIT_LOG = 30
 
@@ -404,6 +409,34 @@ def render_annotations_rgba(
             if ann.text:
                 _draw_pill_label(lx1, ly1, ann.text, ann.rgb, above=False)
 
+        elif ann.action == "click_marker":
+            rad = max(10, min(48, abs(lx2 - lx1) or DEFAULT_CLICK_MARKER_RADIUS_PX))
+            # Soft outer glow ring
+            draw.ellipse(
+                [lx1 - rad - 3, ly1 - rad - 3, lx1 + rad + 3, ly1 + rad + 3],
+                fill=None,
+                outline=(r, g, b, 92),
+                width=4,
+            )
+            # Crisp main targeting circle
+            draw.ellipse(
+                [lx1 - rad, ly1 - rad, lx1 + rad, ly1 + rad],
+                fill=(r, g, b, 34),
+                outline=(r, g, b, 248),
+                width=3,
+            )
+            # Center pinpoint dot & subtle cardinal ticks
+            draw.ellipse(
+                [lx1 - 3, ly1 - 3, lx1 + 3, ly1 + 3],
+                fill=(r, g, b, 255),
+            )
+            tick_in = max(5, rad - 6)
+            tick_out = rad + 5
+            draw.line([(lx1 - tick_out, ly1), (lx1 - tick_in, ly1)], fill=(r, g, b, 210), width=2)
+            draw.line([(lx1 + tick_in, ly1), (lx1 + tick_out, ly1)], fill=(r, g, b, 210), width=2)
+            draw.line([(lx1, ly1 - tick_out), (lx1, ly1 - tick_in)], fill=(r, g, b, 210), width=2)
+            draw.line([(lx1, ly1 + tick_in), (lx1, ly1 + tick_out)], fill=(r, g, b, 210), width=2)
+
     return img
 
 
@@ -422,6 +455,8 @@ class MockOverlayBackend:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.render_calls: List[Dict[str, Any]] = []
+        self.click_marker_events: List[Dict[str, Any]] = []
+        self._seen_click_marker_ids: set[str] = set()
         self.clear_calls: int = 0
         self.closed: bool = False
         self.visible: bool = False
@@ -435,12 +470,29 @@ class MockOverlayBackend:
             self.active_annotations = items
             self.last_screen_rect = tuple(int(v) for v in screen_rect)  # type: ignore[assignment]
             self.visible = len(items) > 0
+            now_ts = round(time.time(), 3)
+            for item in items:
+                if item.get("action") == "click_marker":
+                    mid = str(item.get("id") or "")
+                    if mid and mid not in self._seen_click_marker_ids:
+                        self._seen_click_marker_ids.add(mid)
+                        self.click_marker_events.append(
+                            {
+                                "id": mid,
+                                "x_px": item["x1_px"],
+                                "y_px": item["y1_px"],
+                                "color": item["color"],
+                                "duration_s": item["duration_s"],
+                                "button": item.get("text", "left"),
+                                "ts": now_ts,
+                            }
+                        )
             self.render_calls.append(
                 {
                     "count": len(items),
                     "annotations": items,
                     "screen_rect": list(screen_rect),
-                    "ts": round(time.time(), 3),
+                    "ts": now_ts,
                 }
             )
         return {
@@ -903,11 +955,15 @@ class ScreenOverlayManager:
 
         self._lock = threading.RLock()
         self._annotations: List[OverlayAnnotation] = []
+        self._click_markers: List[OverlayAnnotation] = []
         self._expiry_timer: Optional[threading.Timer] = None
         self._audit_log: Deque[Dict[str, Any]] = deque(maxlen=MAX_OVERLAY_AUDIT_LOG)
+        self._click_marker_history: Deque[Dict[str, Any]] = deque(maxlen=MAX_OVERLAY_AUDIT_LOG)
         self._last_event: Optional[Dict[str, Any]] = None
+        self._last_click_marker: Optional[Dict[str, Any]] = None
         self._total_drawn: int = 0
         self._total_cleared: int = 0
+        self._click_marker_count: int = 0
         self._closed: bool = False
 
     def _emit_event(self, evt: Dict[str, Any]) -> None:
@@ -987,13 +1043,17 @@ class ScreenOverlayManager:
                 pass
             self._expiry_timer = None
 
+    def _all_render_items_locked(self) -> List[OverlayAnnotation]:
+        return list(self._annotations) + list(self._click_markers)
+
     def _schedule_next_expiry_locked(self) -> None:
         self._cancel_timer_locked()
-        if not self._enable_expiry_timer or self._closed or not self._annotations:
+        all_items = self._all_render_items_locked()
+        if not self._enable_expiry_timer or self._closed or not all_items:
             return
         now = time.monotonic()
-        soonest = min(a.expires_at for a in self._annotations)
-        delay = max(0.05, soonest - now + 0.02)
+        soonest = min(a.expires_at for a in all_items)
+        delay = max(0.02, soonest - now + 0.015)
         timer = threading.Timer(delay, self.prune_expired)
         timer.daemon = True
         timer.name = "parasite-overlay-expiry"
@@ -1001,27 +1061,33 @@ class ScreenOverlayManager:
         timer.start()
 
     def prune_expired(self) -> int:
-        """Remove expired annotations and re-render or hide overlay if needed."""
+        """Remove expired annotations and transient click markers, re-rendering or hiding overlay."""
         with self._lock:
             now = time.monotonic()
-            before = len(self._annotations)
+            before_ann = len(self._annotations)
+            before_clk = len(self._click_markers)
             self._annotations = [a for a in self._annotations if a.expires_at > now]
-            removed = before - len(self._annotations)
-            remaining = list(self._annotations)
-            if removed > 0:
-                self._total_cleared += removed
+            self._click_markers = [m for m in self._click_markers if m.expires_at > now]
+            removed_ann = before_ann - len(self._annotations)
+            removed_clk = before_clk - len(self._click_markers)
+            removed_total = removed_ann + removed_clk
+            remaining_all = self._all_render_items_locked()
+            if removed_ann > 0:
+                self._total_cleared += removed_ann
             self._schedule_next_expiry_locked()
-        if removed > 0:
-            if remaining:
-                self._backend.render(remaining, self._resolve_virtual_screen_rect())
+        if removed_total > 0:
+            if remaining_all:
+                self._backend.render(remaining_all, self._resolve_virtual_screen_rect())
             else:
                 self._backend.clear()
-        return removed
+        return removed_total
 
     def clear(self, reason: str = "manual_clear") -> Dict[str, Any]:
         with self._lock:
             cleared = len(self._annotations)
+            cleared_markers = len(self._click_markers)
             self._annotations.clear()
+            self._click_markers.clear()
             self._cancel_timer_locked()
             self._total_cleared += cleared
         b_res = self._backend.clear()
@@ -1030,6 +1096,7 @@ class ScreenOverlayManager:
                 "action": "clear",
                 "reason": str(reason or "clear"),
                 "cleared_count": cleared,
+                "cleared_click_markers": cleared_markers,
                 "active_count": 0,
                 "summary": f"已清空屏幕标注（共 {cleared} 项）",
             }
@@ -1039,7 +1106,100 @@ class ScreenOverlayManager:
             "action": "clear",
             "reason": str(reason or "clear"),
             "cleared_count": cleared,
+            "cleared_click_markers": cleared_markers,
             "active_count": 0,
+            "backend": b_res.get("backend", ""),
+        }
+
+    def flash_click_marker(
+        self,
+        px: int,
+        py: int,
+        *,
+        duration_s: float = DEFAULT_CLICK_MARKER_DURATION_S,
+        color: str = "red",
+        button: str = "left",
+        radius: int = DEFAULT_CLICK_MARKER_RADIUS_PX,
+    ) -> Dict[str, Any]:
+        """Flash a lightweight click-through red targeting ring at physical `(px, py)` for ~0.45s.
+
+        Never steals focus, never blocks mouse input, and in mock/isolated mode only records
+        the event without creating any real Win32 window.
+        """
+        try:
+            dur = float(duration_s)
+            if not math.isfinite(dur):
+                dur = DEFAULT_CLICK_MARKER_DURATION_S
+        except (TypeError, ValueError):
+            dur = DEFAULT_CLICK_MARKER_DURATION_S
+        dur = round(max(MIN_CLICK_MARKER_DURATION_S, min(MAX_CLICK_MARKER_DURATION_S, dur)), 3)
+        rad = max(10, min(48, int(radius)))
+        px_i, py_i = int(px), int(py)
+        btn = str(button or "left").strip().lower() or "left"
+        rgb, color_hex = parse_overlay_color(color or "red")
+
+        now = time.monotonic()
+        marker = OverlayAnnotation(
+            ann_id=f"clk_{uuid.uuid4().hex[:8]}",
+            action="click_marker",
+            x1_px=px_i,
+            y1_px=py_i,
+            x2_px=px_i + rad,
+            y2_px=py_i + rad,
+            text=btn,
+            rgb=rgb,
+            color_hex=color_hex,
+            scope="screen",
+            created_at=now,
+            expires_at=now + dur,
+            duration_s=dur,
+        )
+
+        marker_meta = {
+            "id": marker.ann_id,
+            "action": "click_marker",
+            "x_px": px_i,
+            "y_px": py_i,
+            "radius": rad,
+            "button": btn,
+            "color": color_hex,
+            "duration_s": dur,
+            "ts": round(time.time(), 3),
+        }
+
+        with self._lock:
+            self._annotations = [a for a in self._annotations if a.expires_at > now]
+            self._click_markers = [m for m in self._click_markers if m.expires_at > now]
+            self._click_markers.append(marker)
+            if len(self._click_markers) > MAX_ACTIVE_CLICK_MARKERS:
+                self._click_markers = self._click_markers[-MAX_ACTIVE_CLICK_MARKERS:]
+            self._click_marker_count += 1
+            self._last_click_marker = dict(marker_meta)
+            self._click_marker_history.appendleft(dict(marker_meta))
+            render_items = self._all_render_items_locked()
+            self._schedule_next_expiry_locked()
+
+        screen_rect = self._resolve_virtual_screen_rect()
+        b_res = self._backend.render(render_items, screen_rect)
+        if not b_res.get("ok"):
+            return {
+                "ok": False,
+                "error_code": str(b_res.get("error_code") or "click_marker_render_failed"),
+                "error": str(b_res.get("error") or "点击定位红圈渲染失败。"),
+            }
+
+        self._emit_event(
+            {
+                **marker_meta,
+                "active_count": len(self._annotations),
+                "summary": f"点击落点闪圈：({px_i}, {py_i}) · {dur}s",
+            }
+        )
+        return {
+            "ok": True,
+            **marker_meta,
+            "click_through": True,
+            "no_activate": True,
             "backend": b_res.get("backend", ""),
         }
 
@@ -1133,15 +1293,17 @@ class ScreenOverlayManager:
 
         with self._lock:
             self._annotations = [a for a in self._annotations if a.expires_at > now]
+            self._click_markers = [m for m in self._click_markers if m.expires_at > now]
             self._annotations.append(ann)
             if len(self._annotations) > MAX_ACTIVE_ANNOTATIONS:
                 self._annotations = self._annotations[-MAX_ACTIVE_ANNOTATIONS:]
             self._total_drawn += 1
             active_list = list(self._annotations)
+            render_items = self._all_render_items_locked()
             self._schedule_next_expiry_locked()
 
         screen_rect = self._resolve_virtual_screen_rect()
-        b_res = self._backend.render(active_list, screen_rect)
+        b_res = self._backend.render(render_items, screen_rect)
         if not b_res.get("ok"):
             return {
                 "ok": False,
@@ -1204,17 +1366,22 @@ class ScreenOverlayManager:
         with self._lock:
             now = time.monotonic()
             active = [a.to_dict(now) for a in self._annotations]
+            active_markers = [m.to_dict(now) for m in self._click_markers]
             return {
                 "ready": True,
                 "version": SCREEN_OVERLAY_VERSION,
                 "tools": list(SCREEN_OVERLAY_TOOL_NAMES),
                 "supported_actions": list(ANNOTATE_ACTIONS),
                 "default_duration_s": DEFAULT_ANNOTATE_DURATION_S,
+                "click_marker_default_duration_s": DEFAULT_CLICK_MARKER_DURATION_S,
                 "ex_style": OVERLAY_REQUIRED_EX_STYLE,
                 "click_through": True,
                 "no_activate": True,
                 "active_count": len(active),
                 "active_annotations": active,
+                "active_click_markers": active_markers,
+                "click_marker_count": self._click_marker_count,
+                "last_click_marker": dict(self._last_click_marker) if self._last_click_marker else None,
                 "total_drawn": self._total_drawn,
                 "total_cleared": self._total_cleared,
                 "last_event": dict(self._last_event) if self._last_event else None,
@@ -1224,6 +1391,7 @@ class ScreenOverlayManager:
         with self._lock:
             self._closed = True
             self._annotations.clear()
+            self._click_markers.clear()
             self._cancel_timer_locked()
         try:
             self._backend.close()

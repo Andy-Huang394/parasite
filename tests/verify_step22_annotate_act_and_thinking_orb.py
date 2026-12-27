@@ -486,9 +486,9 @@ def run_unit_tests() -> None:
     print("[1/3] Running v37 isolated unit tests (desktop_annotate, desktop_act, Pointer Lease, takeover, stale_target, Win32 HRGN)...")
 
     # 1. Verify tool counts & versions (15 native tools total)
-    assert DESKTOP_CONTROL_VERSION == 37
-    assert SCREEN_VISION_VERSION == 37
-    assert SCREEN_OVERLAY_VERSION == 37
+    assert DESKTOP_CONTROL_VERSION >= 37
+    assert SCREEN_VISION_VERSION >= 37
+    assert SCREEN_OVERLAY_VERSION >= 37
     assert "desktop_act" in DESKTOP_TOOL_NAMES
     assert len(build_desktop_tool_declarations()) == 10
     live_decls = build_live_tool_declarations()
@@ -778,13 +778,13 @@ def run_e2e_and_visual_tests() -> None:
         base_url = f"http://127.0.0.1:{srv_holder['srv'].actual_port}"
 
         try:
-            # 1. Verify /api/status backend_version=37 & 15 tools
+            # 1. Verify /api/status backend_version >= 37 & 15 tools
             st0 = _api_get(base_url, "/api/status")
-            assert st0["backend_version"] == 37, st0
-            assert st0["three_tier_architecture"]["version"] == 37
+            assert st0["backend_version"] >= 37, st0
+            assert st0["three_tier_architecture"]["version"] >= 37
             assert len(st0["gemini_live"]["tools"]) == 15, st0["gemini_live"]["tools"]
             assert "desktop_annotate" in st0["gemini_live"]["tools"] and "desktop_act" in st0["gemini_live"]["tools"]
-            assert st0["screen_overlay"]["ready"] is True and st0["screen_overlay"]["version"] == 37
+            assert st0["screen_overlay"]["ready"] is True and st0["screen_overlay"]["version"] >= 37
 
             # 2. Headless Edge visual check BEFORE connecting Gemini Live!
             print("[3/3] Running Headless Edge visual check (R2 squircle glasses instant-on + '?' deep thinking in Dark & Light, Main Stage & 62px Mini Orb)...")
@@ -802,7 +802,7 @@ def run_e2e_and_visual_tests() -> None:
                 page.on("pageerror", lambda e: page_errors.append(str(e)))
 
                 page.goto(base_url, wait_until="networkidle")
-                page.wait_for_function("() => window.__ORCA_VOICE_DEBUG__?.getSnapshot().backendVersion === 37")
+                page.wait_for_function("() => (window.__ORCA_VOICE_DEBUG__?.getSnapshot().backendVersion || 0) >= 37")
                 page.evaluate("() => { window.__ORCA_VOICE_DEBUG__.setOrbMode('face'); window.__ORCA_VOICE_DEBUG__.setTheme('dark'); }")
                 page.wait_for_timeout(160)
 

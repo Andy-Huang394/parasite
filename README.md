@@ -58,6 +58,10 @@
 ## 核心亮点
 
 - **并列双语音引擎一键切换（本地双脑模式 ↔ Gemini Live 全双工）**：默认使用**本地双脑模式**（CPU ASR + Breeze TTS + 三层双脑），可在设置抽屉第 2 页顶部液态墨滴滑块一键切换为 **Gemini Live 全双工**（基于 `aiohttp` WebSocket 直连 `BidiGenerateContent`）：16kHz PCM ~100ms 块实时直推、24kHz PCM 零转码直通播放与电平驱动（不占 Breeze 显存、不占本地 ASR CPU）、实时双语字幕与毫秒级打断清空，并原生集成 **15 项原生工具（按需看屏 `look_at_screen` + 透明屏幕标注 `desktop_annotate` + 10 项桌面快手/连招工具 + 3 项后台 Orca 慢脑工具）**。
+- **v38 0–1000 视觉坐标网格标尺、智能分级回车、`clear_first` 清空重输与 0.45s 点击定位红圈反馈**：
+  - **0–1000 视觉坐标网格标尺（`screen_frames.py`）**：`look_at_screen` 截帧默认开启 `grid_overlay=True`（持续盯屏保持默认关闭以免干扰日常视觉）；严格在 64×36 去重哈希与 `_last_frame_image` 原始内存缓存完成后，仅在发往 Gemini Live 的内存 JPEG 副本上用 Pillow 绘制极轻半透明 100 间隔红线、50 间隔四边短刻度与上/左 `100..900` 高对比小胶囊，绝不落盘、绝不污染点击前局部像素块比对缓存，让模型能精准读出搜索框与按钮的十位数中心坐标。
+  - **智能分级 `press_enter=True` 与 `clear_first=True`（`desktop_actions.py`）**：精确区分对外发送/支付敏感窗口（`WeChat`/`Weixin`/`QQ.exe`/`TIM`/`Feishu`/`Lark`/`DingTalk`/`Telegram`/`Discord`/`Slack`/`Outlook`/`Thunderbird`/`Foxmail`/邮箱/支付/付款/结算/下单/转账等，严格精确区分 `qq.exe` 与 `qqmusic.exe` 绝不误伤）与非敏感搜索/编辑窗口（`QQMusic.exe`/`CloudMusic`/Chrome·Edge 常规搜索页/资源管理器/VS Code/记事本等）：敏感窗继续强制走 30 秒一次性 `confirmation_token` 口头二次确认，非敏感搜索/编辑窗直接放行回车；新增可选 `clear_first=True` 在粘贴前先发 `Ctrl+A` 全选清空输入框残留文字再 `Ctrl+V` 粘贴。
+  - **点击落点 0.45s 定位红圈瞬时反馈（`screen_overlay.py`）**：`desktop_click` 与 `desktop_act` 点击步骤成功后，通过透明点击穿透层（`flash_click_marker`）在真实物理点击坐标处闪现约 0.45 秒定位红圈，不抢焦点、不挡鼠标，一眼看清 AI 落点。
 - **v37 圆润方框留白眼镜、问号疑惑深度思考与 sayhand 中层体验（屏幕画框标注 + 批量连招 + 防错点校验 + 不抢鼠标与人类接管即停）**：
   - **悬浮球与主舞台表情精修**：
     - **圆润方框留白眼镜（Squircle）**：戴镜时双竖眼平滑微缩至约 58% 高度（宽约 82%）并自动对齐宽松圆润方框镜片中心（上下左右通透留白、精致鼻梁桥、镜腿微露与 45° 反光微扫），暗/浅双主题自动反色，打开「持续盯屏」开关即刻弹簧戴镜（不依赖 Gemini Live 连线状态），关闭即刻摘下，单次 `look_at_screen` 触发 1.3s 轻巧戴一下再摘下。
@@ -247,9 +251,9 @@ orca-voice-companion-ui/
 ├── dual_brain.py                 # Tier 2 快脑主备自动故障转移与 SharedContextLedger
 ├── chat_backends.py              # Gemini Native / OpenAI Compat / Ollama 流式客户端 + Keep-Alive
 ├── gemini_live_client.py         # Gemini Live (BidiGenerateContent) 全双工 WebSocket 客户端、15 原生工具与长会话续命
-├── screen_frames.py              # v37 屏幕视觉内存截帧（高 DPI 物理 bbox、内存 PIL 帧缓存、局部像素比对 compare_patch_at 与稳定等待）
-├── screen_overlay.py             # v37 透明点击穿透 Win32 屏幕标注覆盖层（desktop_annotate：画框/箭头/文字/清空 + 自动过期与 Esc 急停清空）
-├── desktop_actions.py            # v37 桌面快手操控（Computer Use · 10 项标准库工具：desktop_act 批量连招/不抢鼠标/人类接管即停/防错点校验 + 三级安全护栏）
+├── screen_frames.py              # v38 屏幕视觉内存截帧（0–1000 坐标网格标尺、高 DPI 物理 bbox、无污染内存 PIL 原图缓存、compare_patch_at 与稳定等待）
+├── screen_overlay.py             # v38 透明点击穿透 Win32 屏幕标注与 0.45s 点击定位红圈（desktop_annotate + flash_click_marker + 自动过期与 Esc 急停清空）
+├── desktop_actions.py            # v38 桌面快手操控（Computer Use · 10 项标准库工具：智能分级 press_enter / clear_first / desktop_act 批量连招 / 不抢鼠标 / 防错点校验）
 ├── orca_targets.py               # Orca Bot / Session 只读发现与切窗聚焦计划
 ├── agent_command_policy.py       # 高危命令拦截、交付物识别与口语化清洗提炼
 ├── progress_observer.py          # 后台任务里程碑进度观察器
@@ -267,7 +271,7 @@ orca-voice-companion-ui/
 ├── web/                          # 前端静态资源（index.html / styles.css / app.js / sphere.js / audio-player.js / window-shell.js / assets/）
 ├── scripts/
 │   └── download_models.py        # 本地 CPU 语音模型一键下载脚本（支持 --hf-mirror）
-├── tests/                        # 25 套隔离自动化回归测试（0 WinMM / 0 真实外发 / 0 真实截屏与桌面操控 / 0 控制台报错）
+├── tests/                        # 27 套隔离自动化回归测试（0 WinMM / 0 真实外发 / 0 真实截屏与桌面操控 / 0 控制台报错）
 ├── docs/images/                  # 脱敏界面预览图
 ├── presets.example.json          # 脱敏通用音色预设模板
 ├── requirements.txt              # Python 运行依赖
@@ -278,7 +282,7 @@ orca-voice-companion-ui/
 
 ## 自动化回归测试
 
-全部 25 套隔离回归脚本位于 [`tests/`](tests/) 目录，全程使用内存假麦桩（`--fake-mic`）、Mock 抓帧器、Mock 桌面执行器与本地模拟服务（`--offline-breeze`），保证 **0 WinMM 硬件调用、0 真实截屏与桌面操控、0 真实外部发送、0 控制台错误、0 污染本机配置**：
+全部 27 套隔离回归脚本位于 [`tests/`](tests/) 目录，全程使用内存假麦桩（`--fake-mic`）、Mock 抓帧器、Mock 桌面执行器与本地模拟服务（`--offline-breeze`），保证 **0 WinMM 硬件调用、0 真实截屏与桌面操控、0 真实外部发送、0 控制台错误、0 污染本机配置**：
 
 ```powershell
 # 运行单个端到端验收示例（需安装 playwright 与 Microsoft Edge）
@@ -288,6 +292,8 @@ python -B tests/verify_step18_desktop_computer_use.py
 python -B tests/verify_step19_screen_vision_resumption.py
 python -B tests/verify_step20_glasses_watch_ux.py
 python -B tests/verify_step21_visual_click_and_hotkeys.py
+python -B tests/verify_step22_annotate_act_and_thinking_orb.py
+python -B tests/verify_step23_grid_ruler_and_smart_enter.py
 ```
 
 ---

@@ -3074,6 +3074,7 @@ class VoiceCompanionBridge:
                             dedupe=True,
                             trigger="continuous_watch",
                             emit_dedupe_event=False,
+                            grid_overlay=False,
                         )
                         if res.get("ok") and not res.get("deduped") and res.get("jpeg_bytes"):
                             sent = self._live_client.send_image_frame(res["jpeg_bytes"], mime_type="image/jpeg")
@@ -3440,6 +3441,7 @@ class VoiceCompanionBridge:
                 dedupe=False,
                 trigger="tool_look_at_screen",
                 focus=req_focus,
+                grid_overlay=True,
             )
             if not cap.get("ok") or not cap.get("jpeg_bytes"):
                 err_code = str(cap.get("error_code") or "capture_failed")
@@ -3498,7 +3500,8 @@ class VoiceCompanionBridge:
                 "width": int(cap.get("width") or 0),
                 "height": int(cap.get("height") or 0),
                 "elapsed_ms": cap.get("elapsed_ms"),
-                "note": "最新屏幕帧已发送，请基于画面回答，小字看不清请明说不要瞎猜",
+                "grid_overlay": bool(cap.get("grid_overlay", True)),
+                "note": "最新屏幕帧已发送（画面边缘已标注 0–1000 精确坐标网格标尺，点击前请对照刻度读准十位坐标，不要估算整百；小字看不清请明说不要瞎猜）",
             }
             if req_focus:
                 tool_resp["focus"] = req_focus[:120]
@@ -4697,7 +4700,7 @@ class VoiceCompanionBridge:
             )
             return {
                 "type": "init",
-                "backend_version": 37,
+                "backend_version": 38,
                 "voice_engine_mode": self.voice_engine.voice_engine_mode,
                 "gemini_live": self.get_gemini_live_snapshot(),
                 "desktop_control": self.get_desktop_control_snapshot(),
@@ -4714,7 +4717,7 @@ class VoiceCompanionBridge:
                 "dual_brain": dual_snap,
                 "decision_router": dr_snap,
                 "three_tier_architecture": {
-                    "version": 37,
+                    "version": 38,
                     "ready": True,
                     "decision_router_backend": dr_snap["backend"],
                     "decision_router_labels": dr_snap["labels"],

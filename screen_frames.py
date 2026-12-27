@@ -29,13 +29,15 @@ import time
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 try:
-    from PIL import Image, ImageGrab
+    from PIL import Image, ImageDraw, ImageFont, ImageGrab
 except ImportError:  # pragma: no cover - Pillow checked at runtime
     Image = None  # type: ignore
+    ImageDraw = None  # type: ignore
+    ImageFont = None  # type: ignore
     ImageGrab = None  # type: ignore
 
 
-SCREEN_VISION_VERSION = 37
+SCREEN_VISION_VERSION = 38
 SCREEN_VISION_TOOL_NAME = "look_at_screen"
 SCREEN_VISION_TOOL_NAMES: Tuple[str, ...] = (SCREEN_VISION_TOOL_NAME,)
 DEFAULT_PATCH_RADIUS = 32
@@ -110,6 +112,8 @@ def build_screen_vision_tool_declarations() -> List[Dict[str, Any]]:
             "name": SCREEN_VISION_TOOL_NAME,
             "description": (
                 "【按需看屏】实时截取用户当前屏幕画面并推送到本次会话，用于查看报错、界面、窗口、网页或代码。"
+                "返回画面边缘自动叠加极轻半透明的 0–1000 归一化坐标网格标尺（100 间隔参考线 + 50 间隔边缘刻度 + 100..900 高对比数字胶囊），"
+                "方便在调用 desktop_click / desktop_act 前精确读出目标中心十位数坐标。"
                 "【严格触发边界】闲聊、普通问答或用户未提及屏幕画面时严禁调用；"
                 "仅当用户明确提到屏幕、报错、界面、这个窗口、当前页面或说「你看」「看一下屏幕」「帮我看看这啥意思」等指代当前画面时才调用。"
                 "默认 scope='window' 仅截取当前活动业务窗口（自动跳过 parasite 自身窗口，字更清、省 Token）；"
@@ -562,13 +566,159 @@ def _default_pillow_grabber(
     return ImageGrab.grab(bbox=bbox, all_screens=all_screens)
 
 
+_GRID_FONT_CACHE: Dict[int, Any] = {}
+
+
+def _load_grid_font(size_px: int = 11) -> Any:
+    if ImageFont is None:
+        return None
+    cached = _GRID_FONT_CACHE.get(size_px)
+    if cached is not None:
+        return cached
+    win_dir = os.environ.get("WINDIR", r"C:\Windows")
+    candidates = (
+        os.path.join(win_dir, "Fonts", "segoeuib.ttf"),
+        os.path.join(win_dir, "Fonts", "segoeui.ttf"),
+        os.path.join(win_dir, "Fonts", "arialbd.ttf"),
+        os.path.join(win_dir, "Fonts", "arial.ttf"),
+        os.path.join(win_dir, "Fonts", "consolab.ttf"),
+    )
+    font_obj: Any = None
+    for path in candidates:
+        if os.path.isfile(path):
+            try:
+                font_obj = ImageFont.truetype(path, size_px)
+                break
+            except Exception:
+                continue
+    if font_obj is None:
+        try:
+            font_obj = ImageFont.load_default()
+        except Exception:
+            font_obj = None
+    _GRID_FONT_CACHE[size_px] = font_obj
+    return font_obj
+
+
+def draw_coordinate_grid_overlay(img: "Image.Image") -> "Image.Image":
+    """Draw a lightweight translucent 0-1000 normalized coordinate grid ruler onto a copy of `img`.
+
+    STRICT ISOLATION:
+    - Operates strictly in RAM on a copied RGBA buffer; NEVER mutates `img` and NEVER writes to disk.
+    - Major lines every 100 units (`100..900`) in rgba(255, 70, 70, 68).
+    - Edge ticks every 50 units (`50..950`) along all 4 edges.
+    - High-contrast compact pill badges (`100..900`) along top and left edges plus subtle light
+      intersection markers so vision models can read target centers to the nearest tens digit.
+    """
+    if Image is None or ImageDraw is None:
+        return img.convert("RGB")
+    base = img.convert("RGBA")
+    w, h = base.size
+    if w < 64 or h < 64:
+        return base.convert("RGB")
+
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay, "RGBA")
+
+    line_rgba = (255, 70, 70, 68)
+    major_tick_rgba = (255, 60, 60, 210)
+    minor_tick_rgba = (255, 70, 70, 165)
+    cross_rgba = (255, 70, 70, 115)
+    pill_bg_rgba = (196, 28, 28, 206)
+    pill_border_rgba = (255, 255, 255, 175)
+    pill_text_rgba = (255, 255, 255, 250)
+
+    # 1. Major grid reference lines at 100, 200, ..., 900
+    major_xs: List[Tuple[int, int]] = []
+    major_ys: List[Tuple[int, int]] = []
+    for val in range(100, 1000, 100):
+        px = max(0, min(w - 1, int(round((val / 1000.0) * w))))
+        py = max(0, min(h - 1, int(round((val / 1000.0) * h))))
+        major_xs.append((val, px))
+        major_ys.append((val, py))
+        draw.line([(px, 0), (px, h - 1)], fill=line_rgba, width=1)
+        draw.line([(0, py), (w - 1, py)], fill=line_rgba, width=1)
+
+    # 2. Short edge tick marks every 50 units along all 4 edges
+    for val in range(50, 1000, 50):
+        is_major = (val % 100) == 0
+        t_len = 10 if is_major else 6
+        t_col = major_tick_rgba if is_major else minor_tick_rgba
+        px = max(0, min(w - 1, int(round((val / 1000.0) * w))))
+        py = max(0, min(h - 1, int(round((val / 1000.0) * h))))
+        # Top & bottom edges
+        draw.line([(px, 0), (px, min(h - 1, t_len))], fill=t_col, width=1)
+        draw.line([(px, max(0, h - 1 - t_len)), (px, h - 1)], fill=t_col, width=1)
+        # Left & right edges
+        draw.line([(0, py), (min(w - 1, t_len), py)], fill=t_col, width=1)
+        draw.line([(max(0, w - 1 - t_len), py), (w - 1, py)], fill=t_col, width=1)
+
+    # 3. Subtle center cross ticks at major intersections (300/500/700) to anchor mid-screen reading
+    for vx, px in major_xs:
+        if vx not in (300, 500, 700):
+            continue
+        for vy, py in major_ys:
+            if vy not in (300, 500, 700):
+                continue
+            arm = 4
+            draw.line([(max(0, px - arm), py), (min(w - 1, px + arm), py)], fill=cross_rgba, width=1)
+            draw.line([(px, max(0, py - arm)), (px, min(h - 1, py + arm))], fill=cross_rgba, width=1)
+
+    # 4. Compact high-contrast numeric pill labels (100..900) on top and left edges
+    font_size = 12 if w >= 1100 else (11 if w >= 720 else 9)
+    font = _load_grid_font(font_size)
+
+    def _draw_coord_pill(cx: int, cy: int, text: str, *, anchor_top: bool) -> None:
+        try:
+            tb = draw.textbbox((0, 0), text, font=font)
+            tw = max(8, tb[2] - tb[0])
+            th = max(8, tb[3] - tb[1])
+            tx_off, ty_off = tb[0], tb[1]
+        except Exception:
+            tw, th = len(text) * 6, 10
+            tx_off, ty_off = 0, 0
+        pad_x, pad_y = 3, 1
+        pw = tw + pad_x * 2
+        ph = th + pad_y * 2
+        if anchor_top:
+            bx1 = max(2, min(w - pw - 2, cx - pw // 2))
+            by1 = 2
+        else:
+            bx1 = 2
+            by1 = max(2, min(h - ph - 2, cy - ph // 2))
+        bx2 = min(w - 1, bx1 + pw)
+        by2 = min(h - 1, by1 + ph)
+        try:
+            draw.rounded_rectangle(
+                [bx1, by1, bx2, by2],
+                radius=3,
+                fill=pill_bg_rgba,
+                outline=pill_border_rgba,
+                width=1,
+            )
+        except Exception:
+            draw.rectangle([bx1, by1, bx2, by2], fill=pill_bg_rgba, outline=pill_border_rgba)
+        draw.text((bx1 + pad_x - tx_off, by1 + pad_y - ty_off), text, fill=pill_text_rgba, font=font)
+
+    for val, px in major_xs:
+        _draw_coord_pill(px, 2, str(val), anchor_top=True)
+    for val, py in major_ys:
+        _draw_coord_pill(2, py, str(val), anchor_top=False)
+
+    return Image.alpha_composite(base, overlay).convert("RGB")
+
+
 def _encode_image_to_jpeg(
     img: "Image.Image",
     *,
     max_width: int = DEFAULT_MAX_WIDTH,
     quality: int = DEFAULT_JPEG_QUALITY,
+    grid_overlay: bool = False,
 ) -> Tuple[bytes, int, int, str, bytes]:
-    """Resize if wider than `max_width`, encode RGB JPEG in RAM, and compute 64x36 signature."""
+    """Resize if wider than `max_width`, compute 64x36 signature on the clean frame,
+    optionally overlay the 0-1000 coordinate grid ruler ONLY on the outgoing JPEG copy,
+    and encode RGB JPEG strictly in RAM.
+    """
     if Image is None:
         raise RuntimeError("Pillow 未安装，无法编码 JPEG。")
     rgb = img.convert("RGB")
@@ -576,9 +726,11 @@ def _encode_image_to_jpeg(
         new_h = max(1, int(round(rgb.height * (max_width / float(rgb.width)))))
         resample = getattr(Image, "Resampling", Image).LANCZOS
         rgb = rgb.resize((int(max_width), new_h), resample=resample)
+    # STRICT ORDER: compute 64x36 dedupe signature BEFORE drawing any coordinate grid overlay!
     sig_md5, thumb_bytes = compute_frame_signature(rgb)
+    encode_img = draw_coordinate_grid_overlay(rgb) if grid_overlay else rgb
     buf = io.BytesIO()
-    rgb.save(buf, format="JPEG", quality=max(30, min(95, int(quality))), optimize=False)
+    encode_img.save(buf, format="JPEG", quality=max(30, min(95, int(quality))), optimize=False)
     jpeg_bytes = buf.getvalue()
     return jpeg_bytes, rgb.width, rgb.height, sig_md5, thumb_bytes
 
@@ -909,6 +1061,7 @@ def capture_frame_detailed(
     max_width: int = DEFAULT_MAX_WIDTH,
     quality: int = DEFAULT_JPEG_QUALITY,
     dedupe: bool = True,
+    grid_overlay: bool = False,
     grabber: Optional[Callable[..., Any]] = None,
     window_provider: Optional[Callable[[], Sequence[Dict[str, Any]]]] = None,
     sensitive_keywords: Sequence[str] = DEFAULT_SENSITIVE_KEYWORDS,
@@ -1043,10 +1196,13 @@ def capture_frame_detailed(
             }
         raw_img = Image.open(io.BytesIO(raw_img))
 
+    # Preserve clean original RGB frame BEFORE any grid overlay so pre-click patch comparisons are never contaminated
+    cached_rgb = raw_img.convert("RGB")
     jpeg_bytes, width, height, sig_md5, thumb_bytes = _encode_image_to_jpeg(
-        raw_img,
+        cached_rgb,
         max_width=max_width,
         quality=quality,
+        grid_overlay=bool(grid_overlay),
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
@@ -1074,7 +1230,6 @@ def capture_frame_detailed(
         height=height,
     )
 
-    cached_rgb = raw_img.convert("RGB")
     if dedupe_state is not None:
         dedupe_state["last_frame_image"] = cached_rgb
         prev_md5 = dedupe_state.get("last_md5")
@@ -1142,6 +1297,7 @@ def capture_frame_detailed(
         "width": width,
         "height": height,
         "elapsed_ms": elapsed_ms,
+        "grid_overlay": bool(grid_overlay),
         "jpeg_bytes": jpeg_bytes,
     }
 
@@ -1153,6 +1309,7 @@ def capture_frame(
     dedupe: bool = True,
     grabber: Optional[Callable[..., Any]] = None,
     *,
+    grid_overlay: bool = False,
     window_provider: Optional[Callable[[], Sequence[Dict[str, Any]]]] = None,
     sensitive_keywords: Sequence[str] = DEFAULT_SENSITIVE_KEYWORDS,
     self_pid: Optional[int] = None,
@@ -1169,6 +1326,7 @@ def capture_frame(
         max_width=max_width,
         quality=quality,
         dedupe=dedupe,
+        grid_overlay=grid_overlay,
         grabber=grabber,
         window_provider=window_provider,
         sensitive_keywords=sensitive_keywords,
@@ -1445,8 +1603,15 @@ class ScreenVisionManager:
         trigger: str = "tool_look_at_screen",
         focus: str = "",
         emit_dedupe_event: bool = False,
+        grid_overlay: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Execute a policy-checked, in-memory screen frame capture."""
+        """Execute a policy-checked, in-memory screen frame capture.
+
+        By default (`grid_overlay=None`), the 0-1000 coordinate grid ruler is enabled ONLY for
+        on-demand `look_at_screen` (`trigger == 'tool_look_at_screen'`) and kept OFF for
+        continuous watch to avoid visual clutter during passive monitoring.
+        """
+        eff_grid_overlay = (trigger == "tool_look_at_screen") if grid_overlay is None else bool(grid_overlay)
         with self._lock:
             enabled = self.screen_vision_enabled
             eff_scope = normalize_scope(scope, default=self.default_scope)
@@ -1483,6 +1648,7 @@ class ScreenVisionManager:
                 max_width=mw,
                 quality=jq,
                 dedupe=dedupe,
+                grid_overlay=eff_grid_overlay,
                 grabber=self._grabber,
                 window_provider=self._window_provider,
                 sensitive_keywords=kws,
@@ -1582,6 +1748,7 @@ class ScreenVisionManager:
             "width": w,
             "height": h,
             "elapsed_ms": capture_res.get("elapsed_ms"),
+            "grid_overlay": bool(capture_res.get("grid_overlay", False)),
             "frames_sent": total_sent,
             "summary": f"已发帧（{scope_label} · {title} · {w}×{h} · {size_kb}KB）",
         }
@@ -1597,6 +1764,8 @@ class ScreenVisionManager:
                 "screen_vision_enabled": self.screen_vision_enabled,
                 "continuous_watch_enabled": self.continuous_watch_enabled,
                 "continuous_watch_running": self._watch_running,
+                "grid_overlay_for_look_at_screen": True,
+                "grid_overlay_for_continuous_watch": False,
                 "default_scope": self.default_scope,
                 "supported_scopes": list(SUPPORTED_CAPTURE_SCOPES),
                 "max_width": self.max_width,
