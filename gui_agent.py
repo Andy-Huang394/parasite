@@ -48,12 +48,13 @@ from chat_backends import (
 from desktop_actions import (
     DESKTOP_CONTROL_VERSION,
     DesktopActionManager,
+    clean_app_or_window_query,
     local_desktop_control_config_path,
 )
 from screen_frames import ScreenVisionManager, normalize_scope
 
 
-GUI_AGENT_VERSION = 40
+GUI_AGENT_VERSION = 42
 OPERATE_DESKTOP_TOOL_NAME = "operate_desktop"
 
 DEFAULT_GUI_PRIMARY_MODEL = "gemini-3-flash-preview"
@@ -63,6 +64,7 @@ DEFAULT_GUI_MAX_CLICK_STEPS = 12
 DEFAULT_GUI_TIMEOUT_S = 30.0
 DEFAULT_GUI_THINKING_LEVEL = "low"
 DEFAULT_GUI_CONFIRM_TTL_S = 30.0
+DEFAULT_PRIMARY_429_COOLDOWN_S = 600.0
 MAX_GUI_AUDIT_LOG = 30
 
 RECOMMENDED_GUI_AGENT_MODELS: Tuple[Dict[str, str], ...] = (
@@ -108,7 +110,7 @@ GUI_AGENT_VISION_SYSTEM_PROMPT = (
     '- {"action": "drag", "x1_norm": 200, "y1_norm": 200, "x2_norm": 500, "y2_norm": 200, "scope": "window"}\n'
     '- {"action": "open_app", "app_name": "应用名"}\n'
     '- {"action": "focus_window", "query": "窗口关键词"}\n'
-    '- {"action": "window_action", "window_action": "minimize|maximize|restore|snap_left|snap_right|center|show_desktop", "query": ""}\n'
+    '- {"action": "window_action", "window_action": "minimize|maximize|restore|snap_left|snap_right|center|show_desktop|shrink|enlarge|resize", "query": "", "scale": 0.8, "width_pct": 60, "height_pct": 70}\n'
     '- {"action": "close_window", "query": "窗口关键词"}\n'
     '- {"action": "web_search", "query": "搜索词", "engine": "google|bing|baidu|github|bilibili|youtube|zhihu|douyin"}\n'
     '- {"action": "annotate", "annotate_action": "draw_box|draw_arrow|label|clear", "x1": 100, "y1": 100, "x2": 300, "y2": 200, "text": "标注说明", "color": "cyan", "scope": "window"}\n'
@@ -134,7 +136,9 @@ GUI_AGENT_VISION_SYSTEM_PROMPT = (
     "若用户尚未确认，必须返回 `status=\"need_confirm\"` 并在 `confirm_summary` 写明待确认内容，"
     "同时可在 `steps` 中给出用户确认后要执行的步骤（不要擅自执行）。\n"
     "7. 屏幕画框标注：当用户要求圈出、标出、指向屏幕上某按钮或报错时，对照 0-1000 标尺使用 `annotate` 步骤，"
-    "执行完观察确认后返回 `status=\"done\"`。"
+    "执行完观察确认后返回 `status=\"done\"`。\n"
+    "8. 窗口缩放与多窗口消歧：调用 `window_action` 执行 `shrink`/`enlarge`/`resize` 后若返回 `resized=false`（`not_resizable_or_min_size_reached`），"
+    "必须直接返回 `status=\"done\"` 并在 `message` 中如实告知用户该窗口为固定大小或已触及最小尺寸限制，不要反复重试。"
 )
 
 
@@ -144,18 +148,20 @@ def build_operate_desktop_tool_declaration() -> Dict[str, Any]:
         "name": OPERATE_DESKTOP_TOOL_NAME,
         "description": (
             "【通用桌面视觉操控与屏幕标注引擎（嘴脑分离）】将一切本机桌面 GUI 操作统一交给独立视觉引擎（gui_agent）闭环执行："
-            "包括打开/切换/关闭/最小化/最大化/左半屏/右半屏/居中/显示桌面、切歌/暂停/调音量、"
+            "包括打开/切换/关闭/最小化/最大化/还原/左半屏/右半屏/居中/显示桌面/缩小一点/放大一点/调整大小、切歌/暂停/调音量、"
             "搜歌播放、网页搜索、点击按钮、输入文字、滚屏拖拽以及透明点击穿透屏幕画框/箭头标注。"
             "视觉引擎会自动看图、对照 0-1000 坐标标尺执行连招并再次看图验收真正生效后返回结果。"
             "若返回 `requires_confirmation=true` 和 `confirmation_token`，严禁擅自重试或声称完成，"
             "必须先用简短口语向用户确认，等用户明确同意后再携带 `confirmed=true` 与该 `confirmation_token` 重新调用。"
+            "若返回 `status='disambiguation_required'`（`multiple_windows_matched`）与 `candidates`、`selection_token`，"
+            "严禁盲切，应简短口语播报前 3-4 个编号与精简标题询问切到第几个，得到用户回复后携带 `selection_token` 与 `window_index`（或 `hwnd`）再次调用。"
         ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "goal": {
                     "type": "STRING",
-                    "description": "清晰完整的桌面操控或屏幕标注目标，例如「打开 QQ 音乐搜索并播放稻香」「把当前窗口放左半屏」「切下一首歌」「用红框标出报错按钮」。",
+                    "description": "清晰完整的桌面操控或屏幕标注目标，例如「打开 QQ 音乐搜索并播放稻香」「把当前窗口缩小一点」「把当前窗口放左半屏」「切下一首歌」「用红框标出报错按钮」。",
                 },
                 "app_hint": {
                     "type": "STRING",
@@ -168,6 +174,18 @@ def build_operate_desktop_tool_declaration() -> Dict[str, Any]:
                 "confirmation_token": {
                     "type": "STRING",
                     "description": "此前调用返回的 30 秒单次有效 confirmation_token；与 confirmed=true 配套使用。",
+                },
+                "selection_token": {
+                    "type": "STRING",
+                    "description": "此前调用返回 disambiguation_required 时的 30 秒有效 selection_token；与 window_index 或 hwnd 配套直达目标窗口。",
+                },
+                "window_index": {
+                    "type": "INTEGER",
+                    "description": "多窗口消歧时用户指定的候选编号（从 1 开始）。",
+                },
+                "hwnd": {
+                    "type": "INTEGER",
+                    "description": "可选：多窗口消歧后直接指定的窗口句柄。",
                 },
             },
             "required": ["goal"],
@@ -455,15 +473,35 @@ def _match_fast_path(goal: str, app_hint: str = "") -> Optional[Tuple[str, Dict[
         ("snap_left", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口)?(?:放到?|靠|移到)?左半屏|(?P<q2>.{0,24}?)(?:窗口)?左分屏)[。！!？?]*"),
         ("snap_right", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口)?(?:放到?|靠|移到)?右半屏|(?P<q2>.{0,24}?)(?:窗口)?右分屏)[。！!？?]*"),
         ("center", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口)?(?:屏幕)?居中|居中(?P<q2>.{0,24}?)(?:窗口)?)[。！!？?]*"),
+        ("shrink", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口|页面)?(?:缩小一点|缩小点|缩小|变小一点|变小|小一点)|(?:缩小一点|缩小点|缩小|变小一点|变小)(?P<q2>.{0,24}?)(?:窗口|页面)?)[。！!？?]*"),
+        ("enlarge", r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口|页面)?(?:放大一点|放大点|放大|变大一点|变大|大一点)|(?:放大一点|放大点|放大|变大一点|变大)(?P<q2>.{0,24}?)(?:窗口|页面)?)[。！!？?]*"),
     )
     for wa_op, pat in wa_patterns:
         m = re.fullmatch(pat, clean)
         if m:
             raw_q = next((v for v in m.groupdict().values() if v), "").strip()
-            if raw_q in ("当前", "这个", "当前这个", "它", "窗口"):
-                raw_q = ""
-            eff_q = raw_q or str(app_hint or "").strip()
+            if wa_op in ("shrink", "enlarge") and any(bad in raw_q for bad in ("声音", "音量", "字体", "字号", "图片", "画面", "网页")):
+                continue
+            cleaned_q = clean_app_or_window_query(raw_q)["cleaned"] if raw_q else ""
+            if raw_q in ("当前", "这个", "当前这个", "它", "窗口") or cleaned_q in ("当前", "这个", "它", "窗口"):
+                cleaned_q = ""
+            eff_q = cleaned_q or str(app_hint or "").strip()
             return ("window_action", {"action": wa_op, "query": eff_q})
+
+    # 3b. Explicit resize with percentage or scale (e.g. "把记事本窗口调整大小为60%" / "调整窗口大小到 70%")
+    m_resize = re.fullmatch(
+        r"(?:帮我|请)?(?:把(?P<q1>.{0,24}?)(?:窗口)?(?:调整大小|改大小|调整尺寸|缩放)(?:到|为)?|(?:调整大小|调整尺寸|缩放)(?P<q2>.{0,24}?)(?:窗口)?(?:到|为)?)\s*(?P<num>\d+(?:\.\d+)?)\s*(?P<pct>%|％|倍)?[。！!？?]*",
+        clean,
+    )
+    if m_resize:
+        raw_q = (m_resize.group("q1") or m_resize.group("q2") or "").strip()
+        cleaned_q = clean_app_or_window_query(raw_q)["cleaned"] if raw_q else ""
+        eff_q = cleaned_q or str(app_hint or "").strip()
+        val = float(m_resize.group("num"))
+        unit = m_resize.group("pct") or ""
+        if unit in ("%", "％"):
+            return ("window_action", {"action": "resize", "query": eff_q, "width_pct": val, "height_pct": val})
+        return ("window_action", {"action": "resize", "query": eff_q, "scale": val})
 
     # 4. Single-step explicit close window (still goes through desktop_close_window confirmation & self-protection!)
     m_close = re.fullmatch(
@@ -473,10 +511,38 @@ def _match_fast_path(goal: str, app_hint: str = "") -> Optional[Tuple[str, Dict[
     if m_close:
         raw_q = (m_close.group("q") or "").strip()
         if raw_q and raw_q not in ("声音", "音乐", "麦克风", "看屏", "盯屏", "连续对话", "静音"):
-            eff_q = "" if raw_q in ("当前", "这个", "当前这个") else raw_q
+            cleaned_q = clean_app_or_window_query(raw_q)["cleaned"]
+            eff_q = "" if raw_q in ("当前", "这个", "当前这个") else (cleaned_q or raw_q)
             eff_q = eff_q or str(app_hint or "").strip()
             if eff_q:
                 return ("close_window", {"query": eff_q})
+
+    # 5. Single-step explicit focus window (zero visual latency)
+    m_focus = re.fullmatch(
+        r"(?:帮我|请)?(?:切换到|切到|切回|切换回|转到|聚焦到|聚焦|回到|切去)(?P<q>.{1,28}?)[。！!？?]*",
+        clean,
+    )
+    if m_focus:
+        raw_q = (m_focus.group("q") or "").strip()
+        cleaned_q = clean_app_or_window_query(raw_q)["cleaned"] or raw_q
+        if cleaned_q and cleaned_q not in ("桌面", "下一首", "上一首", "本地模式", "本地双脑", "中文", "英文"):
+            return ("focus_window", {"query": cleaned_q})
+
+    # 6. Single-step explicit open app (zero visual latency; L1 running/tray -> L2 AppIndex -> L3 fuzzy)
+    m_open = re.fullmatch(
+        r"(?:帮我|请)?(?:打开|启动|开启)(?:一下)?(?P<q>.{1,28}?)[。！!？?]*",
+        clean,
+    )
+    if m_open:
+        raw_q = (m_open.group("q") or "").strip()
+        cleaned_q = clean_app_or_window_query(raw_q)["cleaned"] or raw_q
+        _NON_APP_OPEN_EXCLUDE = (
+            "麦克风", "麦", "连续对话", "免提", "看屏", "盯屏", "持续盯屏", "声音", "静音",
+            "防打扰", "免打扰", "设置抽屉", "控制台", "指挥台", "菜单", "右键菜单", "下拉框",
+            "网页", "链接", "这个按钮", "那个按钮",
+        )
+        if cleaned_q and not any(ex in raw_q or ex == cleaned_q for ex in _NON_APP_OPEN_EXCLUDE):
+            return ("open_app", {"app_name": cleaned_q})
 
     return None
 
@@ -498,6 +564,7 @@ class GuiAgentManager:
         allow_external: bool = True,
         enable_fast_path: bool = True,
         confirmation_ttl_s: float = DEFAULT_GUI_CONFIRM_TTL_S,
+        primary_429_cooldown_s: float = DEFAULT_PRIMARY_429_COOLDOWN_S,
         base_url: Optional[str] = None,
     ):
         self.desktop_actions = desktop_actions
@@ -511,6 +578,7 @@ class GuiAgentManager:
         self._allow_external = bool(allow_external)
         self._enable_fast_path = bool(enable_fast_path)
         self._confirmation_ttl_s = max(0.05, float(confirmation_ttl_s))
+        self._primary_429_cooldown_s = max(0.0, float(primary_429_cooldown_s))
 
         self._lock = threading.RLock()
         self._run_lock = threading.Lock()
@@ -522,6 +590,11 @@ class GuiAgentManager:
         self._abort_epoch: int = 0
         self._active_aborts: List[AbortToken] = []
         self._pending_confirmations: Dict[str, _PendingGuiConfirmation] = {}
+
+        # Primary HTTP 429 in-memory cooldown state (v42)
+        self._primary_cooldown_until: float = 0.0
+        self._primary_cooldown_model: str = ""
+        self._primary_cooldown_reason: str = ""
 
         # Live runtime telemetry
         self._active: bool = False
@@ -542,12 +615,32 @@ class GuiAgentManager:
             "succeeded": 0,
             "failed": 0,
             "need_confirm": 0,
+            "disambiguation_required": 0,
             "paused_by_user": 0,
             "emergency_stopped": 0,
             "fast_path_hits": 0,
             "failovers": 0,
+            "primary_429_hits": 0,
+            "cooldown_skips": 0,
         }
         self._load()
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return bool(self._active)
+
+    def clear_primary_cooldown(self) -> None:
+        with self._lock:
+            self._primary_cooldown_until = 0.0
+            self._primary_cooldown_model = ""
+            self._primary_cooldown_reason = ""
+
+    def _is_primary_in_cooldown_locked(self, primary: str, now: Optional[float] = None) -> Tuple[bool, float]:
+        cur = time.monotonic() if now is None else now
+        if self._primary_cooldown_model == primary and cur < self._primary_cooldown_until:
+            return True, max(0.0, self._primary_cooldown_until - cur)
+        return False, 0.0
 
     # ── Persistence under desktop-control.json -> "gui_agent" (zero secrets) ──
 
@@ -627,7 +720,12 @@ class GuiAgentManager:
     ) -> Dict[str, Any]:
         with self._lock:
             if primary_model is not None:
-                self.config.primary_model = _validate_model_id(primary_model, field_name="primary_model")
+                new_pm = _validate_model_id(primary_model, field_name="primary_model")
+                if new_pm != self.config.primary_model:
+                    self._primary_cooldown_until = 0.0
+                    self._primary_cooldown_model = ""
+                    self._primary_cooldown_reason = ""
+                self.config.primary_model = new_pm
             if fallback_model is not None:
                 self.config.fallback_model = _validate_model_id(
                     fallback_model, field_name="fallback_model", allow_empty=True
@@ -754,6 +852,8 @@ class GuiAgentManager:
         key, key_source = self._resolve_api_key()
         with self._lock:
             self._prune_expired_confirmations_locked()
+            primary = _strip_model_prefix(self.config.primary_model) or DEFAULT_GUI_PRIMARY_MODEL
+            cd_active, cd_rem = self._is_primary_in_cooldown_locked(primary)
             return {
                 "ready": True,
                 "version": GUI_AGENT_VERSION,
@@ -773,6 +873,11 @@ class GuiAgentManager:
                 "last_message": self._last_message,
                 "last_round_ms": self._last_round_ms,
                 "last_primary_error_reason": self._last_primary_error_reason,
+                "primary_cooldown_active": bool(cd_active),
+                "primary_cooldown_remaining_s": round(cd_rem, 1) if cd_active else 0.0,
+                "primary_cooldown_model": self._primary_cooldown_model if cd_active else "",
+                "primary_cooldown_reason": self._primary_cooldown_reason if cd_active else "",
+                "primary_cooldown_window_s": float(self._primary_429_cooldown_s),
                 "max_click_steps": DEFAULT_GUI_MAX_CLICK_STEPS,
                 "pending_confirmation_count": len(self._pending_confirmations),
                 "last_event": dict(self._last_event) if self._last_event else None,
@@ -871,10 +976,18 @@ class GuiAgentManager:
             primary = self.config.primary_model or DEFAULT_GUI_PRIMARY_MODEL
             fallback = self.config.fallback_model or ""
             thinking_level = self.config.thinking_level
+            in_cooldown, cd_remaining_s = self._is_primary_in_cooldown_locked(primary)
+            cd_reason = self._primary_cooldown_reason
 
-        models_to_try = [primary]
-        if fallback and fallback != primary:
-            models_to_try.append(fallback)
+        skipped_by_cooldown = bool(in_cooldown and fallback and fallback != primary)
+        if skipped_by_cooldown:
+            models_to_try = [fallback]
+            with self._lock:
+                self._stats["cooldown_skips"] += 1
+        else:
+            models_to_try = [primary]
+            if fallback and fallback != primary:
+                models_to_try.append(fallback)
 
         api_key_for_redact, _ = self._resolve_api_key()
         failover_info: Optional[Dict[str, Any]] = None
@@ -883,6 +996,18 @@ class GuiAgentManager:
         t_round_start = time.perf_counter()
         primary_ms: Optional[float] = None
         fallback_ms: Optional[float] = None
+
+        if skipped_by_cooldown:
+            primary_error_reason = f"http_429_cooldown({round(cd_remaining_s, 1)}s)"
+            failover_info = {
+                "from_model": primary,
+                "to_model": fallback,
+                "reason": "http_429_cooldown",
+                "skipped_primary_by_cooldown": True,
+                "cooldown_remaining_s": round(cd_remaining_s, 1),
+                "primary_error_reason": cd_reason or "http_429",
+                "primary_ms": 0.0,
+            }
 
         for idx, model_id in enumerate(models_to_try):
             if abort_token.is_cancelled():
@@ -919,7 +1044,7 @@ class GuiAgentManager:
                         abort_token=abort_token,
                     )
                 attempt_ms = round((time.perf_counter() - t_attempt) * 1000.0, 1)
-                if idx == 0:
+                if idx == 0 and not skipped_by_cooldown:
                     primary_ms = attempt_ms
                 else:
                     fallback_ms = attempt_ms
@@ -929,21 +1054,34 @@ class GuiAgentManager:
                     "primary_ms": primary_ms,
                     "fallback_ms": fallback_ms,
                     "primary_error_reason": primary_error_reason,
+                    "skipped_primary_by_cooldown": skipped_by_cooldown,
                 }
                 return plan, model_id, failover_info, round_meta
             except RequestAbortedError:
                 raise
             except Exception as exc:
                 attempt_ms = round((time.perf_counter() - t_attempt) * 1000.0, 1)
-                if idx == 0:
+                if idx == 0 and not skipped_by_cooldown:
                     primary_ms = attempt_ms
                 else:
                     fallback_ms = attempt_ms
                 last_exc = exc
                 retryable, reason = _is_retryable_vision_error(exc)
                 safe_err = _sanitize_vision_error(exc, api_key=api_key_for_redact)
-                if idx == 0:
+                is_429 = (
+                    (isinstance(exc, HTTPStatusError) and int(exc.status_code) == 429)
+                    or reason == "http_429"
+                    or "429" in safe_err
+                    or "resource_exhausted" in safe_err.lower()
+                )
+                if idx == 0 and not skipped_by_cooldown:
                     primary_error_reason = f"{reason}: {safe_err}" if safe_err else reason
+                    if is_429 and self._primary_429_cooldown_s > 0 and fallback and fallback != primary:
+                        with self._lock:
+                            self._primary_cooldown_until = time.monotonic() + self._primary_429_cooldown_s
+                            self._primary_cooldown_model = primary
+                            self._primary_cooldown_reason = safe_err or "http_429"
+                            self._stats["primary_429_hits"] += 1
                 if idx == 0 and len(models_to_try) > 1 and retryable:
                     failover_info = {
                         "from_model": model_id,
@@ -952,6 +1090,7 @@ class GuiAgentManager:
                         "primary_error_reason": primary_error_reason,
                         "primary_ms": primary_ms,
                         "error": safe_err,
+                        "cooldown_armed": bool(is_429 and self._primary_429_cooldown_s > 0),
                     }
                     with self._lock:
                         self._stats["failovers"] += 1
@@ -1065,8 +1204,91 @@ class GuiAgentManager:
                 "confirmation_token": "",
             }
 
+        if fp_kind == "open_app":
+            res = self.desktop_actions.desktop_open_app(fp_args["app_name"])
+            ok = bool(res.get("ok"))
+            msg = str(res.get("message") or res.get("error") or (f"已打开 {res.get('app_name') or fp_args['app_name']}" if ok else "打开应用失败"))
+            status = "done" if ok else ("blocked" if res.get("blocked") else "failed")
+            return {
+                "ok": ok,
+                "status": status,
+                "message": msg,
+                "rounds": 0,
+                "model_used": "fast_path",
+                "fast_path": True,
+                "steps_executed": [{"action": "open_app", "app_name": fp_args["app_name"]}],
+                "evidence": [res],
+                "requires_confirmation": False,
+                "confirmation_token": "",
+                **({"error_code": res["error_code"]} if res.get("error_code") else {}),
+                **({"candidates": res["candidates"], "fuzzy_fallback": bool(res.get("fuzzy_fallback"))} if res.get("candidates") else {}),
+            }
+
+        if fp_kind == "focus_window":
+            res = self.desktop_actions.desktop_focus_window(fp_args["query"])
+            if res.get("status") == "disambiguation_required" or res.get("error_code") == "multiple_windows_matched":
+                return {
+                    "ok": False,
+                    "status": "disambiguation_required",
+                    "error_code": "multiple_windows_matched",
+                    "query": str(res.get("query") or fp_args["query"]),
+                    "tool": str(res.get("tool") or "desktop_focus_window"),
+                    "candidates": list(res.get("candidates") or []),
+                    "selection_token": str(res.get("selection_token") or ""),
+                    "expires_in_s": int(res.get("expires_in_s") or 30),
+                    "message": str(res.get("message") or "匹配到多个同名窗口，请确认要切换到第几个。"),
+                    "rounds": 0,
+                    "model_used": "fast_path",
+                    "fast_path": True,
+                    "steps_executed": [],
+                    "evidence": [res],
+                    "requires_confirmation": False,
+                    "confirmation_token": "",
+                }
+            ok = bool(res.get("ok"))
+            msg = str(res.get("message") or res.get("error") or (f"已切换到窗口：{res.get('title') or fp_args['query']}" if ok else "切换窗口失败"))
+            status = "done" if ok else ("blocked" if res.get("blocked") else "failed")
+            return {
+                "ok": ok,
+                "status": status,
+                "message": msg,
+                "rounds": 0,
+                "model_used": "fast_path",
+                "fast_path": True,
+                "steps_executed": [{"action": "focus_window", "query": fp_args["query"]}],
+                "evidence": [res],
+                "requires_confirmation": False,
+                "confirmation_token": "",
+                **({"error_code": res["error_code"]} if res.get("error_code") else {}),
+            }
+
         if fp_kind == "window_action":
-            res = self.desktop_actions.desktop_window_action(fp_args["action"], fp_args.get("query", ""))
+            res = self.desktop_actions.desktop_window_action(
+                fp_args["action"],
+                fp_args.get("query", ""),
+                scale=fp_args.get("scale"),
+                width_pct=fp_args.get("width_pct"),
+                height_pct=fp_args.get("height_pct"),
+            )
+            if res.get("status") == "disambiguation_required" or res.get("error_code") == "multiple_windows_matched":
+                return {
+                    "ok": False,
+                    "status": "disambiguation_required",
+                    "error_code": "multiple_windows_matched",
+                    "query": str(res.get("query") or fp_args.get("query", "")),
+                    "tool": str(res.get("tool") or "desktop_window_action"),
+                    "candidates": list(res.get("candidates") or []),
+                    "selection_token": str(res.get("selection_token") or ""),
+                    "expires_in_s": int(res.get("expires_in_s") or 30),
+                    "message": str(res.get("message") or "匹配到多个同名窗口，请确认要操作第几个。"),
+                    "rounds": 0,
+                    "model_used": "fast_path",
+                    "fast_path": True,
+                    "steps_executed": [],
+                    "evidence": [res],
+                    "requires_confirmation": False,
+                    "confirmation_token": "",
+                }
             ok = bool(res.get("ok"))
             msg = str(res.get("message") or res.get("error") or ("窗口操作已完成" if ok else "窗口操作失败"))
             status = "done" if ok else ("blocked" if res.get("blocked") else "failed")
@@ -1081,6 +1303,7 @@ class GuiAgentManager:
                 "evidence": [res],
                 "requires_confirmation": False,
                 "confirmation_token": "",
+                **({"resized": res["resized"], "reason": res.get("reason", "")} if "resized" in res else {}),
                 **({"error_code": res["error_code"]} if res.get("error_code") else {}),
             }
 
@@ -1090,6 +1313,25 @@ class GuiAgentManager:
                 confirmed=confirmed,
                 confirmation_token=confirmation_token,
             )
+            if res.get("status") == "disambiguation_required" or res.get("error_code") == "multiple_windows_matched":
+                return {
+                    "ok": False,
+                    "status": "disambiguation_required",
+                    "error_code": "multiple_windows_matched",
+                    "query": str(res.get("query") or fp_args["query"]),
+                    "tool": str(res.get("tool") or "desktop_close_window"),
+                    "candidates": list(res.get("candidates") or []),
+                    "selection_token": str(res.get("selection_token") or ""),
+                    "expires_in_s": int(res.get("expires_in_s") or 30),
+                    "message": str(res.get("message") or "匹配到多个同名窗口，请确认要关闭第几个。"),
+                    "rounds": 0,
+                    "model_used": "fast_path",
+                    "fast_path": True,
+                    "steps_executed": [],
+                    "evidence": [res],
+                    "requires_confirmation": False,
+                    "confirmation_token": "",
+                }
             if res.get("requires_confirmation"):
                 return {
                     "ok": False,
@@ -1144,13 +1386,17 @@ class GuiAgentManager:
         confirmed: bool = False,
         confirmation_token: str = "",
         scope: Optional[str] = None,
+        selection_token: str = "",
+        window_index: Optional[int] = None,
+        hwnd: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Execute a natural-language desktop GUI goal in a closed visual observe->act->verify loop."""
         clean_goal = str(goal or "").strip()
         clean_hint = str(app_hint or "").strip()
         clean_tok = str(confirmation_token or "").strip()
+        clean_sel_tok = str(selection_token or "").strip()
 
-        if not clean_goal:
+        if not clean_goal and not clean_sel_tok and hwnd is None:
             return {
                 "ok": False,
                 "status": "failed",
@@ -1186,6 +1432,11 @@ class GuiAgentManager:
                 "confirmation_token": "",
             }
 
+        # Capture epoch tokens BEFORE waiting on _run_lock so an emergency_stop during queueing aborts cleanly
+        with self._lock:
+            entry_ga_epoch = self._abort_epoch
+        entry_dc_epoch = int(self.desktop_actions.snapshot().get("abort_epoch", 0))
+
         # Check pending GUI confirmation record first (when resuming after user verbal confirmation)
         resumed_confirm: Optional[_PendingGuiConfirmation] = None
         if confirmed and clean_tok:
@@ -1193,72 +1444,208 @@ class GuiAgentManager:
                 self._prune_expired_confirmations_locked()
                 resumed_confirm = self._pending_confirmations.pop(clean_tok, None)
 
-        # Conservative zero-vision fast path for unambiguous single-step operations
-        if self._enable_fast_path and resumed_confirm is None:
-            fp = _match_fast_path(clean_goal, clean_hint)
-            if fp is not None:
-                fp_kind, fp_args = fp
-                # If confirmed=True with a non-GUI token (e.g. close_window token from desktop_actions), fast_path handles it!
+        with self._run_lock:
+            # Verify abort epochs & master switch IMMEDIATELY after acquiring _run_lock
+            # (prevents queued fast_path or visual_loop from running after emergency_stop or falsely clearing _abort_flag!)
+            with self._lock:
+                ga_epoch_now = self._abort_epoch
+            dc_epoch_now = int(self.desktop_actions.snapshot().get("abort_epoch", 0))
+            if (
+                ga_epoch_now != entry_ga_epoch
+                or dc_epoch_now != entry_dc_epoch
+                or not self.desktop_actions.desktop_control_enabled
+            ):
+                with self._lock:
+                    self._last_goal = clean_goal[:120]
+                    self._last_status = "emergency_stopped"
+                    self._last_rounds = 0
+                    self._last_message = "排队期间触发急停，已中止操作。"
+                    self._stats["emergency_stopped"] += 1
+                self._emit_event(
+                    status="emergency_stopped",
+                    round_idx=0,
+                    model="fast_path",
+                    goal=clean_goal,
+                    summary="排队期间触发急停，已安全中止（未清除急停标志）",
+                    detail={"error_code": "emergency_stopped", "entry_epoch": entry_ga_epoch, "current_epoch": ga_epoch_now},
+                )
+                return {
+                    "ok": False,
+                    "status": "emergency_stopped",
+                    "aborted": True,
+                    "emergency_stopped": True,
+                    "error_code": "emergency_stopped",
+                    "message": "已触发急停，排队中的桌面操控已中止。",
+                    "rounds": 0,
+                    "model_used": "",
+                    "steps_executed": [],
+                    "evidence": [],
+                    "requires_confirmation": False,
+                    "confirmation_token": "",
+                }
+
+            # Direct window selection resolution after disambiguation_required (zero vision latency, lock+epoch protected)
+            if clean_sel_tok or (hwnd is not None and not clean_goal):
                 with self._lock:
                     self._stats["runs"] += 1
-                res = self._run_fast_path(
-                    fp_kind,
-                    fp_args,
-                    goal=clean_goal,
-                    confirmed=confirmed,
-                    confirmation_token=clean_tok,
+                self._set_active_state(True, goal=clean_goal or "选择目标窗口", round_idx=0, model="fast_path")
+                try:
+                    sel_res = self.desktop_actions.select_window(
+                        selection_token=clean_sel_tok,
+                        window_index=window_index,
+                        hwnd=hwnd,
+                        confirmed=confirmed,
+                        confirmation_token=clean_tok,
+                    )
+                finally:
+                    self._set_active_state(False)
+                ok = bool(sel_res.get("ok"))
+                status = (
+                    "need_confirm"
+                    if sel_res.get("requires_confirmation")
+                    else ("done" if ok else ("blocked" if sel_res.get("blocked") else "failed"))
                 )
+                msg = str(sel_res.get("message") or sel_res.get("error") or ("已切换到目标窗口" if ok else "选择目标窗口失败"))
                 with self._lock:
-                    self._last_goal = clean_goal
-                    self._last_status = res["status"]
+                    self._last_goal = (clean_goal or "选择目标窗口")[:120]
+                    self._last_status = status
                     self._last_rounds = 0
-                    self._last_model_used = res.get("model_used", "fast_path")
-                    self._last_message = res.get("message", "")
-                    if res["status"] == "done":
+                    self._last_model_used = "fast_path"
+                    self._last_message = msg[:200]
+                    if status == "done":
                         self._stats["succeeded"] += 1
-                    elif res["status"] == "need_confirm":
+                    elif status == "need_confirm":
                         self._stats["need_confirm"] += 1
                     else:
                         self._stats["failed"] += 1
                 self._emit_event(
-                    status="executed" if res["ok"] else res["status"],
+                    status="executed" if ok else ("pending_confirmation" if status == "need_confirm" else status),
                     round_idx=0,
                     model="fast_path",
-                    goal=clean_goal,
-                    summary=f"快速路径 · {res.get('message', clean_goal)}",
-                    detail={"fast_path": True, "kind": fp_kind},
+                    goal=clean_goal or "选择目标窗口",
+                    summary=f"窗口消歧直达 · {msg}",
+                    detail={"fast_path": True, "selection_token": clean_sel_tok},
                 )
-                return res
+                return {
+                    "ok": ok,
+                    "status": status,
+                    "message": msg,
+                    "rounds": 0,
+                    "model_used": "fast_path",
+                    "fast_path": True,
+                    "steps_executed": [{"action": "select_window", "selection_token": clean_sel_tok, "window_index": window_index, "hwnd": hwnd}],
+                    "evidence": [sel_res],
+                    "requires_confirmation": bool(sel_res.get("requires_confirmation", False)),
+                    "confirmation_token": str(sel_res.get("confirmation_token") or ""),
+                    **({"error_code": sel_res["error_code"]} if sel_res.get("error_code") else {}),
+                }
 
-        # If caller sent confirmed=True with a ga_ token that is missing/expired/cleared by emergency_stop -> reject!
-        if confirmed and resumed_confirm is None and (not clean_tok or clean_tok.startswith("ga_")):
-            err_code = "missing_confirmation_token" if not clean_tok else "invalid_or_expired_token"
-            msg = (
-                "高风险操作必须提供有效的 confirmation_token。"
-                if not clean_tok
-                else "确认令牌无效、已过期或已被急停清空，请重新确认后再执行。"
-            )
-            self._emit_event(
-                status="blocked",
-                goal=clean_goal,
-                summary=f"高风险确认令牌校验失败：{msg}",
-                detail={"error_code": err_code},
-            )
-            return {
-                "ok": False,
-                "status": "need_confirm",
-                "blocked": True,
-                "requires_confirmation": True,
-                "confirmation_token": "",
-                "error_code": err_code,
-                "message": msg,
-                "rounds": 0,
-                "model_used": "",
-                "steps_executed": [],
-                "evidence": [],
-            }
+            # Conservative zero-vision fast path for unambiguous single-step operations (now strictly under _run_lock + epoch guard!)
+            if self._enable_fast_path and resumed_confirm is None:
+                fp = _match_fast_path(clean_goal, clean_hint)
+                if fp is not None:
+                    fp_kind, fp_args = fp
+                    with self._lock:
+                        self._stats["runs"] += 1
+                    self._set_active_state(True, goal=clean_goal, round_idx=0, model="fast_path")
+                    try:
+                        res = self._run_fast_path(
+                            fp_kind,
+                            fp_args,
+                            goal=clean_goal,
+                            confirmed=confirmed,
+                            confirmation_token=clean_tok,
+                        )
+                    finally:
+                        self._set_active_state(False)
 
-        with self._run_lock:
+                    # Re-check epoch in case emergency_stop fired concurrently during fast_path
+                    with self._lock:
+                        aborted_mid_fp = self._abort_epoch != entry_ga_epoch
+                    if aborted_mid_fp or res.get("aborted") or res.get("error_code") == "emergency_stopped":
+                        res = {
+                            **res,
+                            "ok": False,
+                            "status": "emergency_stopped",
+                            "aborted": True,
+                            "emergency_stopped": True,
+                            "error_code": "emergency_stopped",
+                            "message": "已触发急停，快速路径操作已中止。",
+                        }
+
+                    with self._lock:
+                        self._last_goal = clean_goal
+                        self._last_status = res["status"]
+                        self._last_rounds = 0
+                        self._last_model_used = res.get("model_used", "fast_path")
+                        self._last_message = res.get("message", "")
+                        if res["status"] == "done":
+                            self._stats["succeeded"] += 1
+                        elif res["status"] == "need_confirm":
+                            self._stats["need_confirm"] += 1
+                        elif res["status"] == "disambiguation_required":
+                            self._stats["disambiguation_required"] += 1
+                        elif res["status"] == "emergency_stopped":
+                            self._stats["emergency_stopped"] += 1
+                        else:
+                            self._stats["failed"] += 1
+                    ev_st = (
+                        "executed"
+                        if res["ok"]
+                        else ("pending_confirmation" if res["status"] == "need_confirm" else res["status"])
+                    )
+                    self._emit_event(
+                        status=ev_st,
+                        round_idx=0,
+                        model="fast_path",
+                        goal=clean_goal,
+                        summary=f"快速路径 · {res.get('message', clean_goal)}",
+                        detail={
+                            "fast_path": True,
+                            "kind": fp_kind,
+                            **(
+                                {
+                                    "error_code": res.get("error_code"),
+                                    "query": res.get("query"),
+                                    "candidates": res.get("candidates"),
+                                    "selection_token": res.get("selection_token"),
+                                    "expires_in_s": res.get("expires_in_s"),
+                                }
+                                if res["status"] == "disambiguation_required"
+                                else {}
+                            ),
+                        },
+                    )
+                    return res
+
+            # If caller sent confirmed=True with a ga_ token that is missing/expired/cleared by emergency_stop -> reject!
+            if confirmed and resumed_confirm is None and (not clean_tok or clean_tok.startswith("ga_")):
+                err_code = "missing_confirmation_token" if not clean_tok else "invalid_or_expired_token"
+                msg = (
+                    "高风险操作必须提供有效的 confirmation_token。"
+                    if not clean_tok
+                    else "确认令牌无效、已过期或已被急停清空，请重新确认后再执行。"
+                )
+                self._emit_event(
+                    status="blocked",
+                    goal=clean_goal,
+                    summary=f"高风险确认令牌校验失败：{msg}",
+                    detail={"error_code": err_code},
+                )
+                return {
+                    "ok": False,
+                    "status": "need_confirm",
+                    "blocked": True,
+                    "requires_confirmation": True,
+                    "confirmation_token": "",
+                    "error_code": err_code,
+                    "message": msg,
+                    "rounds": 0,
+                    "model_used": "",
+                    "steps_executed": [],
+                    "evidence": [],
+                }
+
             # v40: Explicitly reset & elevate per-goal click budget to 12 so self-recovery never hits the 5-click wall
             self.desktop_actions.reset_turn_click_budget(
                 reason="gui_agent_run_goal",
@@ -1271,6 +1658,8 @@ class GuiAgentManager:
                 confirmation_token=clean_tok,
                 resumed_confirm=resumed_confirm,
                 scope=scope,
+                entry_ga_epoch=entry_ga_epoch,
+                entry_dc_epoch=entry_dc_epoch,
             )
 
     def _choose_initial_scope(self, requested_scope: Optional[str], goal: str, app_hint: str) -> str:
@@ -1300,15 +1689,21 @@ class GuiAgentManager:
         confirmation_token: str,
         resumed_confirm: Optional[_PendingGuiConfirmation],
         scope: Optional[str],
+        entry_ga_epoch: Optional[int] = None,
+        entry_dc_epoch: Optional[int] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             self._stats["runs"] += 1
-            start_ga_epoch = self._abort_epoch
+            start_ga_epoch = self._abort_epoch if entry_ga_epoch is None else int(entry_ga_epoch)
             max_rounds = int(self.config.max_rounds)
             total_timeout_s = float(self.config.timeout_s)
             primary_model = self.config.primary_model or DEFAULT_GUI_PRIMARY_MODEL
 
-        start_dc_epoch = int(self.desktop_actions.snapshot().get("abort_epoch", 0))
+        start_dc_epoch = (
+            int(self.desktop_actions.snapshot().get("abort_epoch", 0))
+            if entry_dc_epoch is None
+            else int(entry_dc_epoch)
+        )
         abort_tok = AbortToken(generation=start_ga_epoch)
         with self._lock:
             self._active_aborts.append(abort_tok)
@@ -1778,6 +2173,30 @@ class GuiAgentManager:
                         extra={"emergency_stopped": True, "aborted": True, "error_code": "emergency_stopped"},
                     )
 
+                # Check multi-window disambiguation immediately (never blindly retry!)
+                if act_res.get("status") == "disambiguation_required" or act_res.get("error_code") == "multiple_windows_matched":
+                    return self._finalize_result(
+                        goal=goal,
+                        ok=False,
+                        status="disambiguation_required",
+                        message=str(act_res.get("error") or "匹配到多个同名窗口，请确认要操作第几个。"),
+                        rounds=rounds_done,
+                        model_used=model_used,
+                        steps_executed=steps_executed,
+                        evidence=evidence,
+                        thoughts=thoughts,
+                        failover_events=failover_events,
+                        round_ms=last_round_ms,
+                        primary_error_reason=last_primary_error_reason,
+                        extra={
+                            "error_code": "multiple_windows_matched",
+                            "query": str(act_res.get("query") or ""),
+                            "candidates": list(act_res.get("candidates") or []),
+                            "selection_token": str(act_res.get("selection_token") or ""),
+                            "expires_in_s": int(act_res.get("expires_in_s") or 30),
+                        },
+                    )
+
                 # Check high-risk confirmation interception from desktop_actions
                 if act_res.get("requires_confirmation"):
                     dc_tok = str(act_res.get("confirmation_token") or "")
@@ -1908,6 +2327,8 @@ class GuiAgentManager:
                 self._stats["succeeded"] += 1
             elif status == "need_confirm":
                 self._stats["need_confirm"] += 1
+            elif status == "disambiguation_required":
+                self._stats["disambiguation_required"] += 1
             elif status == "paused_by_user":
                 self._stats["paused_by_user"] += 1
             elif status == "emergency_stopped":
@@ -1918,6 +2339,7 @@ class GuiAgentManager:
         ev_status = {
             "done": "executed",
             "need_confirm": "pending_confirmation",
+            "disambiguation_required": "disambiguation_required",
             "paused_by_user": "emergency_stopped",
             "emergency_stopped": "emergency_stopped",
             "blocked": "blocked",
@@ -1975,4 +2397,7 @@ class GuiAgentManager:
             confirmed=bool(params.get("confirmed", False)),
             confirmation_token=str(params.get("confirmation_token") or ""),
             scope=str(params.get("scope") or "").strip() or None,
+            selection_token=str(params.get("selection_token") or ""),
+            window_index=params.get("window_index"),
+            hwnd=params.get("hwnd"),
         )

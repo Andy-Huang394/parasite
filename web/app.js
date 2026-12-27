@@ -148,6 +148,10 @@ const els = {
   confirmStrip: document.getElementById('confirm-strip'),
   confirmText: document.getElementById('confirm-text'),
   btnCancelChat: document.getElementById('btn-cancel-chat'),
+  windowDisambigCard: document.getElementById('window-disambig-card'),
+  windowDisambigQuery: document.getElementById('window-disambig-query'),
+  windowDisambigList: document.getElementById('window-disambig-list'),
+  btnCloseDisambig: document.getElementById('btn-close-disambig'),
   quickTextForm: document.getElementById('quick-text-form'),
   quickTextInput: document.getElementById('quick-text-input'),
   btnSendText: document.getElementById('btn-send-text'),
@@ -401,6 +405,8 @@ let liveInterruptedCount = 0;
 let desktopControlState = null;
 let desktopActionEventsCount = 0;
 let lastDesktopActionEvent = null;
+let pendingWindowDisambiguation = null;
+let windowDisambigExpireTimer = null;
 let screenVisionState = null;
 let screenVisionEventsCount = 0;
 let lastScreenVisionEvent = null;
@@ -2726,6 +2732,15 @@ function connectWs() {
       return;
     }
 
+    if (msg.type === 'desktop_window_disambiguation') {
+      if (msg.active && Array.isArray(msg.candidates) && msg.candidates.length >= 2) {
+        renderWindowDisambiguation(msg);
+      } else {
+        hideWindowDisambiguation();
+      }
+      return;
+    }
+
     if (msg.type === 'desktop_action_event') {
       desktopActionEventsCount += 1;
       if (msg.event && typeof msg.event === 'object') {
@@ -2735,9 +2750,22 @@ function connectWs() {
         syncDesktopControlUi(msg.desktop_control, msg.event || null);
       }
       const ev = msg.event || {};
-      if (ev.status === 'pending_confirmation' && ev.summary) {
+      if (ev.status === 'disambiguation_required') {
+        const d = ev.detail || {};
+        if (Array.isArray(d.candidates) && d.candidates.length >= 2 && d.selection_token) {
+          renderWindowDisambiguation({
+            query: d.query || '',
+            tool: d.tool || ev.tool || 'desktop_focus_window',
+            candidates: d.candidates,
+            selection_token: d.selection_token,
+            expires_in_s: d.expires_in_s || 30,
+            message: ev.summary || '',
+          });
+        }
+      } else if (ev.status === 'pending_confirmation' && ev.summary) {
         flashStageEvent(`高风险待确认：${ev.summary}`);
       } else if (ev.status === 'emergency_stopped') {
+        hideWindowDisambiguation();
         const d = ev.detail || {};
         if (d.reason === 'manual_emergency_stop' || (d.cleared_tokens || 0) > 0 || (d.aborted_queued_actions || 0) > 0) {
           flashStageEvent(ev.summary || '桌面快手已急停');
@@ -4273,7 +4301,135 @@ function syncDesktopControlUi(dcState, explicitEvent = null) {
         : `就绪：GUI 视觉引擎待命（${primaryModel} · 免确认模式）`;
     }
   }
+  if (dcState.pending_window_selection && Array.isArray(dcState.pending_window_selection.candidates) && dcState.pending_window_selection.candidates.length >= 2) {
+    renderWindowDisambiguation(dcState.pending_window_selection);
+  } else if (pendingWindowDisambiguation && Number(dcState.pending_window_selection_count || 0) === 0) {
+    hideWindowDisambiguation();
+  }
 }
+
+function hideWindowDisambiguation() {
+  if (windowDisambigExpireTimer) {
+    clearTimeout(windowDisambigExpireTimer);
+    windowDisambigExpireTimer = null;
+  }
+  pendingWindowDisambiguation = null;
+  if (els.windowDisambigCard) {
+    els.windowDisambigCard.hidden = true;
+  }
+  if (els.windowDisambigList) {
+    els.windowDisambigList.innerHTML = '';
+  }
+}
+
+function renderWindowDisambiguation(payload) {
+  if (!payload || !Array.isArray(payload.candidates) || payload.candidates.length < 2) {
+    hideWindowDisambiguation();
+    return;
+  }
+  const token = String(payload.selection_token || '').trim();
+  if (!token) return;
+  pendingWindowDisambiguation = {
+    selection_token: token,
+    query: String(payload.query || '').trim(),
+    tool: String(payload.tool || 'desktop_focus_window'),
+    candidates: payload.candidates.slice(0, 6),
+    expires_in_s: Number(payload.expires_in_s || 30),
+  };
+  if (els.windowDisambigQuery) {
+    els.windowDisambigQuery.textContent = pendingWindowDisambiguation.query || '多窗口';
+  }
+  if (els.windowDisambigList) {
+    els.windowDisambigList.innerHTML = '';
+    for (const cand of pendingWindowDisambiguation.candidates) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'disambig-item';
+      btn.dataset.windowIndex = String(cand.index);
+      btn.dataset.hwnd = String(cand.hwnd);
+      btn.setAttribute('role', 'option');
+
+      const idxSpan = document.createElement('span');
+      idxSpan.className = 'disambig-idx mono';
+      idxSpan.textContent = String(cand.index);
+
+      const info = document.createElement('span');
+      info.className = 'disambig-info';
+
+      const titleEl = document.createElement('span');
+      titleEl.className = 'disambig-title';
+      titleEl.textContent = cand.title || cand.process_name || `窗口 ${cand.index}`;
+
+      const metaEl = document.createElement('span');
+      metaEl.className = 'disambig-meta mono';
+      const procText = cand.process_name || 'window';
+      metaEl.textContent = cand.minimized ? `${procText} · 已最小化` : procText;
+
+      info.appendChild(titleEl);
+      info.appendChild(metaEl);
+      btn.appendChild(idxSpan);
+      btn.appendChild(info);
+      btn.addEventListener('click', () => {
+        selectDisambiguatedWindow(token, Number(cand.index), Number(cand.hwnd));
+      });
+      els.windowDisambigList.appendChild(btn);
+    }
+  }
+  if (els.windowDisambigCard) {
+    els.windowDisambigCard.hidden = false;
+  }
+  if (windowDisambigExpireTimer) {
+    clearTimeout(windowDisambigExpireTimer);
+  }
+  const ttlMs = Math.max(3000, Math.min(60000, Number(payload.remaining_s || payload.expires_in_s || 30) * 1000));
+  windowDisambigExpireTimer = setTimeout(() => {
+    hideWindowDisambiguation();
+  }, ttlMs);
+}
+
+async function selectDisambiguatedWindow(selectionToken, windowIndex, hwnd) {
+  try {
+    const res = await fetch('/api/desktop_control/select_window', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        selection_token: selectionToken,
+        window_index: windowIndex,
+        hwnd,
+      }),
+    });
+    const data = await res.json();
+    hideWindowDisambiguation();
+    if (data.desktop_control) {
+      syncDesktopControlUi(data.desktop_control);
+    }
+    if (!res.ok && !data.requires_confirmation) {
+      showAlert(data.error || '切换目标窗口失败');
+      return null;
+    }
+    if (data.title) {
+      flashStageEvent(`已选定窗口：${data.title}`);
+    }
+    return data;
+  } catch (err) {
+    showAlert(`选择窗口请求失败：${err}`);
+    return null;
+  }
+}
+
+els.btnCloseDisambig?.addEventListener('click', async () => {
+  const tok = pendingWindowDisambiguation?.selection_token || '';
+  hideWindowDisambiguation();
+  if (tok) {
+    try {
+      await fetch('/api/desktop_control/select_window', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'cancel', selection_token: tok }),
+      });
+    } catch (_e) {}
+  }
+});
 
 async function applyDesktopControlUpdate(payload) {
   try {
@@ -5181,6 +5337,8 @@ window.__ORCA_VOICE_DEBUG__ = {
     desktopControl: desktopControlState,
     desktopActionEventsCount,
     lastDesktopActionEvent,
+    windowDisambiguationVisible: Boolean(els.windowDisambigCard && !els.windowDisambigCard.hidden),
+    pendingWindowDisambiguation,
     screenVision: screenVisionState,
     screenVisionEventsCount,
     lastScreenVisionEvent,

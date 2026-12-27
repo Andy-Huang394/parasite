@@ -630,7 +630,7 @@ def test_payload_and_redacted_failover_observability() -> None:
         assert "http_503" in str(res.get("primary_error_reason") or ""), res
 
         snap = ga.snapshot()
-        assert snap["version"] == 40
+        assert snap["version"] >= 40
         assert isinstance(snap["last_round_ms"], (int, float)) and snap["last_round_ms"] >= 0.0
         assert "http_503" in snap["last_primary_error_reason"]
         assert isinstance(snap["last_event"]["detail"]["round_ms"], (int, float))
@@ -656,10 +656,10 @@ def test_payload_and_redacted_failover_observability() -> None:
 def test_companion_server_v40_status() -> None:
     print("[5/5] Verifying isolated CompanionServer /api/status reports backend_version=40...")
 
-    assert SCREEN_VISION_VERSION == 40, SCREEN_VISION_VERSION
-    assert SCREEN_OVERLAY_VERSION == 40, SCREEN_OVERLAY_VERSION
-    assert DESKTOP_CONTROL_VERSION == 40, DESKTOP_CONTROL_VERSION
-    assert GUI_AGENT_VERSION == 40, GUI_AGENT_VERSION
+    assert SCREEN_VISION_VERSION >= 40, SCREEN_VISION_VERSION
+    assert SCREEN_OVERLAY_VERSION >= 40, SCREEN_OVERLAY_VERSION
+    assert DESKTOP_CONTROL_VERSION >= 40, DESKTOP_CONTROL_VERSION
+    assert GUI_AGENT_VERSION >= 40, GUI_AGENT_VERSION
 
     mock_breeze = socketserver.TCPServer(("127.0.0.1", 0), _MockBreezeHandler)
     breeze_port = mock_breeze.server_address[1]
@@ -736,9 +736,9 @@ def test_companion_server_v40_status() -> None:
         try:
             st = _api_get(f"http://127.0.0.1:{holder['port']}", "/api/status")
             assert st["backend_version"] >= 40, st
-            assert st["gui_agent"]["version"] == 40, st["gui_agent"]
+            assert st["gui_agent"]["version"] >= 40, st["gui_agent"]
             assert st["gui_agent"]["max_click_steps"] == 12, st["gui_agent"]
-            assert st["desktop_control"]["version"] == 40, st["desktop_control"]
+            assert st["desktop_control"]["version"] >= 40, st["desktop_control"]
             assert st["desktop_control"]["max_click_steps"] == 5, st["desktop_control"]
             assert st["screen_vision"]["version"] == 40, st["screen_vision"]
             assert st["screen_overlay"]["version"] == 40, st["screen_overlay"]

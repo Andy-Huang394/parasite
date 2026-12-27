@@ -794,6 +794,29 @@ class CompanionServer:
         except ValueError as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
+    async def _handle_select_desktop_window(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "json object required"}, status=400)
+        action = str(body.get("action") or "select").strip().lower()
+        sel_tok = str(body.get("selection_token") or "").strip()
+        if action == "cancel":
+            res = await asyncio.to_thread(self.bridge.cancel_desktop_window_selection, sel_tok)
+            return web.json_response(res)
+        res = await asyncio.to_thread(
+            self.bridge.select_desktop_window,
+            selection_token=sel_tok,
+            window_index=body.get("window_index"),
+            hwnd=body.get("hwnd"),
+            confirmed=bool(body.get("confirmed", False)),
+            confirmation_token=str(body.get("confirmation_token") or ""),
+        )
+        status = 200 if (res.get("ok") or res.get("requires_confirmation")) else 400
+        return web.json_response(res, status=status)
+
     async def _handle_get_chat_backends(self, request: web.Request) -> web.Response:
         return web.json_response(self.bridge.chat_backends.snapshot())
 
@@ -1217,6 +1240,20 @@ class CompanionServer:
                         self.bridge.emergency_stop_desktop,
                         str(cmd.get("reason") or "manual_emergency_stop"),
                     )
+                elif action == "select_desktop_window":
+                    sub_act = str(cmd.get("sub_action") or "select").strip().lower()
+                    sel_tok = str(cmd.get("selection_token") or "").strip()
+                    if sub_act == "cancel":
+                        await asyncio.to_thread(self.bridge.cancel_desktop_window_selection, sel_tok)
+                    else:
+                        await asyncio.to_thread(
+                            self.bridge.select_desktop_window,
+                            selection_token=sel_tok,
+                            window_index=cmd.get("window_index"),
+                            hwnd=cmd.get("hwnd"),
+                            confirmed=bool(cmd.get("confirmed", False)),
+                            confirmation_token=str(cmd.get("confirmation_token") or ""),
+                        )
                 elif action == "set_screen_vision":
                     try:
                         await asyncio.to_thread(
@@ -1545,6 +1582,7 @@ class CompanionServer:
         app.router.add_delete("/api/audio_purifier/enroll", self._handle_delete_audio_purifier_enroll)
         app.router.add_get("/api/desktop_control", self._handle_get_desktop_control)
         app.router.add_post("/api/desktop_control", self._handle_set_desktop_control)
+        app.router.add_post("/api/desktop_control/select_window", self._handle_select_desktop_window)
         app.router.add_get("/api/screen_vision", self._handle_get_screen_vision)
         app.router.add_post("/api/screen_vision", self._handle_set_screen_vision)
         app.router.add_get("/api/screen_overlay", self._handle_get_screen_overlay)

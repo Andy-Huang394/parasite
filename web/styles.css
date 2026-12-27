@@ -1190,6 +1190,138 @@ html[data-orb-mode="ring"] .japlos-nameplate {
   color: #160606;
 }
 
+/* Multi-Window Disambiguation Selection Card (v42) */
+.window-disambig-card {
+  width: 100%;
+  max-width: 420px;
+  padding: 9px 10px;
+  background: rgba(16, 20, 30, 0.96);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(96, 158, 255, 0.36);
+  box-shadow: var(--glass-top), 0 14px 34px rgba(0, 0, 0, 0.58);
+  border-radius: 14px;
+  font-size: 11.5px;
+  animation: rise 200ms var(--ease);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  text-align: left;
+}
+.window-disambig-card[hidden] { display: none; }
+.disambig-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.disambig-head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.disambig-title-label {
+  font-weight: 600;
+  color: var(--text);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.disambig-query {
+  font-size: 10.5px;
+  color: #93c5fd;
+  background: rgba(96, 158, 255, 0.14);
+  border: 1px solid rgba(96, 158, 255, 0.28);
+  border-radius: 999px;
+  padding: 1px 7px;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.disambig-close-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--sub);
+  font-size: 11px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  cursor: pointer;
+  transition: all 140ms var(--ease);
+}
+.disambig-close-btn:hover {
+  color: var(--text);
+  border-color: var(--border-hover);
+  background: rgba(255, 255, 255, 0.10);
+}
+.disambig-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 168px;
+  overflow-y: auto;
+}
+.disambig-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: all 140ms var(--ease);
+}
+.disambig-item:hover {
+  border-color: rgba(96, 158, 255, 0.55);
+  background: rgba(96, 158, 255, 0.14);
+  transform: translateY(-1px);
+}
+.disambig-idx {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: rgba(96, 158, 255, 0.22);
+  border: 1px solid rgba(96, 158, 255, 0.44);
+  color: #dbeafe;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.disambig-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.disambig-title {
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.disambig-meta {
+  color: var(--sub);
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .inline-alert {
   width: 100%;
   max-width: 420px;
@@ -2881,6 +3013,44 @@ html[data-theme="light"] .inline-alert {
   background: rgba(254, 242, 242, 0.94);
   border-color: rgba(220, 38, 38, 0.30);
   color: #991b1b;
+}
+html[data-theme="light"] .window-disambig-card {
+  background: rgba(255, 255, 255, 0.97);
+  border-color: rgba(37, 99, 235, 0.30);
+  box-shadow: var(--glass-top), 0 12px 30px -10px rgba(15, 23, 42, 0.18);
+}
+html[data-theme="light"] .disambig-query {
+  color: #1d4ed8;
+  background: rgba(37, 99, 235, 0.10);
+  border-color: rgba(37, 99, 235, 0.24);
+}
+html[data-theme="light"] .disambig-close-btn {
+  background: rgba(15, 23, 42, 0.04);
+  color: #4b5563;
+}
+html[data-theme="light"] .disambig-close-btn:hover {
+  background: rgba(15, 23, 42, 0.09);
+  color: #111827;
+}
+html[data-theme="light"] .disambig-item {
+  border-color: rgba(15, 23, 42, 0.10);
+  background: rgba(15, 23, 42, 0.025);
+  color: #111827;
+}
+html[data-theme="light"] .disambig-item:hover {
+  border-color: rgba(37, 99, 235, 0.45);
+  background: rgba(37, 99, 235, 0.08);
+}
+html[data-theme="light"] .disambig-idx {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+  color: #ffffff;
+}
+html[data-theme="light"] .disambig-title {
+  color: #111827;
+}
+html[data-theme="light"] .disambig-meta {
+  color: #4b5563;
 }
 
 /* Floating Island Capsule Dock & Quick Text Input Bar */

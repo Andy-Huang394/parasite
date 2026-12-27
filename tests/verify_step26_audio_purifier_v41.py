@@ -537,9 +537,9 @@ def test_3_and_4_dual_pipelines_and_playwright_ui() -> None:
         base_url = f"http://127.0.0.1:{srv.actual_port}"
 
         try:
-            # 1. Verify /api/status reports backend_version=41 & audio_purifier
+            # 1. Verify /api/status reports backend_version>=41 & audio_purifier
             st = _http_json(f"{base_url}/api/status")
-            assert st["backend_version"] == AUDIO_PURIFIER_VERSION == 41, st.get("backend_version")
+            assert st["backend_version"] >= AUDIO_PURIFIER_VERSION == 41, st.get("backend_version")
             ap0 = st["audio_purifier"]
             assert ap0["aec_enabled"] is True and ap0["ns_enabled"] is True
             assert ap0["voiceprint_enrolled"] is False and ap0["voiceprint_enabled"] is False
@@ -637,7 +637,7 @@ def test_3_and_4_dual_pipelines_and_playwright_ui() -> None:
                 page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
                 page.on("pageerror", lambda err: page_errors.append(str(err)))
                 page.goto(base_url, wait_until="networkidle")
-                page.wait_for_function("() => window.__ORCA_VOICE_DEBUG__ && window.__ORCA_VOICE_DEBUG__.getSnapshot().backendVersion === 41")
+                page.wait_for_function("() => window.__ORCA_VOICE_DEBUG__ && window.__ORCA_VOICE_DEBUG__.getSnapshot().backendVersion >= 41")
 
                 # Open settings drawer -> Tab 2 (对话与后端)
                 page.click("#btn-presets")

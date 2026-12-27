@@ -57,6 +57,17 @@
 
 ## 核心亮点
 
+- **v42 前后台冲突治理、窗口精细缩放、通用软件唤起、多窗口消歧与视觉主模型 429 冷却跳过（`backend_version=42`）**：
+  - **前后台冲突治理（`relay_bridge.py` + `gui_agent.py` + `desktop_actions.py`）**：
+    - **后台交付切焦保护门**：`_handle_deliverable_auto_switch` 在 `do_not_disturb` 之外同步检查 `gui_agent.active`、`desktop_actions.desktop_act_active` 与 `_running_tool`，前台正在执行桌面/GUI 操控时绝不抢焦点到 Orca，改为写入延迟提示队列并推送静默状态提示；
+    - **打断与取消同步急停 `gui_agent`**：`_on_live_interrupted`、`_on_live_tool_call_cancellation` 与 `stop()`（Esc）同步调用 `gui_agent.emergency_stop()` 与 `desktop_actions.emergency_stop()`，立刻中止在途视觉 HTTP 请求并释放锁；
+    - **`fast_path` 锁与 Epoch 令牌保护**：`gui_agent.py` 将 `fast_path` 与多窗口选定直达全部纳入 `_run_lock` 串行并校验 `abort_epoch`，严禁绕锁并发或误清 `_abort_flag` 引发新旧轮次交叉踩踏；
+    - **前后台涉桌面串行协调 & 视觉主模型 429 自动冷却跳过**：前台 `gui_agent.active` 为真时自动串行协调后台涉桌面派活以防争抢剪贴板与焦点；视觉主模型（`gemini-3-flash-preview`）返回 HTTP 429 后启用 600 秒内存级冷却窗口，冷却期内直走 `fallback_model`（`gemini-3.5-flash-lite`），冷却状态实时透出在 `/api/desktop_control` 统计中。
+  - **窗口精细缩放（`shrink` / `enlarge` / `resize`）**：`WINDOW_ACTIONS` 与 `desktop_window_action` 新增 `shrink`（默认 0.8）、`enlarge`（默认 1.25）与 `resize`（支持 `scale` 或 `width_pct`/`height_pct`），支持「缩小一点 / 放大一点 / 变小 / 变大 / 调整大小」零视觉延迟直达；最大化/最小化窗口先 `SW_RESTORE` 短暂 settle，再按中心锚点钳制于 `[max(360, work_w*0.25), work_w] × [max(260, work_h*0.25), work_h]` 与多屏 `rcWork` 边界内执行 `SetWindowPos(SWP_NOZORDER | SWP_NOACTIVATE)`，并回读 `GetWindowRect` 校验实际尺寸变化（固定大小或触及最小尺寸下限时如实返回 `resized=False, reason=not_resizable_or_min_size_reached`）。
+  - **停用词清洗、3 级通用软件唤起与多窗口消歧**：
+    - 自动剥离「当前 / 这个 / 那个 / 一下 / 页面 / 窗口 / 软件 / 应用 / 客户端」等前后缀修饰词并保留子标题关键词辅助打分（如「当前微信登录页面」精准命中微信登录窗）；
+    - **L1 运行态优先**（先查可见与最小化顶层窗口，再通过 `CreateToolhelp32Snapshot` + `QueryFullProcessImageNameW` 拉回缩入托盘的 `Weixin.exe` 等运行进程避免重复启动报错）→ **L2 本机全量应用索引缓存**（`AppIndex` 内存缓存 TTL 600s，融合 `Get-StartApps`、开始菜单/桌面 `.lnk` 与注册表 `App Paths`/`Uninstall`，`SAFE_APP_SPECS` 退化为中英同义词词典，危险命令黑名单继续严格生效）→ **L3 模糊 Top-3 候选确认**；`open_app` / `focus_window` 接入零视觉延迟快速路径；
+    - **多窗口消歧交互**：`find_matching_windows` 检测到 >=2 个高分同名/同进程窗口且无唯一精确子标题命中时，不盲切而是返回 `disambiguation_required`（含编号候选列表与 30 秒 `selection_token`），支持口语回复编号直达或点击浮窗暗/浅双主题编号窗口选择卡片（`POST /api/desktop_control/select_window`）一键切换并自动关闭卡片。
 - **v41 纯 CPU 零显存三层本地音频净化与主人声纹门禁（`audio_purifier.py`，`backend_version=41`）**：
   - **第一关 · 防外放串麦（AEC 回声消除，默认开启）**：通过纯 `ctypes` Windows Core Audio **WASAPI Loopback** 实时回采电脑扬声器输出（16kHz 单声道环形缓冲，无设备/无权限时优雅降级不报错），结合纯 CPU NumPy 分块频域自适应滤波（PBFDAF / NLMS）+ 双讲检测（DTD）+ 相关性残留抑制，实测可将外放音乐/视频串音压制 >25 dB 同时完整保留近端主人正常人声。
   - **第二关 · 环境杂音实时降噪（NS，默认开启）**：80Hz 四阶 Butterworth 高通滤波（去除空调低频嗡嗡声与敲桌震动）+ 50% 重叠 STFT 自适应噪声基底跟踪与决策导向维纳滤波，单帧平均耗时 <0.3 ms（零显存），显著压制风扇/空调/键盘稳态底噪而不损伤人声清晰度。
@@ -285,7 +296,7 @@ orca-voice-companion-ui/
 ├── web/                          # 前端静态资源（index.html / styles.css / app.js / sphere.js / audio-player.js / window-shell.js / assets/）
 ├── scripts/
 │   └── download_models.py        # 本地 CPU 语音模型一键下载脚本（支持 --hf-mirror）
-├── tests/                        # 28 套隔离自动化回归测试（0 WinMM / 0 真实外发 / 0 真实截屏与桌面操控 / 0 控制台报错）
+├── tests/                        # 31 套隔离自动化回归测试（0 WinMM / 0 真实外发 / 0 真实截屏与桌面操控 / 0 控制台报错）
 ├── docs/images/                  # 脱敏界面预览图
 ├── presets.example.json          # 脱敏通用音色预设模板
 ├── requirements.txt              # Python 运行依赖
@@ -296,7 +307,7 @@ orca-voice-companion-ui/
 
 ## 自动化回归测试
 
-全部 28 套隔离回归脚本位于 [`tests/`](tests/) 目录，全程使用内存假麦桩（`--fake-mic`）、Mock 抓帧器、Mock 桌面执行器、Mock 视觉模型调用器与本地模拟服务（`--offline-breeze`），保证 **0 WinMM 硬件调用、0 真实截屏与桌面操控、0 真实外部发送、0 控制台错误、0 污染本机配置**：
+全部 31 套隔离回归脚本位于 [`tests/`](tests/) 目录，全程使用内存假麦桩（`--fake-mic`）、Mock 抓帧器、Mock 桌面执行器、Mock 视觉模型调用器与本地模拟服务（`--offline-breeze`），保证 **0 WinMM 硬件调用、0 真实截屏与桌面操控、0 真实外部发送、0 控制台错误、0 污染本机配置**：
 
 ```powershell
 # 运行单个端到端验收示例（需安装 playwright 与 Microsoft Edge）

@@ -519,6 +519,19 @@ def _load_conversation_policy(path: Optional[Path]) -> tuple[bool, bool]:
     return False, False  # Unknown/corrupt preference fails closed.
 
 
+_DESKTOP_BG_TASK_RE = re.compile(
+    r"(?:窗口|桌面|点击|输入|剪贴板|微信|wechat|weixin|qq|飞书|钉钉|浏览器|chrome|edge|截图|切窗|打开|软件|应用|orca\s+computer|\b(?:click|window|clipboard|gui)\b)",
+    re.I,
+)
+
+
+def _is_desktop_related_bg_task(user_text: str, sub_intent: str = "") -> bool:
+    si = str(sub_intent or "").strip().lower()
+    if any(k in si for k in ("gui", "desktop", "computer", "window", "ui")):
+        return True
+    return bool(_DESKTOP_BG_TASK_RE.search(str(user_text or "")))
+
+
 class CompanionOrca(proto_relay.Orca):
     worktree_id: str = proto_relay.WORKTREE
     chat_id: str = proto_relay.CHAT
@@ -1657,6 +1670,7 @@ class VoiceCompanionBridge:
 
         # Universal deliverable -> Orca foreground handoff & voice-resume restore state
         self._handoff_lock = threading.Lock()
+        self._fg_gui_cond = threading.Condition()
         self.focus_prefs_path = (
             Path(focus_prefs_path)
             if focus_prefs_path is not None
@@ -1665,6 +1679,10 @@ class VoiceCompanionBridge:
         _focus_prefs = _load_focus_prefs(self.focus_prefs_path)
         self.do_not_disturb: bool = bool(_focus_prefs.get("do_not_disturb", False))
         self._dnd_suppressed_switch_count: int = 0
+        self._fg_op_suppressed_switch_count: int = 0
+        self._deferred_deliverable_notices: Deque[Dict[str, Any]] = deque(maxlen=20)
+        self._bg_desktop_coord_waits: int = 0
+        self._bg_desktop_coord_max_wait_s: float = 15.0
         self._allow_real_window_switch = (
             (not self.fake_mic) if allow_real_window_switch is None else bool(allow_real_window_switch)
         )
@@ -2095,6 +2113,72 @@ class VoiceCompanionBridge:
             "window_handoff": handoff_snap,
         }
 
+    def _is_foreground_desktop_op_active(self) -> Tuple[bool, str]:
+        """Return `(True, reason)` whenever foreground GUI agent or desktop actions are actively running."""
+        try:
+            if bool(self.gui_agent.active):
+                return True, "gui_agent_active"
+        except Exception:
+            pass
+        try:
+            if bool(self.desktop_actions.desktop_act_active):
+                return True, "desktop_act_active"
+            running = str(self.desktop_actions.running_tool or "").strip()
+            if running:
+                return True, f"desktop_tool_running:{running}"
+        except Exception:
+            pass
+        return False, ""
+
+    def _notify_fg_gui_idle(self) -> None:
+        with self._fg_gui_cond:
+            self._fg_gui_cond.notify_all()
+
+    def _wait_for_foreground_gui_idle(
+        self,
+        *,
+        max_wait_s: Optional[float] = None,
+        alive: Callable[[], bool] = lambda: True,
+        reason: str = "bg_desktop_coordination",
+    ) -> Dict[str, Any]:
+        """Serialize background desktop-related work behind active foreground `gui_agent` / `desktop_act`."""
+        fg_active, fg_reason = self._is_foreground_desktop_op_active()
+        if not fg_active:
+            return {"waited": False, "waited_ms": 0.0, "timed_out": False, "reason": ""}
+        limit = self._bg_desktop_coord_max_wait_s if max_wait_s is None else max(0.05, float(max_wait_s))
+        t0 = time.monotonic()
+        deadline = t0 + limit
+        timed_out = False
+        with self._fg_gui_cond:
+            while True:
+                if self._shutdown.is_set() or not alive():
+                    break
+                still_active, _ = self._is_foreground_desktop_op_active()
+                if not still_active:
+                    break
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    timed_out = True
+                    break
+                self._fg_gui_cond.wait(timeout=min(0.05, rem))
+        waited_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        with self._handoff_lock:
+            self._bg_desktop_coord_waits += 1
+        self._record_telemetry(
+            "bg_desktop_coord_waited",
+            self.epoch.value,
+            reason=reason,
+            fg_reason=fg_reason,
+            waited_ms=waited_ms,
+            timed_out=timed_out,
+        )
+        return {
+            "waited": True,
+            "waited_ms": waited_ms,
+            "timed_out": timed_out,
+            "fg_reason": fg_reason,
+        }
+
     def _handle_deliverable_auto_switch(
         self,
         token: int,
@@ -2103,7 +2187,7 @@ class VoiceCompanionBridge:
         target: Optional[Dict[str, Any]] = None,
         switch_reason: str = "",
     ) -> Dict[str, Any]:
-        """Auto-switch to Orca on deliverable delivery unless Do-Not-Disturb is enabled."""
+        """Auto-switch to Orca on deliverable delivery unless Do-Not-Disturb or foreground desktop op is active."""
         with self._handoff_lock:
             dnd_on = bool(self.do_not_disturb)
         if dnd_on:
@@ -2146,9 +2230,75 @@ class VoiceCompanionBridge:
             return {
                 "switched": False,
                 "suppressed_by_dnd": True,
+                "suppressed_by_fg_op": False,
                 "reason": "do_not_disturb",
                 "summary_label": summary_label,
             }
+
+        # v42 Foreground GUI/Desktop Protection Gate: NEVER steal focus to Orca while gui_agent / desktop_actions is running!
+        fg_active, fg_reason = self._is_foreground_desktop_op_active()
+        if fg_active:
+            raw_target = dict(target) if isinstance(target, dict) else self.orca_targets.get_active_target()
+            target_label = str(raw_target.get("short_name") or raw_target.get("bot_name") or raw_target.get("id") or "Orca")
+            summary_label = str(deliverable.get("summary_label") or "详细结果")
+            eff_switch_reason = switch_reason or str(deliverable.get("primary_kind") or "deliverable")
+            notice_msg = f"后台产物已就绪（{summary_label}），前台正在桌面操控，已延迟静默提示"
+            deferred_item = {
+                "ts": round(time.time(), 3),
+                "generation": token,
+                "switch_reason": eff_switch_reason,
+                "fg_op_reason": fg_reason,
+                "summary_label": summary_label,
+                "target_label": target_label,
+                "message": notice_msg,
+                "deliverable": dict(deliverable),
+            }
+            with self._handoff_lock:
+                self._fg_op_suppressed_switch_count += 1
+                fg_suppressed_cnt = self._fg_op_suppressed_switch_count
+                self._deferred_deliverable_notices.append(deferred_item)
+                deferred_cnt = len(self._deferred_deliverable_notices)
+                self._last_deliverable = dict(deliverable)
+            self._record_telemetry(
+                "window_switch_suppressed_fg_op",
+                token,
+                switch_reason=eff_switch_reason,
+                fg_op_reason=fg_reason,
+                primary_kind=deliverable.get("primary_kind", ""),
+                summary_label=summary_label,
+                target_label=target_label,
+                fg_op_suppressed_switch_count=fg_suppressed_cnt,
+                deferred_count=deferred_cnt,
+            )
+            self._append_session_log("轻提示", notice_msg, kind="ok", generation=token)
+            self._broadcast_json(
+                {
+                    "type": "deliverable_notice",
+                    "generation": token,
+                    "do_not_disturb": False,
+                    "suppressed_switch": True,
+                    "suppressed_by_fg_op": True,
+                    "deferred": True,
+                    "fg_op_reason": fg_reason,
+                    "switch_reason": eff_switch_reason,
+                    "summary_label": summary_label,
+                    "target_label": target_label,
+                    "deliverable": dict(deliverable),
+                    "message": notice_msg,
+                    "fg_op_suppressed_switch_count": fg_suppressed_cnt,
+                    "deferred_count": deferred_cnt,
+                    "mono_ms": self._now_ms(),
+                }
+            )
+            return {
+                "switched": False,
+                "suppressed_by_dnd": False,
+                "suppressed_by_fg_op": True,
+                "deferred": True,
+                "reason": fg_reason,
+                "summary_label": summary_label,
+            }
+
         return self._trigger_switch_to_orca(
             token,
             deliverable,
@@ -2163,6 +2313,10 @@ class VoiceCompanionBridge:
                 "target_focus_supported": True,
                 "do_not_disturb": bool(self.do_not_disturb),
                 "dnd_suppressed_switch_count": self._dnd_suppressed_switch_count,
+                "fg_op_suppressed_switch_count": self._fg_op_suppressed_switch_count,
+                "deferred_deliverable_count": len(self._deferred_deliverable_notices),
+                "deferred_deliverables": list(self._deferred_deliverable_notices)[-5:],
+                "bg_desktop_coord_waits": self._bg_desktop_coord_waits,
                 "real_os_switch_enabled": bool(
                     self._allow_real_window_switch and self._on_switch_to_orca is not None
                 ),
@@ -2959,6 +3113,8 @@ class VoiceCompanionBridge:
         )
 
     def _on_gui_agent_state_change(self, active: bool, info: Dict[str, Any]) -> None:
+        if not active:
+            self._notify_fg_gui_idle()
         if self._shutdown.is_set():
             return
         with self.epoch.lock:
@@ -2996,8 +3152,36 @@ class VoiceCompanionBridge:
                 "mono_ms": self._now_ms(),
             }
         )
+        if evt.get("status") == "disambiguation_required":
+            det = evt.get("detail") if isinstance(evt.get("detail"), dict) else {}
+            self._broadcast_json(
+                {
+                    "type": "desktop_window_disambiguation",
+                    "active": True,
+                    "generation": gen,
+                    "query": str(det.get("query") or ""),
+                    "tool": str(det.get("tool") or evt.get("tool") or "desktop_focus_window"),
+                    "candidates": list(det.get("candidates") or []),
+                    "selection_token": str(det.get("selection_token") or ""),
+                    "expires_in_s": int(det.get("expires_in_s") or 30),
+                    "message": str(evt.get("summary") or "匹配到多个窗口，请选择目标窗口"),
+                    "mono_ms": self._now_ms(),
+                }
+            )
+        elif evt.get("status") == "emergency_stopped":
+            self._broadcast_json(
+                {
+                    "type": "desktop_window_disambiguation",
+                    "active": False,
+                    "generation": gen,
+                    "reason": "emergency_stopped",
+                    "mono_ms": self._now_ms(),
+                }
+            )
 
     def _on_desktop_act_state_change(self, active: bool) -> None:
+        if not active:
+            self._notify_fg_gui_idle()
         if self._shutdown.is_set():
             return
         with self.epoch.lock:
@@ -3045,7 +3229,76 @@ class VoiceCompanionBridge:
         ga_snap = self.gui_agent.snapshot()
         snap["gui_agent"] = ga_snap
         snap["desktop_act_active"] = bool(snap.get("desktop_act_active") or ga_snap.get("active"))
+        ga_stats = ga_snap.get("stats") if isinstance(ga_snap.get("stats"), dict) else {}
+        snap["primary_cooldown"] = {
+            "active": bool(ga_snap.get("primary_cooldown_active", False)),
+            "remaining_s": float(ga_snap.get("primary_cooldown_remaining_s", 0.0) or 0.0),
+            "model": str(ga_snap.get("primary_cooldown_model") or ""),
+            "reason": str(ga_snap.get("primary_cooldown_reason") or ""),
+            "window_s": float(ga_snap.get("primary_cooldown_window_s", 600.0) or 600.0),
+            "primary_429_hits": int(ga_stats.get("primary_429_hits", 0) or 0),
+            "cooldown_skips": int(ga_stats.get("cooldown_skips", 0) or 0),
+        }
         return snap
+
+    def select_desktop_window(
+        self,
+        *,
+        selection_token: str = "",
+        window_index: Optional[int] = None,
+        hwnd: Optional[int] = None,
+        confirmed: bool = False,
+        confirmation_token: str = "",
+    ) -> Dict[str, Any]:
+        res = self.desktop_actions.select_window(
+            selection_token=selection_token,
+            window_index=window_index,
+            hwnd=hwnd,
+            confirmed=confirmed,
+            confirmation_token=confirmation_token,
+        )
+        snap = self.get_desktop_control_snapshot()
+        with self.epoch.lock:
+            gen = self.epoch.value
+        if res.get("selection_resolved") or res.get("ok"):
+            self._broadcast_json(
+                {
+                    "type": "desktop_window_disambiguation",
+                    "active": False,
+                    "resolved": True,
+                    "generation": gen,
+                    "selection_token": str(selection_token or ""),
+                    "hwnd": res.get("hwnd"),
+                    "title": str(res.get("title") or ""),
+                    "mono_ms": self._now_ms(),
+                }
+            )
+        self._broadcast_json(
+            {
+                "type": "desktop_control_updated",
+                "generation": gen,
+                "desktop_control": snap,
+                "mono_ms": self._now_ms(),
+            }
+        )
+        return {**res, "desktop_control": snap}
+
+    def cancel_desktop_window_selection(self, selection_token: str = "") -> Dict[str, Any]:
+        res = self.desktop_actions.cancel_window_selection(selection_token=selection_token)
+        snap = self.get_desktop_control_snapshot()
+        with self.epoch.lock:
+            gen = self.epoch.value
+        self._broadcast_json(
+            {
+                "type": "desktop_window_disambiguation",
+                "active": False,
+                "cancelled": True,
+                "generation": gen,
+                "selection_token": str(selection_token or ""),
+                "mono_ms": self._now_ms(),
+            }
+        )
+        return {**res, "desktop_control": snap}
 
     def set_desktop_control(
         self,
@@ -3103,6 +3356,7 @@ class VoiceCompanionBridge:
     def emergency_stop_desktop(self, reason: str = "manual_emergency_stop") -> Dict[str, Any]:
         ga_res = self.gui_agent.emergency_stop(reason=reason)
         res = self.desktop_actions.emergency_stop(reason=reason)
+        self._notify_fg_gui_idle()
         merged_dc = self.get_desktop_control_snapshot()
         res["desktop_control"] = merged_dc
         res["cleared_gui_confirmations"] = int(ga_res.get("cleared_gui_confirmations") or 0)
@@ -3343,8 +3597,10 @@ class VoiceCompanionBridge:
     def _on_live_interrupted(self) -> None:
         if not self.is_gemini_live_mode() or self._shutdown.is_set():
             return
+        self.gui_agent.emergency_stop(reason="live_interrupted")
         self.desktop_actions.emergency_stop(reason="live_interrupted")
         self.desktop_actions.reset_turn_click_budget(reason="live_interrupted")
+        self._notify_fg_gui_idle()
         with self._live_lock:
             self._live_speaking_gen = None
             self._live_output_text = ""
@@ -3425,7 +3681,9 @@ class VoiceCompanionBridge:
         with self._live_lock:
             for cid in ids:
                 self._live_cancelled_tool_ids.add(str(cid))
+        self.gui_agent.emergency_stop(reason="tool_call_cancelled")
         self.desktop_actions.emergency_stop(reason="tool_call_cancelled")
+        self._notify_fg_gui_idle()
         with self.epoch.lock:
             gen = self.epoch.value
         self._record_telemetry("gemini_live_tool_cancelled", gen, ids=list(ids))
@@ -3965,6 +4223,11 @@ class VoiceCompanionBridge:
         def _worker() -> None:
             result = ""
             bg_error = ""
+            if _is_desktop_related_bg_task(user_text, sub_intent):
+                self._wait_for_foreground_gui_idle(
+                    alive=_bg_alive,
+                    reason="gemini_live_bg_desktop_dispatch",
+                )
             with self._command_turn_lock:
                 self._active_command_turns += 1
             try:
@@ -4896,7 +5159,7 @@ class VoiceCompanionBridge:
             )
             return {
                 "type": "init",
-                "backend_version": 41,
+                "backend_version": 42,
                 "voice_engine_mode": self.voice_engine.voice_engine_mode,
                 "gemini_live": self.get_gemini_live_snapshot(),
                 "audio_purifier": self.get_audio_purifier_snapshot(),
@@ -6270,7 +6533,9 @@ class VoiceCompanionBridge:
 
     def stop(self, reason: str = "已停止本地录播（不取消已交给 Orca 的任务）", next_state: str = "stopped") -> int:
         """Immediately halt local recording & playback, abort active streams, release continuous mic, bump generation."""
+        self.gui_agent.emergency_stop(reason="stop_or_esc")
         self.desktop_actions.emergency_stop(reason="stop_or_esc")
+        self._notify_fg_gui_idle()
         self.thinking_filler.cancel_warm()
         self._cancel_milestone_speech(reason="stop", broadcast_stop=False)
         self._cancel_thinking_filler(None, reason="stop", broadcast_stop=True)
@@ -7964,6 +8229,11 @@ class VoiceCompanionBridge:
         def _bg_worker() -> None:
             result = ""
             bg_error = ""
+            if _is_desktop_related_bg_task(user_text, sub_intent):
+                self._wait_for_foreground_gui_idle(
+                    alive=_bg_alive,
+                    reason="dual_brain_bg_desktop_dispatch",
+                )
             with self._command_turn_lock:
                 self._active_command_turns += 1
             try:
@@ -9875,6 +10145,11 @@ class VoiceCompanionBridge:
 
     def shutdown(self) -> None:
         self._shutdown.set()
+        try:
+            self.gui_agent.emergency_stop(reason="shutdown")
+        except Exception:
+            pass
+        self._notify_fg_gui_idle()
         self.cancel_voiceprint_enrollment(silent=True)
         self._stop_continuous_watch(reason="shutdown")
         self._supersede_active_bg_task(reason="shutdown")

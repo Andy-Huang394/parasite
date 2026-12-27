@@ -280,6 +280,17 @@
             <button type="button" class="ethereal-confirm-btn" id="btn-confirm-chat" hidden>确认发送</button>
           </div>
 
+          <div class="window-disambig-card" id="window-disambig-card" role="dialog" aria-label="多窗口消歧选择" hidden>
+            <div class="disambig-head">
+              <div class="disambig-head-left">
+                <span class="disambig-title-label">匹配到多个窗口</span>
+                <span class="disambig-query mono" id="window-disambig-query"></span>
+              </div>
+              <button type="button" class="disambig-close-btn" id="btn-close-disambig" aria-label="取消窗口选择" title="取消">✕</button>
+            </div>
+            <div class="disambig-list" id="window-disambig-list" role="listbox" aria-label="候选窗口列表"></div>
+          </div>
+
           <div class="inline-alert" id="inline-alert" role="alert" hidden>
             <p class="alert-text" id="alert-text"></p>
             <div class="alert-actions">
