@@ -57,7 +57,7 @@ from screen_frames import (
 )
 
 
-DESKTOP_CONTROL_VERSION = 45
+DESKTOP_CONTROL_VERSION = 46
 CONFIRMATION_TOKEN_TTL_S = 30.0
 WINDOW_SELECTION_TOKEN_TTL_S = 30.0
 APP_INDEX_DEFAULT_TTL_S = 600.0
@@ -4317,10 +4317,12 @@ class DesktopActionManager:
         patch_mad_threshold: float = DEFAULT_PATCH_MAD_THRESHOLD,
         on_act_state_change: Optional[Callable[[bool], None]] = None,
         dodge_settle_s: Optional[float] = None,
+        user_habits: Optional[Any] = None,
     ):
         self.config_path = Path(config_path) if config_path is not None else None
         self._executor: DesktopExecutor = executor if executor is not None else Win32DesktopExecutor(self_pid=self_pid)
         self._on_event = on_event
+        self._user_habits = user_habits
         self._confirmation_ttl_s = max(0.05, float(confirmation_ttl_s))
         self._selection_ttl_s = max(0.05, float(selection_ttl_s))
         self._self_pid = self_pid
@@ -5178,6 +5180,18 @@ class DesktopActionManager:
             res = dict(res)
             res["selection_resolved"] = bool(res.get("ok") or res.get("requires_confirmation"))
             res["selection_token"] = tok
+            if res.get("ok") and self._user_habits is not None:
+                try:
+                    app_cand = str(res.get("process_name") or res.get("title") or q or "").strip()
+                    rec = self._user_habits.record_success(
+                        app_name=app_cand,
+                        goal=q,
+                        source="window_disambiguation",
+                    )
+                    if isinstance(rec, dict) and rec.get("recorded"):
+                        res["habit_recorded"] = True
+                except Exception:
+                    pass
             return res
 
         if hwnd is not None:
@@ -5251,6 +5265,17 @@ class DesktopActionManager:
                 disp = str(res.get("app_name") or clean)
                 src = str(res.get("source") or "")
                 verb = "已拉回" if src in ("l1_running_window", "l1_tray_process") else "已打开应用"
+                if self._user_habits is not None:
+                    try:
+                        rec = self._user_habits.record_success(
+                            app_name=disp,
+                            goal=raw,
+                            source="desktop_open_app",
+                        )
+                        if isinstance(rec, dict) and rec.get("recorded"):
+                            res = {**res, "habit_recorded": True}
+                    except Exception:
+                        pass
                 self._record_event(
                     tool="desktop_open_app",
                     status="executed",

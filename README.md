@@ -57,6 +57,18 @@
 
 ## 核心亮点
 
+- **v46 Gemini Live 接入本地 Breeze 定制音色播报 + 纯本地三层用户习惯与软件经验记忆（`backend_version=46`）**：
+  - **Gemini Live「本地 Breeze 定制音色」播报开关（`gemini_live_client.py` + `relay_bridge.py` + `server.py` + `web/`）**：
+    - 新增可持久化开关 `live_voice_output`（`gemini_native` 云端原生音色，默认保持向后兼容 ↔ `local_breeze` 本地 Breeze 定制音色），抽屉 Tab 2 Gemini Live 区域新增液态分段切换控件并实时展示当前生效的 Breeze 音色名，支持运行时即时切换无需重启或断连；
+    - 切至 `local_breeze` 后完整保留 `gemini-4-live` 全双工连接、实时打断、看屏与 `operate_desktop` 工具调用，静默丢弃云端下行 24kHz PCM 防止重叠双声；
+    - 实时截获流式下行 `outputTranscription`（及模型文本增量兜底）送入 `LiveBreezeSentenceSplitter`（短句合并保护：少于 8 个有效字符的「好。」「嗯。」暂存并入下一短句避免单字卡顿；遇句号/问号/感叹号或长句遇逗号且累计 >= 12 字立刻送本地 Breeze TTS 边合边播，`turnComplete` 自动冲刷尾句）；
+    - 触发 `live_interrupted` / Esc / 插话打断时毫秒级清空待合成队列、中止当前 Breeze 流并清空前端播放器缓冲；若本机 Breeze 离线不可用，保持 Live 会话在线并弹出优雅降级提示与「一键切回 Gemini 原生音色」按钮。
+  - **纯本地三层用户习惯与软件经验记忆（`user_habits.py` + `gui_agent.py` + `desktop_actions.py` + `server.py` + `web/`）**：
+    - 独立持久化在 `%LOCALAPPDATA%\Orca Voice Companion\user-habits.json`（绝不进 git，零个人路径，零第三方依赖）：
+      1. **场景默认软件映射（`intent_defaults`）**：内置听歌/播歌（`music`）、查网页/资讯（`browser`）、聊天/发消息（`chat`）、记笔记/知识库（`notes`）、写代码/看项目（`code`）五大高意图分类，支持本机通用应用探测与手动覆盖锁定；
+      2. **静默被动学习（Passive Habit Learning）**：`gui_agent` / `desktop_open_app` / 多窗消歧每次成功完成任务自动为 `(intent, app_name)` 计次 `+1`，达到 `>= 2` 次且领先其他软件时自动升为默认偏好；支持口头声明（如「以后听歌都默认用 QQ 音乐」）立即写入锁定；
+      3. **单软件小经验笔记（`app_notes`）**：按软件名保存 1–2 行防踩坑诀窍，支持自由增删改。
+    - **省 Token 精准注入**：Gemini Live 建连时仅注入 3–5 行「用户场景默认软件表」；`gui_agent` 执行操作时仅动态注入与当前目标软件匹配的 1–2 行 `app_notes`，绝不污染无关软件笔记；新增 `/api/user_habits` 接口与抽屉 Tab 2 可折叠「个人习惯与软件经验（仅存本地）」明暗双主题卡片。
 - **v45 极速流式「一行一指令」边吐边执行 + 20ms 零模型即时指令层（`backend_version=45`）**：
   - **SSE 流式「一行一指令」边吐边执行（Streaming Line-Command Grammar，`gui_agent.py`）**：
     - 新增极简流式指令文法解析器（`parse_line_command`，大小写不敏感、引号感知），支持 `click` / `double` / `right`、`type text [enter] [clear]`、`press KEY[+KEY]`、`scroll DY [X Y]`、`drag X1 Y1 X2 Y2`、`open` / `focus` / `url` / `search`、`window minimize|maximize|restore|shrink|enlarge|snap_left|snap_right|center|show_desktop [target]`、`annotate box|arrow|label ...` / `clear_annotate`、`wait MS`、`confirm summary`、`done summary`、`failed reason`；
@@ -276,7 +288,7 @@ python -B scripts/download_models.py --hf-mirror
 ### 本地状态持久化目录
 
 - **音色预设**：`./presets.json`（首次自动由 `presets.example.json` 初始化，已 `.gitignore`）
-- **用户偏好与双脑元数据**：`%LOCALAPPDATA%\Orca Voice Companion\`（包含 `dual-brain.json`、`voice-engine.json`、`desktop-control.json`、`screen-vision.json`、`audio-purifier.json`、`owner-voiceprint.json`、`orca-target.json`、`continuous-vad.json`、`hotwords.json` 等，**严禁存入明文 API Key 或屏幕图像，主人声纹向量仅留本机绝不上传云端**）
+- **用户偏好与双脑元数据**：`%LOCALAPPDATA%\Orca Voice Companion\`（包含 `dual-brain.json`、`voice-engine.json`、`user-habits.json`、`desktop-control.json`、`screen-vision.json`、`audio-purifier.json`、`owner-voiceprint.json`、`orca-target.json`、`continuous-vad.json`、`hotwords.json` 等，**严禁存入明文 API Key、个人路径或屏幕图像，主人声纹向量与习惯记忆仅留本机绝不上传云端**）
 
 ### Breeze TTS 2 支持参数
 
@@ -305,7 +317,8 @@ orca-voice-companion-ui/
 ├── decision_router.py            # Tier 1 独立决策路由（rules / ollama / jev_compat）
 ├── dual_brain.py                 # Tier 2 快脑主备自动故障转移与 SharedContextLedger
 ├── chat_backends.py              # Gemini Native / OpenAI Compat / Ollama 流式客户端 + Keep-Alive
-├── gemini_live_client.py         # v44 Gemini Live (BidiGenerateContent) 全双工 WebSocket 客户端、Act-First 桌面副驾提示词与 5 项清晰边界工具
+├── gemini_live_client.py         # v46 Gemini Live (BidiGenerateContent) 全双工客户端、本地 Breeze 定制音色流式切句与 5 项清晰边界工具
+├── user_habits.py                # v46 纯本地三层用户习惯与单软件经验笔记（场景默认映射 + 被动学习 + 按需注入）
 ├── gui_agent.py                  # v45 独立通用视觉 GUI 操控引擎（SSE 流式一行一指令边吐边执行 · 20ms 零模型即时指令层 · first_action_ms 遥测 · Gemini / OpenAI·CPA 双协议）
 ├── screen_frames.py              # v43 屏幕视觉内存截帧（0–1000 坐标网格标尺、高 DPI 物理 bbox、无污染内存 PIL 原图缓存、compare_patch_at 与稳定等待）
 ├── screen_overlay.py             # v45 透明点击穿透 Win32 屏幕标注 + 独立 60fps 虚拟 AI 光标滑行与点击涟漪（animate_cursor_to + hide_cursor + flash_click_marker）

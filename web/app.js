@@ -180,6 +180,7 @@ const els = {
   turnResult: document.getElementById('turn-result'),
   inlineAlert: document.getElementById('inline-alert'),
   alertText: document.getElementById('alert-text'),
+  btnAlertFallbackNative: document.getElementById('btn-alert-fallback-native'),
   btnAlertPresets: document.getElementById('btn-alert-presets'),
   btnRecheckBreeze: document.getElementById('btn-recheck-breeze'),
   btnConfirmChat: document.getElementById('btn-confirm-chat'),
@@ -354,7 +355,27 @@ const els = {
   btnEngineGeminiLive: document.getElementById('btn-engine-gemini-live'),
   voiceEngineHint: document.getElementById('voice-engine-hint'),
   drwGeminiLivePanel: document.getElementById('drw-gemini-live-panel'),
+  drwLiveVoiceOutputBox: document.getElementById('drw-live-voice-output-box'),
+  drwLiveVoiceOutputBadge: document.getElementById('drw-live-voice-output-badge'),
+  liveVoiceOutputSeg: document.getElementById('live-voice-output-seg'),
+  btnLiveOutputNative: document.getElementById('btn-live-output-native'),
+  btnLiveOutputBreeze: document.getElementById('btn-live-output-breeze'),
+  drwLiveBreezeVoiceName: document.getElementById('drw-live-breeze-voice-name'),
+  drwLiveBreezeFallbackBar: document.getElementById('drw-live-breeze-fallback-bar'),
+  drwLiveBreezeFallbackText: document.getElementById('drw-live-breeze-fallback-text'),
+  drwBtnLiveFallbackNative: document.getElementById('drw-btn-live-fallback-native'),
   drwLiveConnBadge: document.getElementById('drw-live-conn-badge'),
+  userHabitsCard: document.getElementById('user-habits-card'),
+  drwUserHabitsDetails: document.getElementById('drw-user-habits-details'),
+  userHabitsBadge: document.getElementById('user-habits-badge'),
+  drwHabitsIntentsList: document.getElementById('drw-habits-intents-list'),
+  drwHabitsNotesList: document.getElementById('drw-habits-notes-list'),
+  drwFHabitNoteApp: document.getElementById('drw-f-habit-note-app'),
+  drwFHabitNoteText: document.getElementById('drw-f-habit-note-text'),
+  drwBtnAddHabitNote: document.getElementById('drw-btn-add-habit-note'),
+  drwHabitsMsg: document.getElementById('drw-habits-msg'),
+  drwBtnResetHabits: document.getElementById('drw-btn-reset-habits'),
+  drwBtnClearHabits: document.getElementById('drw-btn-clear-habits'),
   drwBtnRefreshLiveModels: document.getElementById('drw-btn-refresh-live-models'),
   drwSelLiveModelPreset: document.getElementById('drw-sel-live-model-preset'),
   drwFLiveModel: document.getElementById('drw-f-live-model'),
@@ -417,7 +438,10 @@ let backendVersion = 0;
 let voiceEngineMode = 'local_dual_brain';
 let geminiLiveState = null;
 let geminiLiveDirty = false;
+let liveVoiceOutputMode = 'gemini_native';
 let liveInterruptedCount = 0;
+let liveBreezeDegradedCount = 0;
+let userHabitsState = null;
 let desktopControlState = null;
 let guiEngineDirty = false;
 let desktopActionEventsCount = 0;
@@ -695,6 +719,10 @@ function syncAllLiquidSliders(animate = false) {
     if (activeTts) syncLiquidSlider(els.ttsModeSeg, activeTts, animate);
     const activeEngine = els.voiceEngineSeg?.querySelector('.voice-engine-btn.active');
     if (activeEngine) syncLiquidSlider(els.voiceEngineSeg, activeEngine, animate);
+    if (els.liveVoiceOutputSeg && els.drwGeminiLivePanel && !els.drwGeminiLivePanel.hidden) {
+      const activeLiveOut = els.liveVoiceOutputSeg.querySelector('.live-voice-output-btn.active');
+      if (activeLiveOut) syncLiquidSlider(els.liveVoiceOutputSeg, activeLiveOut, animate);
+    }
     const activeTheme = els.themeModeSeg?.querySelector('.theme-mode-btn.active');
     if (activeTheme) syncLiquidSlider(els.themeModeSeg, activeTheme, animate);
   }
@@ -1630,13 +1658,16 @@ function applyUiState(state, detail, { generation = currentGeneration, phase = '
   notifyHostOrbActivity();
 }
 
-function showAlert(msg, { showPresetsBtn = false, breezeCheck = false } = {}) {
-  activeAlertType = breezeCheck ? 'breeze-check' : 'other';
+function showAlert(msg, { showPresetsBtn = false, breezeCheck = false, showFallbackNativeBtn = false } = {}) {
+  activeAlertType = breezeCheck ? 'breeze-check' : (showFallbackNativeBtn ? 'live-breeze-fallback' : 'other');
   els.btnRecheckBreeze.hidden = !breezeCheck;
   els.btnRecheckBreeze.disabled = voicesLoading;
   els.alertText.textContent = msg;
   if (els.btnAlertPresets) {
     els.btnAlertPresets.hidden = !showPresetsBtn;
+  }
+  if (els.btnAlertFallbackNative) {
+    els.btnAlertFallbackNative.hidden = !showFallbackNativeBtn;
   }
   els.inlineAlert.hidden = false;
   syncTurnVisibility();
@@ -1649,6 +1680,9 @@ function hideAlert() {
   els.alertText.textContent = '';
   if (els.btnAlertPresets) {
     els.btnAlertPresets.hidden = true;
+  }
+  if (els.btnAlertFallbackNative) {
+    els.btnAlertFallbackNative.hidden = true;
   }
   syncTurnVisibility();
 }
@@ -2446,6 +2480,9 @@ function connectWs() {
       if (msg.voice_engine_mode || msg.gemini_live) {
         syncVoiceEngineUi(msg.voice_engine_mode || msg.gemini_live?.voice_engine_mode, msg.gemini_live || null, { forceInputs: true });
       }
+      if (msg.user_habits) {
+        syncUserHabitsUi(msg.user_habits);
+      }
       if (msg.desktop_control) {
         syncDesktopControlUi(msg.desktop_control);
       }
@@ -2871,6 +2908,31 @@ function connectWs() {
         liveInterruptedCount += 1;
         triggerInterruptMicroReaction();
       }
+      return;
+    }
+
+    if (msg.type === 'live_breeze_degraded') {
+      liveBreezeDegradedCount += 1;
+      const errDetail = msg.error || '本地 Breeze 服务离线或音色不可用';
+      if (els.drwLiveBreezeFallbackBar) {
+        els.drwLiveBreezeFallbackBar.hidden = false;
+      }
+      if (els.drwLiveBreezeFallbackText) {
+        els.drwLiveBreezeFallbackText.textContent = `本地 Breeze 暂不可用：${errDetail}`;
+      }
+      showAlert(`本地 Breeze 暂不可用，Live 会话仍在线：${errDetail}`, { showFallbackNativeBtn: true, breezeCheck: true });
+      return;
+    }
+
+    if (msg.type === 'user_habits_updated') {
+      if (msg.user_habits) {
+        syncUserHabitsUi(msg.user_habits);
+      }
+      return;
+    }
+
+    if (msg.type === 'user_habits_error') {
+      setUserHabitsMsg(msg.error || '更新个人习惯失败', true);
       return;
     }
 
@@ -4124,10 +4186,49 @@ function syncVoiceEngineUi(mode, glState, { forceInputs = false, animate = false
   if (els.drwGeminiLivePanel) {
     els.drwGeminiLivePanel.hidden = !isLive;
   }
+  const activePresetObj = presetsSnapshot?.presets?.find((p) => p.id === presetsSnapshot.active_id) || presetsSnapshot?.presets?.[0] || null;
+  const activeBreezeVoice = (geminiLiveState?.active_breeze_voice_id || activePresetObj?.voice_id || '').trim();
+  const activeBreezePresetName = (geminiLiveState?.active_breeze_preset_name || activePresetObj?.name || '').trim();
+  const nextLiveOut = geminiLiveState?.live_voice_output === 'local_breeze' ? 'local_breeze' : 'gemini_native';
+  liveVoiceOutputMode = nextLiveOut;
+
+  if (els.drwLiveBreezeVoiceName) {
+    els.drwLiveBreezeVoiceName.textContent = activeBreezeVoice
+      ? (activeBreezePresetName ? `${activeBreezeVoice}（${activeBreezePresetName}）` : activeBreezeVoice)
+      : '未绑定预设音色';
+  }
+  if (els.drwLiveVoiceOutputBadge) {
+    els.drwLiveVoiceOutputBadge.textContent = nextLiveOut === 'local_breeze'
+      ? `本地 Breeze · ${activeBreezeVoice || '未绑定'}`
+      : `Gemini 原生 · ${geminiLiveState?.voice_name || 'Puck'}`;
+  }
+  if (els.liveVoiceOutputSeg) {
+    els.liveVoiceOutputSeg.dataset.liveOutput = nextLiveOut;
+    let activeOutBtn = null;
+    for (const btn of els.liveVoiceOutputSeg.querySelectorAll('[data-live-output]')) {
+      const on = btn.dataset.liveOutput === nextLiveOut;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-checked', String(on));
+      if (on) activeOutBtn = btn;
+    }
+    if (activeOutBtn && isLive && els.drawer && !els.drawer.hidden) {
+      requestAnimationFrame(() => syncLiquidSlider(els.liveVoiceOutputSeg, activeOutBtn, animate));
+    }
+  }
+  if (els.drwLiveBreezeFallbackBar) {
+    const degraded = Boolean(nextLiveOut === 'local_breeze' && geminiLiveState?.live_breeze?.breeze_degraded);
+    els.drwLiveBreezeFallbackBar.hidden = !degraded;
+    if (degraded && els.drwLiveBreezeFallbackText && geminiLiveState?.live_breeze?.last_error) {
+      els.drwLiveBreezeFallbackText.textContent = `本地 Breeze 暂不可用：${geminiLiveState.live_breeze.last_error}`;
+    }
+  }
   if (els.drwLiveConnBadge && geminiLiveState) {
     const connState = geminiLiveState.connection_state || 'disconnected';
     if (geminiLiveState.connected) {
-      els.drwLiveConnBadge.textContent = `已直连 · ${geminiLiveState.voice_name || 'Puck'}`;
+      const voiceTag = nextLiveOut === 'local_breeze'
+        ? `Breeze:${activeBreezeVoice || '默认'}`
+        : (geminiLiveState.voice_name || 'Puck');
+      els.drwLiveConnBadge.textContent = `已直连 · ${voiceTag}`;
     } else if (connState === 'connecting') {
       els.drwLiveConnBadge.textContent = '连接中…';
     } else if (!geminiLiveState.has_api_key && !geminiLiveState.loopback) {
@@ -4192,6 +4293,201 @@ els.voiceEngineSeg?.querySelectorAll('[data-voice-engine]').forEach((btn) => {
     syncVoiceEngineUi(targetMode, geminiLiveState, { animate: true });
     applyVoiceEngineUpdate({ voice_engine_mode: targetMode }, { silentMsg: true });
   });
+});
+
+els.liveVoiceOutputSeg?.querySelectorAll('[data-live-output]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const targetOut = btn.dataset.liveOutput;
+    if (!targetOut) return;
+    const optimistic = { ...(geminiLiveState || {}), live_voice_output: targetOut };
+    syncVoiceEngineUi(voiceEngineMode, optimistic, { animate: true });
+    applyVoiceEngineUpdate({ live_voice_output: targetOut }, { silentMsg: false });
+    if (targetOut === 'gemini_native' && activeAlertType === 'live-breeze-fallback') {
+      hideAlert();
+    }
+  });
+});
+
+function fallbackLiveToGeminiNative() {
+  const optimistic = {
+    ...(geminiLiveState || {}),
+    live_voice_output: 'gemini_native',
+    live_breeze: { ...(geminiLiveState?.live_breeze || {}), breeze_degraded: false, last_error: '' },
+  };
+  syncVoiceEngineUi(voiceEngineMode, optimistic, { animate: true });
+  applyVoiceEngineUpdate({ live_voice_output: 'gemini_native' }, { silentMsg: false });
+  if (activeAlertType === 'live-breeze-fallback') {
+    hideAlert();
+  }
+}
+
+els.drwBtnLiveFallbackNative?.addEventListener('click', fallbackLiveToGeminiNative);
+els.btnAlertFallbackNative?.addEventListener('click', fallbackLiveToGeminiNative);
+
+// ── Local 3-Layer User Habits & Per-App Notes Card (v46) ──
+function setUserHabitsMsg(text, isErr = false) {
+  if (!els.drwHabitsMsg) return;
+  els.drwHabitsMsg.textContent = text || '';
+  els.drwHabitsMsg.classList.toggle('err', Boolean(isErr));
+}
+
+async function postUserHabitsUpdate(payload, successMsg = '已保存到本机') {
+  try {
+    const res = await fetch('/api/user_habits', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      setUserHabitsMsg(data.error || '更新失败', true);
+      return null;
+    }
+    syncUserHabitsUi(data);
+    if (successMsg) setUserHabitsMsg(successMsg, false);
+    return data;
+  } catch (err) {
+    setUserHabitsMsg(String(err), true);
+    return null;
+  }
+}
+
+function syncUserHabitsUi(habits) {
+  if (!habits || typeof habits !== 'object') return;
+  userHabitsState = habits;
+  const categories = Array.isArray(habits.intent_categories) ? habits.intent_categories : [];
+  const defaults = (habits.intent_defaults && typeof habits.intent_defaults === 'object') ? habits.intent_defaults : {};
+  const counts = (habits.usage_counts && typeof habits.usage_counts === 'object') ? habits.usage_counts : {};
+  const notes = (habits.app_notes && typeof habits.app_notes === 'object') ? habits.app_notes : {};
+
+  const activeIntents = Object.values(defaults).filter((v) => v && v.app_name).length;
+  const notesKeys = Object.keys(notes);
+  if (els.userHabitsBadge) {
+    els.userHabitsBadge.textContent = `${activeIntents} 场景 · ${notesKeys.length} 条笔记`;
+  }
+
+  if (els.drwHabitsIntentsList) {
+    els.drwHabitsIntentsList.replaceChildren();
+    const sourceLabels = {
+      user_locked: '已锁定',
+      learned: '自动学到',
+      detected: '本机识别',
+      default: '默认',
+      cleared: '未设置',
+    };
+    for (const cat of categories) {
+      const entry = defaults[cat.id] || { app_name: '', source: 'cleared', locked: false };
+      const bucket = counts[cat.id] || {};
+      const topStats = Object.entries(bucket)
+        .sort((a, b) => Number(b[1]) - Number(a[1]))
+        .slice(0, 2)
+        .map(([k, v]) => `${k}×${v}`)
+        .join(' · ');
+      const row = document.createElement('div');
+      row.className = 'habits-intent-row';
+      row.dataset.intentId = cat.id;
+
+      const meta = document.createElement('div');
+      meta.className = 'habits-intent-meta';
+      const lbl = document.createElement('span');
+      lbl.className = 'habits-intent-label';
+      lbl.textContent = cat.label || cat.id;
+      const sub = document.createElement('span');
+      sub.className = 'habits-intent-sub';
+      const srcTag = entry.locked ? '已锁定' : (sourceLabels[entry.source] || '默认');
+      sub.textContent = topStats ? `${srcTag} · ${topStats}` : srcTag;
+      meta.appendChild(lbl);
+      meta.appendChild(sub);
+
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.className = 'habits-intent-input';
+      inp.value = entry.app_name || '';
+      inp.placeholder = (cat.candidates && cat.candidates[0]) || '软件名';
+      inp.setAttribute('aria-label', `${cat.label || cat.id}默认软件`);
+
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'mini-btn';
+      saveBtn.textContent = '锁定';
+      saveBtn.addEventListener('click', () => {
+        postUserHabitsUpdate(
+          { action: 'set_intent_default', intent: cat.id, app_name: inp.value.trim(), locked: true },
+          inp.value.trim() ? `已锁定「${cat.label}」→ ${inp.value.trim()}` : `已清空「${cat.label}」默认软件`,
+        );
+      });
+
+      row.appendChild(meta);
+      row.appendChild(inp);
+      row.appendChild(saveBtn);
+      els.drwHabitsIntentsList.appendChild(row);
+    }
+  }
+
+  if (els.drwHabitsNotesList) {
+    els.drwHabitsNotesList.replaceChildren();
+    if (notesKeys.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'habits-empty-hint';
+      empty.textContent = '暂无单软件经验笔记；可在下方添加 1-2 行防踩坑诀窍。';
+      els.drwHabitsNotesList.appendChild(empty);
+    } else {
+      for (const appName of notesKeys) {
+        const item = document.createElement('div');
+        item.className = 'habits-note-item';
+        item.dataset.appName = appName;
+
+        const body = document.createElement('div');
+        body.className = 'habits-note-body';
+        const appSpan = document.createElement('span');
+        appSpan.className = 'habits-note-app';
+        appSpan.textContent = appName;
+        const txtSpan = document.createElement('span');
+        txtSpan.textContent = notes[appName];
+        body.appendChild(appSpan);
+        body.appendChild(txtSpan);
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'habits-note-del';
+        delBtn.textContent = '×';
+        delBtn.title = `删除 ${appName} 的经验笔记`;
+        delBtn.setAttribute('aria-label', `删除 ${appName} 的经验笔记`);
+        delBtn.addEventListener('click', () => {
+          postUserHabitsUpdate({ action: 'delete_app_note', app_name: appName }, `已删除「${appName}」经验笔记`);
+        });
+
+        item.appendChild(body);
+        item.appendChild(delBtn);
+        els.drwHabitsNotesList.appendChild(item);
+      }
+    }
+  }
+}
+
+els.drwBtnAddHabitNote?.addEventListener('click', async () => {
+  const appName = (els.drwFHabitNoteApp?.value || '').trim();
+  const noteText = (els.drwFHabitNoteText?.value || '').trim();
+  if (!appName || !noteText) {
+    setUserHabitsMsg('请填写软件名和经验笔记内容', true);
+    return;
+  }
+  const res = await postUserHabitsUpdate(
+    { action: 'set_app_note', app_name: appName, note: noteText },
+    `已保存「${appName}」经验笔记`,
+  );
+  if (res) {
+    if (els.drwFHabitNoteApp) els.drwFHabitNoteApp.value = '';
+    if (els.drwFHabitNoteText) els.drwFHabitNoteText.value = '';
+  }
+});
+
+els.drwBtnResetHabits?.addEventListener('click', () => {
+  postUserHabitsUpdate({ action: 'reset' }, '已恢复内置默认场景与通用经验笔记');
+});
+
+els.drwBtnClearHabits?.addEventListener('click', () => {
+  postUserHabitsUpdate({ action: 'clear' }, '已一键清空全部本地习惯与经验笔记');
 });
 
 els.drwSelLiveModelPreset?.addEventListener('change', () => {
@@ -5040,6 +5336,10 @@ function switchDrawerTab(tabId, animate = true) {
   if (tabId === 'chat' && els.voiceEngineSeg && !els.drawer.hidden) {
     const activeEngine = els.voiceEngineSeg.querySelector('.voice-engine-btn.active');
     if (activeEngine) syncLiquidSlider(els.voiceEngineSeg, activeEngine, false);
+    if (els.liveVoiceOutputSeg && els.drwGeminiLivePanel && !els.drwGeminiLivePanel.hidden) {
+      const activeLiveOut = els.liveVoiceOutputSeg.querySelector('.live-voice-output-btn.active');
+      if (activeLiveOut) syncLiquidSlider(els.liveVoiceOutputSeg, activeLiveOut, false);
+    }
   }
   if (tabId === 'diag' && els.themeModeSeg && !els.drawer.hidden) {
     const activeTheme = els.themeModeSeg.querySelector('.theme-mode-btn.active');
@@ -5204,6 +5504,9 @@ function renderPresets(snapshot) {
     else if (active) fillPresetForm(active);
   }
   updateVoiceStatusUi();
+  if (voiceEngineMode === 'gemini_live' || geminiLiveState) {
+    syncVoiceEngineUi(voiceEngineMode, geminiLiveState, { animate: false });
+  }
 }
 
 function syncVoiceIdSelect(voiceId) {
@@ -5218,11 +5521,17 @@ function syncVoiceIdSelect(voiceId) {
   }
   els.fVoiceId.value = target;
   updateVoiceStatusUi();
+  if (voiceEngineMode === 'gemini_live' || geminiLiveState) {
+    syncVoiceEngineUi(voiceEngineMode, geminiLiveState, { animate: false });
+  }
 }
 
 els.fVoiceId.addEventListener('change', () => {
   desiredVoiceId = els.fVoiceId.value.trim();
   updateVoiceStatusUi();
+  if (voiceEngineMode === 'gemini_live' || geminiLiveState) {
+    syncVoiceEngineUi(voiceEngineMode, geminiLiveState, { animate: false });
+  }
 });
 
 function fillPresetForm(p) {
@@ -5533,7 +5842,10 @@ window.__ORCA_VOICE_DEBUG__ = {
     dualBrainBgEventsCount,
     voiceEngineMode,
     geminiLive: geminiLiveState,
+    liveVoiceOutputMode,
     liveInterruptedCount,
+    liveBreezeDegradedCount,
+    userHabits: userHabitsState,
     desktopControl: desktopControlState,
     desktopActionEventsCount,
     lastDesktopActionEvent,

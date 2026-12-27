@@ -57,7 +57,7 @@ from desktop_actions import (
 from screen_frames import ScreenVisionManager, normalize_scope
 
 
-GUI_AGENT_VERSION = 45
+GUI_AGENT_VERSION = 46
 OPERATE_DESKTOP_TOOL_NAME = "operate_desktop"
 SCROLL_MEMORY_TTL_S = 15.0
 
@@ -1600,10 +1600,12 @@ class GuiAgentManager:
         confirmation_ttl_s: float = DEFAULT_GUI_CONFIRM_TTL_S,
         primary_429_cooldown_s: float = DEFAULT_PRIMARY_429_COOLDOWN_S,
         base_url: Optional[str] = None,
+        user_habits: Optional[Any] = None,
     ):
         self.desktop_actions = desktop_actions
         self.screen_vision = screen_vision
         self.screen_overlay = screen_overlay
+        self.user_habits = user_habits
         self.config_path = Path(config_path) if config_path is not None else None
         self._api_key_resolver = api_key_resolver
         self._vision_caller = vision_caller
@@ -3449,6 +3451,7 @@ class GuiAgentManager:
         cap: Dict[str, Any],
         history: Sequence[Dict[str, Any]],
         user_confirmed: bool = False,
+        app_note_section: str = "",
     ) -> str:
         meta = cap.get("capture_meta") if isinstance(cap.get("capture_meta"), dict) else {}
         bbox = meta.get("bbox") or {}
@@ -3463,6 +3466,8 @@ class GuiAgentManager:
             f"当前截图范围 (单坐标系锁定): scope={scope}, frame_bbox={json.dumps(frame_bbox_list or bbox, ensure_ascii=False)}（分辨率 {cap.get('width', 0)}x{cap.get('height', 0)}，四边已叠加 0-1000 坐标标尺）",
             f"当前前台业务窗口: title={win_title!r}, process={proc_name!r}, bbox={json.dumps(bbox, ensure_ascii=False)}",
         ]
+        if app_note_section:
+            lines.append(str(app_note_section).strip())
         if user_confirmed:
             lines.append("用户确认状态: 用户已明确口头确认允许执行此前请求的高风险操作，请继续完成并验证。")
         if app_hint and round_idx == 1:
@@ -3816,6 +3821,31 @@ class GuiAgentManager:
                 "confirmation_token": "",
             }
 
+        # Layer 2 verbal preference lock (e.g. "以后听歌都默认用 QQ 音乐")
+        if clean_goal and not clean_sel_tok and self.user_habits is not None:
+            try:
+                vp = self.user_habits.apply_verbal_preference(clean_goal)
+            except Exception:
+                vp = None
+            if isinstance(vp, dict) and vp.get("matched"):
+                return {
+                    "ok": True,
+                    "status": "done",
+                    "fast_path": True,
+                    "model_used": "user_habits",
+                    "message": str(vp.get("message") or "已更新并锁定默认软件偏好。"),
+                    "habit_updated": {
+                        "intent": vp.get("intent"),
+                        "app_name": vp.get("app_name"),
+                        "locked": True,
+                    },
+                    "rounds": 0,
+                    "steps_executed": [],
+                    "evidence": [],
+                    "requires_confirmation": False,
+                    "confirmation_token": "",
+                }
+
         # Master switch guardrail
         if not self.desktop_actions.desktop_control_enabled:
             self._emit_event(
@@ -4080,9 +4110,17 @@ class GuiAgentManager:
                 reason="gui_agent_run_goal",
                 max_steps=DEFAULT_GUI_MAX_CLICK_STEPS,
             )
+            effective_hint = clean_hint
+            if not effective_hint and self.user_habits is not None:
+                try:
+                    effective_hint = str(
+                        self.user_habits.resolve_soft_app_hint(goal=clean_goal, app_hint="") or ""
+                    ).strip()
+                except Exception:
+                    effective_hint = ""
             return self._run_visual_loop(
                 goal=clean_goal,
-                app_hint=clean_hint,
+                app_hint=effective_hint,
                 confirmed=bool(confirmed),
                 confirmation_token=clean_tok,
                 resumed_confirm=resumed_confirm,
@@ -4325,6 +4363,20 @@ class GuiAgentManager:
                 frame_bbox = _extract_frame_bbox_list(cap)
 
                 # Build prompt & invoke vision model (with automatic primary -> fallback failover)
+                app_note_section = ""
+                if self.user_habits is not None:
+                    try:
+                        app_note_section = str(
+                            self.user_habits.build_gui_agent_note_section(
+                                app_hint=app_hint,
+                                window_title=str(cap.get("window_title") or frame_meta.get("window_title") or ""),
+                                process_name=str(frame_meta.get("process_name") or ""),
+                                goal=goal,
+                            )
+                            or ""
+                        ).strip()
+                    except Exception:
+                        app_note_section = ""
                 prompt_text = self._build_round_prompt(
                     goal=goal,
                     app_hint=app_hint,
@@ -4333,6 +4385,7 @@ class GuiAgentManager:
                     cap=cap,
                     history=history,
                     user_confirmed=bool(confirmed and resumed_confirm is not None),
+                    app_note_section=app_note_section,
                 )
                 call_meta = {
                     "goal": goal,
@@ -4345,6 +4398,7 @@ class GuiAgentManager:
                     "width": cap.get("width", 0),
                     "height": cap.get("height", 0),
                     "grid_overlay": bool(cap.get("grid_overlay", True)),
+                    "app_note_injected": bool(app_note_section),
                 }
 
                 # 2b) Real-time per-line streaming executor (dispatched the instant each `\n` arrives!)
@@ -4650,6 +4704,41 @@ class GuiAgentManager:
 
                 # 3) Terminal statuses from vision model
                 if plan_status == "done":
+                    if self.user_habits is not None:
+                        already_rec = False
+                        for ev_item in evidence:
+                            r_obj = ev_item.get("result") if isinstance(ev_item, dict) else None
+                            if isinstance(r_obj, dict):
+                                if r_obj.get("habit_recorded"):
+                                    already_rec = True
+                                    break
+                                sub_results = r_obj.get("results")
+                                if isinstance(sub_results, list) and any(
+                                    isinstance(sr, dict) and sr.get("habit_recorded") for sr in sub_results
+                                ):
+                                    already_rec = True
+                                    break
+                        if not already_rec:
+                            target_app = str(app_hint or "").strip()
+                            if not target_app:
+                                for st in steps_executed:
+                                    if isinstance(st, dict):
+                                        if st.get("action") == "open_app" and st.get("app_name"):
+                                            target_app = str(st["app_name"]).strip()
+                                            break
+                                        if st.get("action") == "focus_window" and st.get("query"):
+                                            target_app = str(st["query"]).strip()
+                                            break
+                            if not target_app:
+                                target_app = str(frame_meta.get("process_name") or cap.get("window_title") or "").strip()
+                            try:
+                                self.user_habits.record_success(
+                                    app_name=target_app,
+                                    goal=goal,
+                                    source="gui_agent",
+                                )
+                            except Exception:
+                                pass
                     return self._finalize_result(
                         goal=goal,
                         ok=True,

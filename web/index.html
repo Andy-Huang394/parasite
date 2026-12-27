@@ -294,6 +294,7 @@
           <div class="inline-alert" id="inline-alert" role="alert" hidden>
             <p class="alert-text" id="alert-text"></p>
             <div class="alert-actions">
+              <button type="button" class="mini-btn" id="btn-alert-fallback-native" hidden>一键切回 Gemini 原生音色</button>
               <button type="button" class="mini-btn" id="btn-recheck-breeze" hidden>重新检查 Breeze</button>
               <button type="button" class="mini-btn" id="btn-alert-presets" hidden>打开音色预设</button>
               <button type="button" class="mini-btn" id="btn-redetect-mic">重新检测麦克风</button>
@@ -608,6 +609,28 @@
               默认「本地双脑模式」（CPU Qwen3-ASR + Breeze TTS + 三层双脑）；切换「Gemini Live 全双工」直连 16kHz/24kHz 原生音频流（零显存、零本地 ASR），采用 v39 嘴脑分离架构：仅注册 5 项高层工具（独立视觉 GUI 操控引擎、按需看屏与 3 项后台 Orca 慢脑工具）。
             </p>
             <div class="gemini-live-panel" id="drw-gemini-live-panel" hidden>
+              <div class="live-voice-output-box" id="drw-live-voice-output-box">
+                <div class="dual-sub-head dual-sub-divider">
+                  <span class="dual-sub-title">播报声音源</span>
+                  <span class="d-chip-badge mono" id="drw-live-voice-output-badge">Gemini 原生 · Puck</span>
+                </div>
+                <div class="live-voice-output-seg" id="live-voice-output-seg" data-live-output="gemini_native" role="radiogroup" aria-label="Gemini Live 播报声音源切换">
+                  <div class="goo-layer" aria-hidden="true">
+                    <span class="goo-drop goo-trail"></span>
+                    <span class="goo-drop goo-mid"></span>
+                    <span class="goo-drop goo-lead"></span>
+                  </div>
+                  <button type="button" class="live-voice-output-btn active" id="btn-live-output-native" data-live-output="gemini_native" role="radio" aria-checked="true">Gemini 原生音色</button>
+                  <button type="button" class="live-voice-output-btn" id="btn-live-output-breeze" data-live-output="local_breeze" role="radio" aria-checked="false">本地 Breeze 定制音色</button>
+                </div>
+                <p class="d-target-hint" id="drw-live-voice-output-hint">
+                  当前生效 Breeze 音色：<span class="mono" id="drw-live-breeze-voice-name">—</span>；支持运行时即时切换无需重启，切到本地 Breeze 后将静默丢弃云端音频并启用流式短句合并播报。
+                </p>
+                <div class="live-breeze-fallback-bar" id="drw-live-breeze-fallback-bar" role="alert" hidden>
+                  <span class="live-breeze-fallback-text" id="drw-live-breeze-fallback-text">本地 Breeze 暂不可用，Live 会话仍在线。</span>
+                  <button type="button" class="mini-btn" id="drw-btn-live-fallback-native">一键切回 Gemini 原生音色</button>
+                </div>
+              </div>
               <div class="dual-sub-head dual-sub-divider">
                 <span class="dual-sub-title">Gemini Live 直连参数</span>
                 <div class="d-card-head-right">
@@ -796,6 +819,41 @@
               <span class="dc-status-dot" aria-hidden="true"></span>
               <span class="dc-status-text" id="desktop-action-status-text">就绪：GUI 视觉引擎待命（gemini-3-flash-preview · 自动兜底 gemini-3.5-flash-lite）</span>
             </div>
+          </div>
+
+          <div class="d-card user-habits-card" id="user-habits-card">
+            <details class="user-habits-details" id="drw-user-habits-details">
+              <summary class="user-habits-summary" id="drw-user-habits-summary">
+                <span class="section-label">个人习惯与软件经验（仅存本地）</span>
+                <span class="d-chip-badge mono" id="user-habits-badge">5 场景 · 7 条笔记</span>
+              </summary>
+              <div class="user-habits-body">
+                <p class="d-target-hint">
+                  纯本地三层记忆（存 <code>%LOCALAPPDATA%</code>，绝不进 git、不存个人路径）：成功操控同场景软件 &ge; 2 次自动学成默认偏好，支持手动覆盖锁定与单软件小笔记按需注入。
+                </p>
+                <div class="dual-sub-head">
+                  <span class="dual-sub-title">场景默认软件（自动学习 / 手动锁定）</span>
+                </div>
+                <div class="habits-intents-list" id="drw-habits-intents-list" aria-label="场景默认软件列表"></div>
+
+                <div class="dual-sub-head dual-sub-divider">
+                  <span class="dual-sub-title">单软件小经验笔记（仅注入当前目标软件）</span>
+                </div>
+                <div class="habits-notes-list" id="drw-habits-notes-list" aria-label="单软件经验笔记列表"></div>
+                <div class="habits-add-row">
+                  <input type="text" id="drw-f-habit-note-app" placeholder="软件名（如 QQ音乐）" maxlength="48" autocomplete="off" aria-label="经验笔记软件名" />
+                  <input type="text" id="drw-f-habit-note-text" placeholder="1-2 行精简防踩坑诀窍…" maxlength="220" autocomplete="off" aria-label="经验笔记内容" />
+                  <button type="button" class="mini-btn" id="drw-btn-add-habit-note">保存笔记</button>
+                </div>
+                <div class="habits-actions-row">
+                  <span class="backend-cfg-msg" id="drw-habits-msg" role="status"></span>
+                  <div class="habits-btn-group">
+                    <button type="button" class="mini-btn" id="drw-btn-reset-habits" title="恢复内置默认场景与通用经验笔记">恢复默认</button>
+                    <button type="button" class="mini-btn habits-clear-btn" id="drw-btn-clear-habits" title="一键清空所有自动学习计数、默认偏好与经验笔记">一键清空</button>
+                  </div>
+                </div>
+              </div>
+            </details>
           </div>
 
           <div class="d-card screen-vision-card" id="screen-vision-card" data-enabled="true" data-watch="false">

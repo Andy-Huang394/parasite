@@ -361,8 +361,8 @@ def _start_sse_mock_server() -> Tuple[http.server.ThreadingHTTPServer, str, Dict
 
 def test_1_line_command_grammar_parser() -> None:
     print("[1/5] Testing v45 parse_line_command() full grammar coverage (case-insensitive + quote-aware)...")
-    assert GUI_AGENT_VERSION == 45, GUI_AGENT_VERSION
-    assert DESKTOP_CONTROL_VERSION == 45, DESKTOP_CONTROL_VERSION
+    assert GUI_AGENT_VERSION >= 45, GUI_AGENT_VERSION
+    assert DESKTOP_CONTROL_VERSION >= 45, DESKTOP_CONTROL_VERSION
     assert SCREEN_OVERLAY_VERSION == 45, SCREEN_OVERLAY_VERSION
 
     # Click / double / right
@@ -986,10 +986,10 @@ def test_5_companion_server_v45_status() -> None:
             base_url = f"http://127.0.0.1:{srv.actual_port}"
             try:
                 code, st = _http_json(f"{base_url}/api/status")
-                assert code == 200 and st["backend_version"] == 45, st
-                assert st["gui_agent"]["version"] == 45, st["gui_agent"]
-                assert st["desktop_control"]["version"] == 45, st["desktop_control"]
-                assert st["screen_overlay"]["version"] == 45, st["screen_overlay"]
+                assert code == 200 and st["backend_version"] >= 45, st
+                assert st["gui_agent"]["version"] >= 45, st["gui_agent"]
+                assert st["desktop_control"]["version"] >= 45, st["desktop_control"]
+                assert st["screen_overlay"]["version"] >= 45, st["screen_overlay"]
                 assert "stream_lines_executed" in st["gui_agent"]["stats"], st["gui_agent"]["stats"]
                 assert "first_action_ms" in st["gui_agent"]["stats"], st["gui_agent"]["stats"]
                 assert "first_action_ms" in st["gui_agent"], st["gui_agent"]

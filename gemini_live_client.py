@@ -54,6 +54,14 @@ SUPPORTED_VOICE_ENGINE_MODES: Tuple[str, ...] = (
     VOICE_ENGINE_MODE_GEMINI_LIVE,
 )
 
+LIVE_VOICE_OUTPUT_GEMINI = "gemini_native"
+LIVE_VOICE_OUTPUT_LOCAL_BREEZE = "local_breeze"
+SUPPORTED_LIVE_VOICE_OUTPUTS: Tuple[str, ...] = (
+    LIVE_VOICE_OUTPUT_GEMINI,
+    LIVE_VOICE_OUTPUT_LOCAL_BREEZE,
+)
+DEFAULT_LIVE_VOICE_OUTPUT = LIVE_VOICE_OUTPUT_GEMINI
+
 DEFAULT_GEMINI_LIVE_WS_URL = (
     "wss://generativelanguage.googleapis.com/ws/"
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -150,6 +158,122 @@ OUTPUT_SAMPLE_RATE = 24000
 PCM_CHUNK_TARGET_BYTES = 3200
 
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_NON_EFFECTIVE_SPEECH_RE = re.compile(r"[\s,，。.!！?？、~～·…\-—_:：;'\"“”‘’()（）【】《》\[\]`*#]+")
+
+
+def validate_live_voice_output(val: Optional[str], *, default: str = DEFAULT_LIVE_VOICE_OUTPUT) -> str:
+    clean = (val if val is not None else default).strip().lower()
+    if not clean:
+        return default
+    if clean in SUPPORTED_LIVE_VOICE_OUTPUTS:
+        return clean
+    raise ValueError(
+        f"不支持的 Gemini Live 播报声音源：{clean}（仅支持 {', '.join(SUPPORTED_LIVE_VOICE_OUTPUTS)}）"
+    )
+
+
+def count_effective_speech_chars(text: str) -> int:
+    """Count meaningful characters (excluding whitespace and punctuation) for short-sentence merge protection."""
+    return len(_NON_EFFECTIVE_SPEECH_RE.sub("", str(text or "")))
+
+
+class LiveBreezeSentenceSplitter:
+    """Streaming sentence splitter with short-sentence merge protection for Gemini Live -> Local Breeze TTS.
+
+    Rules:
+    - Hold tiny openers/short sentences (< `min_sentence_chars`, default 8 effective chars, e.g. '好。'/'嗯。')
+      in buffer and merge them into the next sentence so Breeze never chops single words into stuttery audio.
+    - Emit immediately on major sentence terminators (。！？!?；;\n) once effective chars >= `min_sentence_chars` (8).
+    - For long clauses without major punctuation, emit on comma/clause pause (，、,;：:) once effective chars >= `comma_min_chars` (12).
+    - Safety cap at `hard_max_chars` (64 effective chars) if unpunctuated text keeps streaming.
+    - `flush()` flushes any remaining tail on `turnComplete` regardless of length.
+    """
+
+    _MAJOR_RE = re.compile(r"[。！？!?；;\n]+[”’」』）)\"']*")
+    _COMMA_RE = re.compile(r"[，、,;：:]+")
+
+    def __init__(
+        self,
+        *,
+        min_sentence_chars: int = 8,
+        comma_min_chars: int = 12,
+        hard_max_chars: int = 64,
+    ):
+        self.min_sentence_chars = max(2, int(min_sentence_chars))
+        self.comma_min_chars = max(self.min_sentence_chars, int(comma_min_chars))
+        self.hard_max_chars = max(self.comma_min_chars + 8, int(hard_max_chars))
+        self._buf: str = ""
+        self._emitted_count: int = 0
+
+    @property
+    def emitted_count(self) -> int:
+        return self._emitted_count
+
+    @property
+    def pending_text(self) -> str:
+        return self._buf
+
+    def reset(self) -> None:
+        self._buf = ""
+
+    def feed(self, delta: str) -> List[str]:
+        if not delta:
+            return []
+        self._buf += delta
+        out: List[str] = []
+        while True:
+            piece = self._try_pop()
+            if piece is None:
+                break
+            out.append(piece)
+        return out
+
+    def flush(self) -> List[str]:
+        rem = self._buf.strip()
+        self._buf = ""
+        if not rem or count_effective_speech_chars(rem) <= 0:
+            return []
+        self._emitted_count += 1
+        return [rem]
+
+    def _try_pop(self) -> Optional[str]:
+        stripped = self._buf.lstrip()
+        if not stripped:
+            self._buf = ""
+            return None
+        if len(stripped) != len(self._buf):
+            self._buf = stripped
+
+        # 1. Major sentence boundary (。！？!?；;\n) with short-sentence merge protection (>= min_sentence_chars)
+        for m in self._MAJOR_RE.finditer(self._buf):
+            end = m.end()
+            cand = self._buf[:end]
+            if count_effective_speech_chars(cand) >= self.min_sentence_chars:
+                return self._consume(end)
+
+        # 2. Long clause comma boundary (，、,;：:) once accumulated >= comma_min_chars (12)
+        for m in self._COMMA_RE.finditer(self._buf):
+            end = m.end()
+            cand = self._buf[:end]
+            if count_effective_speech_chars(cand) >= self.comma_min_chars:
+                return self._consume(end)
+
+        # 3. Hard cap for very long unpunctuated streams
+        if count_effective_speech_chars(self._buf) >= self.hard_max_chars:
+            ws_idx = self._buf.rfind(" ", 0, len(self._buf))
+            if ws_idx > 0 and count_effective_speech_chars(self._buf[:ws_idx]) >= self.comma_min_chars:
+                return self._consume(ws_idx + 1)
+            return self._consume(len(self._buf))
+
+        return None
+
+    def _consume(self, end: int) -> Optional[str]:
+        piece = self._buf[:end].strip()
+        self._buf = self._buf[end:].lstrip()
+        if not piece or count_effective_speech_chars(piece) <= 0:
+            return None
+        self._emitted_count += 1
+        return piece
 
 GEMINI_LIVE_SYSTEM_PROMPT = (
     "你是 parasite 的实时全双工桌面副驾（Act-First Copilot · v44 嘴脑分离架构：你坐在用户身旁负责极速自然语音对话与高层意图理解，"
@@ -419,6 +543,7 @@ class GeminiLiveConfig:
     ws_url: str = DEFAULT_GEMINI_LIVE_WS_URL
     model: str = DEFAULT_GEMINI_LIVE_MODEL
     voice_name: str = DEFAULT_GEMINI_LIVE_VOICE
+    live_voice_output: str = DEFAULT_LIVE_VOICE_OUTPUT
     thinking_level: str = DEFAULT_GEMINI_LIVE_THINKING_LEVEL
     api_key_env: str = DEFAULT_GEMINI_LIVE_API_KEY_ENV
     system_prompt: str = GEMINI_LIVE_SYSTEM_PROMPT
@@ -460,6 +585,8 @@ class GeminiLiveConfig:
             "model": strip_model_prefix(self.model) or DEFAULT_GEMINI_LIVE_MODEL,
             "model_resource": normalize_live_model_resource(self.model),
             "voice_name": self.voice_name,
+            "live_voice_output": self.live_voice_output,
+            "supported_live_voice_outputs": list(SUPPORTED_LIVE_VOICE_OUTPUTS),
             "thinking_level": self.thinking_level,
             "api_key_env": self.api_key_env,
             "has_api_key": bool(key),
@@ -489,6 +616,7 @@ class GeminiLiveClient:
         on_audio_pcm_24k: Optional[Callable[[bytes, int], None]] = None,
         on_input_transcription: Optional[Callable[[str, bool], None]] = None,
         on_output_transcription: Optional[Callable[[str, bool], None]] = None,
+        on_model_text: Optional[Callable[[str], None]] = None,
         on_interrupted: Optional[Callable[[], None]] = None,
         on_turn_complete: Optional[Callable[[], None]] = None,
         on_tool_call: Optional[Callable[[str, str, Dict[str, Any]], None]] = None,
@@ -496,6 +624,7 @@ class GeminiLiveClient:
         on_resumption_update: Optional[Callable[[str, bool], None]] = None,
         on_go_away: Optional[Callable[[str], None]] = None,
         on_resumed: Optional[Callable[[str, str], None]] = None,
+        system_prompt_suffix_provider: Optional[Callable[[], str]] = None,
     ):
         self._config = config
         self._allow_external = bool(allow_external)
@@ -505,6 +634,7 @@ class GeminiLiveClient:
         self._on_audio_pcm_24k = on_audio_pcm_24k
         self._on_input_transcription = on_input_transcription
         self._on_output_transcription = on_output_transcription
+        self._on_model_text = on_model_text
         self._on_interrupted = on_interrupted
         self._on_turn_complete = on_turn_complete
         self._on_tool_call = on_tool_call
@@ -512,6 +642,7 @@ class GeminiLiveClient:
         self._on_resumption_update = on_resumption_update
         self._on_go_away = on_go_away
         self._on_resumed = on_resumed
+        self._system_prompt_suffix_provider = system_prompt_suffix_provider
 
         self._lock = threading.RLock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -644,11 +775,20 @@ class GeminiLiveClient:
         if t_level in ("MINIMAL", "LOW", "MEDIUM", "HIGH"):
             gen_cfg["thinkingConfig"] = {"thinkingLevel": t_level}
 
+        base_sys_prompt = cfg.system_prompt or GEMINI_LIVE_SYSTEM_PROMPT
+        suffix_text = ""
+        if self._system_prompt_suffix_provider is not None:
+            try:
+                suffix_text = str(self._system_prompt_suffix_provider() or "").strip()
+            except Exception:
+                suffix_text = ""
+        full_sys_prompt = f"{base_sys_prompt}\n\n{suffix_text}" if suffix_text else base_sys_prompt
+
         setup_obj: Dict[str, Any] = {
             "model": normalize_live_model_resource(cfg.model),
             "generationConfig": gen_cfg,
             "systemInstruction": {
-                "parts": [{"text": cfg.system_prompt or GEMINI_LIVE_SYSTEM_PROMPT}]
+                "parts": [{"text": full_sys_prompt}]
             },
             "inputAudioTranscription": {},
             "outputAudioTranscription": {},
@@ -1002,6 +1142,10 @@ class GeminiLiveClient:
             for part in parts:
                 if not isinstance(part, dict):
                     continue
+                if part.get("thought") is not True:
+                    part_text = part.get("text")
+                    if isinstance(part_text, str) and part_text and self._on_model_text:
+                        self._dispatch_callback(self._on_model_text, part_text)
                 inline = part.get("inlineData") or part.get("inline_data")
                 if isinstance(inline, dict):
                     mime = str(inline.get("mimeType") or inline.get("mime_type") or "").lower()
@@ -1332,6 +1476,11 @@ class VoiceEngineManager:
                 self.gemini_live.model = strip_model_prefix(gl["model"])
             if isinstance(gl.get("voice_name"), str) and gl["voice_name"].strip() in SUPPORTED_LIVE_VOICES:
                 self.gemini_live.voice_name = gl["voice_name"].strip()
+            if isinstance(gl.get("live_voice_output"), str) and gl["live_voice_output"].strip():
+                try:
+                    self.gemini_live.live_voice_output = validate_live_voice_output(gl["live_voice_output"])
+                except ValueError:
+                    pass
             try:
                 if isinstance(gl.get("thinking_level"), str):
                     self.gemini_live.thinking_level = validate_thinking_level(
@@ -1355,6 +1504,7 @@ class VoiceEngineManager:
                 "ws_url": sanitize_ws_url_for_display(self.gemini_live.ws_url),
                 "model": strip_model_prefix(self.gemini_live.model) or DEFAULT_GEMINI_LIVE_MODEL,
                 "voice_name": self.gemini_live.voice_name,
+                "live_voice_output": self.gemini_live.live_voice_output,
                 "thinking_level": self.gemini_live.thinking_level,
                 "api_key_env": self.gemini_live.api_key_env,
             },
@@ -1374,6 +1524,7 @@ class VoiceEngineManager:
         ws_url: Optional[str] = None,
         model: Optional[str] = None,
         voice_name: Optional[str] = None,
+        live_voice_output: Optional[str] = None,
         thinking_level: Optional[str] = None,
         api_key_env: Optional[str] = None,
         api_key: Optional[str] = None,
@@ -1416,6 +1567,11 @@ class VoiceEngineManager:
                 if clean_voice != self.gemini_live.voice_name:
                     self.gemini_live.voice_name = clean_voice
                     reconnect_needed = True
+
+            if live_voice_output is not None:
+                clean_out = validate_live_voice_output(live_voice_output)
+                # Switching live_voice_output takes effect immediately at runtime (no reconnect needed!)
+                self.gemini_live.live_voice_output = clean_out
 
             if thinking_level is not None:
                 clean_tl = validate_thinking_level(
@@ -1482,7 +1638,7 @@ class VoiceEngineManager:
                 "input_sample_rate": INPUT_SAMPLE_RATE,
                 "output_sample_rate": OUTPUT_SAMPLE_RATE,
                 "zero_transcode_pcm": True,
-                "uses_breeze_vram": False,
+                "uses_breeze_vram": self.gemini_live.live_voice_output == LIVE_VOICE_OUTPUT_LOCAL_BREEZE,
                 "uses_local_asr_cpu": False,
                 **cfg_pub,
                 **cs,

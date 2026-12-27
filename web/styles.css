@@ -1862,9 +1862,10 @@ html[data-state="error"] .dock-ptt-btn {
 .switch-compact .switch-track::after { width: 14px; height: 14px; top: 2px; }
 .switch-compact input:checked + .switch-track::after { left: 16px; }
 
-/* Segmented TTS Mode, Voice Engine Mode & Tri-State Theme Mode (Liquid Ink-Drop Sliders) */
+/* Segmented TTS Mode, Voice Engine Mode, Live Output Source & Tri-State Theme Mode (Liquid Ink-Drop Sliders) */
 .tts-mode-seg,
 .voice-engine-seg,
+.live-voice-output-seg,
 .theme-mode-seg {
   position: relative;
   display: flex;
@@ -1877,6 +1878,7 @@ html[data-state="error"] .dock-ptt-btn {
 }
 .tts-mode-btn,
 .voice-engine-btn,
+.live-voice-output-btn,
 .theme-mode-btn {
   position: relative;
   z-index: 2;
@@ -1889,15 +1891,183 @@ html[data-state="error"] .dock-ptt-btn {
 }
 .tts-mode-btn:hover,
 .voice-engine-btn:hover,
+.live-voice-output-btn:hover,
 .theme-mode-btn:hover { color: var(--text); }
 .tts-mode-btn.active,
 .voice-engine-btn.active,
+.live-voice-output-btn.active,
 .theme-mode-btn.active { color: #07090e; font-weight: 600; }
 .tts-mode-btn:disabled,
 .voice-engine-btn:disabled,
+.live-voice-output-btn:disabled,
 .theme-mode-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .gemini-live-panel {
   margin-top: 8px;
+}
+.live-voice-output-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.live-breeze-fallback-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.12);
+  color: #fde68a;
+  font-size: 11.2px;
+}
+.live-breeze-fallback-text {
+  flex: 1;
+  line-height: 1.38;
+}
+
+/* Local 3-Layer User Habits & Per-App Notes Card (v46) */
+.user-habits-card {
+  padding: 10px 12px;
+}
+.user-habits-details {
+  width: 100%;
+}
+.user-habits-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.user-habits-summary::-webkit-details-marker { display: none; }
+.user-habits-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.habits-intents-list,
+.habits-notes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.habits-intent-row {
+  display: grid;
+  grid-template-columns: 92px 1fr auto;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.025);
+}
+.habits-intent-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.habits-intent-label {
+  font-size: 11.4px;
+  font-weight: 600;
+  color: var(--text);
+}
+.habits-intent-sub {
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.habits-intent-input {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 7px;
+  font-size: 11.5px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+}
+.habits-note-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.025);
+  font-size: 11.2px;
+  line-height: 1.42;
+}
+.habits-note-body {
+  flex: 1;
+  min-width: 0;
+  color: var(--sub);
+  word-break: break-word;
+}
+.habits-note-app {
+  color: var(--text);
+  font-weight: 600;
+  margin-right: 6px;
+}
+.habits-note-del {
+  flex: none;
+  padding: 2px 7px;
+  font-size: 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  background: transparent;
+}
+.habits-note-del:hover {
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.45);
+}
+.habits-add-row {
+  display: grid;
+  grid-template-columns: 92px 1fr auto;
+  gap: 6px;
+  align-items: center;
+}
+.habits-add-row input {
+  width: 100%;
+  min-width: 0;
+  padding: 5px 7px;
+  font-size: 11.4px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+}
+.habits-actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+}
+.habits-btn-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.habits-clear-btn:hover {
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.42);
+}
+.habits-empty-hint {
+  font-size: 11px;
+  color: var(--muted);
+  padding: 4px 2px;
 }
 
 /* Desktop Computer Use Fast-Hand Card (v32) */
@@ -3000,6 +3170,7 @@ html[data-theme="light"] .orb-mode-toggle {
 html[data-theme="light"] .drawer-tabs,
 html[data-theme="light"] .tts-mode-seg,
 html[data-theme="light"] .voice-engine-seg,
+html[data-theme="light"] .live-voice-output-seg,
 html[data-theme="light"] .theme-mode-seg {
   background: rgba(15, 23, 42, 0.055);
   border-color: var(--border);
@@ -3009,8 +3180,30 @@ html[data-theme="light"] .orb-mode-toggle button.on,
 html[data-theme="light"] .d-tab.active,
 html[data-theme="light"] .tts-mode-btn.active,
 html[data-theme="light"] .voice-engine-btn.active,
+html[data-theme="light"] .live-voice-output-btn.active,
 html[data-theme="light"] .theme-mode-btn.active {
   color: #ffffff;
+}
+html[data-theme="light"] .live-breeze-fallback-bar {
+  background: rgba(254, 243, 199, 0.92);
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+html[data-theme="light"] .habits-intent-row,
+html[data-theme="light"] .habits-note-item {
+  background: rgba(15, 23, 42, 0.028);
+  border-color: rgba(15, 23, 42, 0.10);
+}
+html[data-theme="light"] .habits-intent-input,
+html[data-theme="light"] .habits-add-row input {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #111827;
+}
+html[data-theme="light"] .habits-note-del:hover,
+html[data-theme="light"] .habits-clear-btn:hover {
+  color: #b91c1c;
+  border-color: rgba(220, 38, 38, 0.38);
 }
 
 /* Stage Elements (Nameplate, Event Toast, State Pill, Confirm Strip, Alert) */

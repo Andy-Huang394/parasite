@@ -166,11 +166,18 @@ from thinking_filler import (  # noqa: E402
 )
 from gemini_live_client import (  # noqa: E402
     GeminiLiveClient,
+    LIVE_VOICE_OUTPUT_GEMINI,
+    LIVE_VOICE_OUTPUT_LOCAL_BREEZE,
+    LiveBreezeSentenceSplitter,
     VOICE_ENGINE_MODE_GEMINI_LIVE,
     VOICE_ENGINE_MODE_LOCAL,
     VoiceEngineManager,
     fetch_bidi_live_models,
     local_voice_engine_config_path,
+)
+from user_habits import (  # noqa: E402
+    UserHabitsManager,
+    local_user_habits_config_path,
 )
 from desktop_actions import (  # noqa: E402
     DESKTOP_TOOL_NAMES,
@@ -1356,6 +1363,7 @@ class VoiceCompanionBridge:
         screen_overlay_backend: Optional[Any] = None,
         gui_vision_caller: Optional[Callable[..., Any]] = None,
         gui_agent_enable_fast_path: bool = True,
+        user_habits_config_path: Optional[Path] = None,
         focus_prefs_path: Optional[Path] = None,
         smart_turn_model_path: Optional[Path] = None,
         skip_smart_turn_warm: bool = False,
@@ -1512,6 +1520,16 @@ class VoiceCompanionBridge:
             get_last_capture_meta=lambda: self.screen_vision.get_last_capture_meta(),
             on_event=self._on_screen_overlay_event,
         )
+        effective_habits_cfg = (
+            Path(user_habits_config_path)
+            if user_habits_config_path is not None
+            else (None if self.fake_mic else local_user_habits_config_path())
+        )
+        self.user_habits = UserHabitsManager(
+            config_path=effective_habits_cfg,
+            auto_detect_installed=not self.fake_mic,
+            on_changed=self._on_user_habits_changed,
+        )
         self.desktop_actions = DesktopActionManager(
             config_path=effective_dc_cfg,
             executor=effective_dc_exec,
@@ -1526,6 +1544,7 @@ class VoiceCompanionBridge:
             ),
             overlay_manager=self.screen_overlay,
             on_act_state_change=self._on_desktop_act_state_change,
+            user_habits=self.user_habits,
         )
         self.gui_agent = GuiAgentManager(
             desktop_actions=self.desktop_actions,
@@ -1538,6 +1557,7 @@ class VoiceCompanionBridge:
             on_state_change=self._on_gui_agent_state_change,
             allow_external=not self.fake_mic,
             enable_fast_path=gui_agent_enable_fast_path,
+            user_habits=self.user_habits,
         )
         self._watch_lock = threading.RLock()
         self._watch_stop_evt = threading.Event()
@@ -1550,6 +1570,20 @@ class VoiceCompanionBridge:
         self._live_muted_until_turn_complete: bool = False
         self._live_cancelled_tool_ids: set[str] = set()
         self._live_dispatch_call_ids: Dict[str, str] = {}
+        self._live_breeze_splitter = LiveBreezeSentenceSplitter(min_sentence_chars=8, comma_min_chars=12)
+        self._live_breeze_piece_queue: Optional["queue.Queue[Optional[str]]"] = None
+        self._live_breeze_abort: Optional[AbortToken] = None
+        self._live_breeze_turn_gen: Optional[int] = None
+        self._live_breeze_turn_has_output_tr: bool = False
+        self._live_breeze_stats: Dict[str, Any] = {
+            "dropped_cloud_pcm_chunks": 0,
+            "sentences_enqueued": 0,
+            "turns_synthesized": 0,
+            "interrupted_flushes": 0,
+            "breeze_offline_errors": 0,
+            "breeze_degraded": False,
+            "last_error": "",
+        }
         self._live_operate_lock = threading.Lock()
         self._active_live_operate: Optional[_ActiveLiveOperateTask] = None
         self._live_client = GeminiLiveClient(
@@ -1561,6 +1595,7 @@ class VoiceCompanionBridge:
             on_audio_pcm_24k=self._on_live_audio_pcm_24k,
             on_input_transcription=self._on_live_input_transcription,
             on_output_transcription=self._on_live_output_transcription,
+            on_model_text=self._on_live_model_text,
             on_interrupted=self._on_live_interrupted,
             on_turn_complete=self._on_live_turn_complete,
             on_tool_call=self._on_live_tool_call,
@@ -1568,6 +1603,7 @@ class VoiceCompanionBridge:
             on_resumption_update=self._on_live_resumption_update,
             on_go_away=self._on_live_go_away,
             on_resumed=self._on_live_resumed,
+            system_prompt_suffix_provider=self.user_habits.build_live_prompt_section,
         )
         self._fg_idle_cond = threading.Condition()
         self._active_fg_turns: int = 0
@@ -2052,8 +2088,10 @@ class VoiceCompanionBridge:
             confirmed_rev = revision if (allow_chat and self.auto_send_on_release) else None
         self._cancel_aborts(reason=f"{source}_new_turn", keep_generation=token)
         self.desktop_actions.reset_turn_click_budget(reason=f"{source}_new_turn")
+        self._maybe_apply_verbal_habit(clean, token)
         self._append_session_log("文本", clean, kind="user", generation=token)
         if self.is_gemini_live_mode():
+            self._abort_live_breeze_stream(reason="new_text_turn", record_interrupt=False)
             with self._live_lock:
                 self._live_input_text = clean
                 self._live_input_logged = True
@@ -2786,8 +2824,175 @@ class VoiceCompanionBridge:
     def is_gemini_live_mode(self) -> bool:
         return self.voice_engine.voice_engine_mode == VOICE_ENGINE_MODE_GEMINI_LIVE
 
+    def is_live_local_breeze_output(self) -> bool:
+        return self.voice_engine.gemini_live.live_voice_output == LIVE_VOICE_OUTPUT_LOCAL_BREEZE
+
+    def _on_user_habits_changed(self, snap: Dict[str, Any]) -> None:
+        if self._shutdown.is_set():
+            return
+        with self.epoch.lock:
+            gen = self.epoch.value
+        self._broadcast_json(
+            {
+                "type": "user_habits_updated",
+                "generation": gen,
+                "user_habits": snap,
+                "mono_ms": self._now_ms(),
+            }
+        )
+
+    def _maybe_apply_verbal_habit(self, text: str, gen: int) -> Optional[Dict[str, Any]]:
+        try:
+            res = self.user_habits.apply_verbal_preference(text)
+        except Exception:
+            return None
+        if isinstance(res, dict) and res.get("matched"):
+            self._record_telemetry(
+                "user_habit_verbal_locked",
+                gen,
+                intent=str(res.get("intent") or ""),
+                app_name=str(res.get("app_name") or ""),
+            )
+            self._append_session_log(
+                "习惯已锁定",
+                str(res.get("message") or ""),
+                kind="route",
+                generation=gen,
+            )
+            return res
+        return None
+
+    def get_user_habits_snapshot(self) -> Dict[str, Any]:
+        return self.user_habits.snapshot()
+
+    def update_user_habits(
+        self,
+        *,
+        action: str = "",
+        intent: Optional[str] = None,
+        app_name: Optional[str] = None,
+        locked: Optional[bool] = None,
+        note: Optional[str] = None,
+        text: Optional[str] = None,
+        intent_defaults: Optional[Dict[str, Any]] = None,
+        app_notes: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        act = str(action or "").strip().lower()
+        if act in ("clear", "clear_all"):
+            return self.user_habits.clear_habits(reset_defaults=False)
+        if act in ("reset", "reset_defaults"):
+            return self.user_habits.clear_habits(reset_defaults=True)
+        if act == "delete_app_note" or (act == "delete_note"):
+            return self.user_habits.delete_app_note(str(app_name or ""))
+        if act == "set_app_note" or (note is not None and app_name is not None and intent is None):
+            return self.user_habits.set_app_note(str(app_name or ""), str(note or ""))
+        if act == "set_intent_default" or (intent is not None and app_name is not None):
+            return self.user_habits.set_intent_default(
+                str(intent or ""),
+                str(app_name or ""),
+                locked=True if locked is None else bool(locked),
+                source="user_locked",
+            )
+        if act == "verbal_preference" or (text is not None and not intent_defaults and not app_notes):
+            res = self.user_habits.apply_verbal_preference(str(text or ""))
+            if res is None:
+                raise ValueError("未识别到有效的默认软件偏好声明（例如：以后听歌都默认用 QQ 音乐）。")
+            return {"ok": True, **res}
+        if intent_defaults is not None or app_notes is not None:
+            return self.user_habits.update_bulk(intent_defaults=intent_defaults, app_notes=app_notes)
+        return {"ok": True, **self.user_habits.snapshot()}
+
+    def _abort_live_breeze_stream(self, *, reason: str = "interrupted", record_interrupt: bool = False) -> int:
+        drained = 0
+        abort_tok: Optional[AbortToken] = None
+        with self._live_lock:
+            self._live_breeze_splitter.reset()
+            pq = self._live_breeze_piece_queue
+            abort_tok = self._live_breeze_abort
+            self._live_breeze_piece_queue = None
+            self._live_breeze_abort = None
+            self._live_breeze_turn_gen = None
+            self._live_breeze_turn_has_output_tr = False
+            if pq is not None:
+                while True:
+                    try:
+                        item = pq.get_nowait()
+                        if item is not None:
+                            drained += 1
+                    except queue.Empty:
+                        break
+                try:
+                    pq.put_nowait(None)
+                except Exception:
+                    pass
+            if record_interrupt and (pq is not None or abort_tok is not None or drained > 0):
+                self._live_breeze_stats["interrupted_flushes"] = int(
+                    self._live_breeze_stats.get("interrupted_flushes", 0)
+                ) + 1
+        if abort_tok is not None:
+            try:
+                abort_tok.cancel(reason=reason)
+            except Exception:
+                pass
+        return drained
+
+    def _enqueue_live_breeze_pieces(self, pieces: List[str]) -> int:
+        if not pieces or self._shutdown.is_set():
+            return 0
+        sanitized: List[str] = []
+        for raw_piece in pieces:
+            sp = sanitize_for_speech(raw_piece)
+            if sp:
+                sanitized.append(sp)
+        if not sanitized:
+            return 0
+        preset = self.presets.get_active()
+        enqueued = 0
+        with self._live_lock:
+            if self._live_muted_until_turn_complete:
+                return 0
+            with self.epoch.lock:
+                cur_gen = self.epoch.value
+            if self._live_breeze_piece_queue is None or self._live_breeze_turn_gen != cur_gen:
+                pq: "queue.Queue[Optional[str]]" = queue.Queue()
+                ab = AbortToken(generation=cur_gen)
+                self._live_breeze_piece_queue = pq
+                self._live_breeze_abort = ab
+                self._live_breeze_turn_gen = cur_gen
+                self._live_speaking_gen = cur_gen
+                self._live_breeze_stats["turns_synthesized"] = int(
+                    self._live_breeze_stats.get("turns_synthesized", 0)
+                ) + 1
+                self._enqueue_speech_stream(
+                    cur_gen,
+                    "live",
+                    pq,
+                    preset,
+                    abort_token=ab,
+                    stream_meta={
+                        "chat_backend": "gemini_live_local_breeze",
+                        "live_local_breeze": True,
+                    },
+                )
+            else:
+                pq = self._live_breeze_piece_queue
+            for sp in sanitized:
+                pq.put(sp)
+                enqueued += 1
+                self._live_breeze_stats["sentences_enqueued"] = int(
+                    self._live_breeze_stats.get("sentences_enqueued", 0)
+                ) + 1
+        return enqueued
+
     def get_gemini_live_snapshot(self) -> Dict[str, Any]:
-        return self.voice_engine.snapshot(self._live_client.snapshot())
+        snap = self.voice_engine.snapshot(self._live_client.snapshot())
+        active_preset = self.presets.get_active()
+        with self._live_lock:
+            breeze_stats = dict(self._live_breeze_stats)
+        snap["active_breeze_voice_id"] = str(active_preset.get("voice_id") or "")
+        snap["active_breeze_preset_name"] = str(active_preset.get("name") or "")
+        snap["live_breeze"] = breeze_stats
+        return snap
 
     def _broadcast_voice_engine_updated(self, *, error: str = "") -> None:
         with self.epoch.lock:
@@ -2811,6 +3016,7 @@ class VoiceCompanionBridge:
         ws_url: Optional[str] = None,
         model: Optional[str] = None,
         voice_name: Optional[str] = None,
+        live_voice_output: Optional[str] = None,
         thinking_level: Optional[str] = None,
         api_key_env: Optional[str] = None,
         api_key: Optional[str] = None,
@@ -2820,12 +3026,14 @@ class VoiceCompanionBridge:
     ) -> Dict[str, Any]:
         was_live = self.is_gemini_live_mode()
         was_connected = self._live_client.is_connected
+        prev_live_output = self.voice_engine.gemini_live.live_voice_output
         reconnected = False
         mode_changed, reconnect_needed = self.voice_engine.update(
             voice_engine_mode=voice_engine_mode,
             ws_url=ws_url,
             model=model,
             voice_name=voice_name,
+            live_voice_output=live_voice_output,
             thinking_level=thinking_level,
             api_key_env=api_key_env,
             api_key=api_key,
@@ -2834,11 +3042,13 @@ class VoiceCompanionBridge:
         )
         self._live_client.update_config(self.voice_engine.gemini_live)
         now_live = self.is_gemini_live_mode()
+        live_output_changed = self.voice_engine.gemini_live.live_voice_output != prev_live_output
 
         if mode_changed:
             if self.continuous_mode:
                 self.set_continuous_mode(False)
             self._close_mic()
+            self._abort_live_breeze_stream(reason="voice_engine_mode_switch", record_interrupt=False)
             with self._live_lock:
                 self._live_input_text = ""
                 self._live_input_logged = False
@@ -2862,6 +3072,7 @@ class VoiceCompanionBridge:
                 source="none",
             )
         elif reconnect_needed and now_live and was_connected:
+            self._abort_live_breeze_stream(reason="voice_engine_reconnect", record_interrupt=False)
             with self._live_lock:
                 self._live_input_text = ""
                 self._live_input_logged = False
@@ -2869,6 +3080,19 @@ class VoiceCompanionBridge:
                 self._live_speaking_gen = None
                 self._live_muted_until_turn_complete = False
             self._live_client.disconnect()
+        elif live_output_changed:
+            # Instant runtime switch between Gemini Native <-> Local Breeze without reconnecting Live WS!
+            self._abort_live_breeze_stream(reason="live_voice_output_switched", record_interrupt=False)
+            with self._live_lock:
+                self._live_breeze_stats["breeze_degraded"] = False
+                self._live_breeze_stats["last_error"] = ""
+                had_speaking = self._live_speaking_gen is not None
+                self._live_speaking_gen = None
+            if had_speaking:
+                with self.epoch.lock:
+                    tok = self.epoch.next()
+                    self._clear_audio_queue_locked()
+                self._cancel_aborts(reason="live_voice_output_switched", keep_generation=tok)
 
         connect_err = ""
         should_connect = now_live and (auto_connect or (reconnect_needed and was_connected))
@@ -2887,6 +3111,7 @@ class VoiceCompanionBridge:
             voice_engine_mode=self.voice_engine.voice_engine_mode,
             model=self.voice_engine.gemini_live.model,
             voice_name=self.voice_engine.gemini_live.voice_name,
+            live_voice_output=self.voice_engine.gemini_live.live_voice_output,
             thinking_level=self.voice_engine.gemini_live.thinking_level,
             connected=self._live_client.is_connected,
             reconnected=reconnected,
@@ -2951,6 +3176,7 @@ class VoiceCompanionBridge:
 
     def _on_live_disconnected(self, reason: str) -> None:
         self._stop_continuous_watch(reason=f"live_disconnected:{reason}")
+        self._abort_live_breeze_stream(reason=f"live_disconnected:{reason}", record_interrupt=False)
         with self._live_lock:
             self._live_speaking_gen = None
         with self.epoch.lock:
@@ -3012,6 +3238,13 @@ class VoiceCompanionBridge:
     def _on_live_audio_pcm_24k(self, pcm_bytes: bytes, sample_rate: int) -> None:
         if not self.is_gemini_live_mode() or self._shutdown.is_set() or not pcm_bytes:
             return
+        if self.is_live_local_breeze_output():
+            # Strictly discard cloud 24kHz PCM when local Breeze TTS output is enabled (0 double-voice overlap!)
+            with self._live_lock:
+                self._live_breeze_stats["dropped_cloud_pcm_chunks"] = int(
+                    self._live_breeze_stats.get("dropped_cloud_pcm_chunks", 0)
+                ) + 1
+            return
         with self._live_lock:
             if self._live_muted_until_turn_complete:
                 return
@@ -3060,30 +3293,67 @@ class VoiceCompanionBridge:
         if snapshot_text:
             self._emit_turn(gen, transcript=snapshot_text, route="gemini_live", reason_code="gemini_live")
         if should_log:
+            self._maybe_apply_verbal_habit(snapshot_text, gen)
             self._append_session_log("语音", snapshot_text, kind="user", generation=gen)
 
     def _on_live_output_transcription(self, text: str, finished: bool) -> None:
         if not self.is_gemini_live_mode() or self._shutdown.is_set():
             return
+        pieces_to_speak: List[str] = []
         with self._live_lock:
             if self._live_muted_until_turn_complete:
                 return
+            self._live_breeze_turn_has_output_tr = True
             pending_user = ""
             if self._live_input_text.strip() and not self._live_input_logged:
                 pending_user = self._live_input_text.strip()
                 self._live_input_logged = True
+            delta = ""
             if text:
                 if self._live_output_text and text.startswith(self._live_output_text):
+                    delta = text[len(self._live_output_text):]
                     self._live_output_text = text
                 else:
+                    delta = text
                     self._live_output_text += text
             snapshot_out = self._live_output_text.strip()
+            if delta and self.is_live_local_breeze_output():
+                pieces_to_speak = self._live_breeze_splitter.feed(delta)
         with self.epoch.lock:
             gen = self.epoch.value
         if pending_user:
+            self._maybe_apply_verbal_habit(pending_user, gen)
             self._append_session_log("语音", pending_user, kind="user", generation=gen)
         if snapshot_out:
             self._emit_turn(gen, result=snapshot_out, route="gemini_live", reason_code="gemini_live")
+        if pieces_to_speak:
+            self._enqueue_live_breeze_pieces(pieces_to_speak)
+
+    def _on_live_model_text(self, text: str) -> None:
+        """Fallback text delta handler when a Live model emits modelTurn.parts[].text without outputTranscription."""
+        if not self.is_gemini_live_mode() or self._shutdown.is_set() or not text:
+            return
+        if not self.is_live_local_breeze_output():
+            return
+        pieces_to_speak: List[str] = []
+        with self._live_lock:
+            if self._live_muted_until_turn_complete or self._live_breeze_turn_has_output_tr:
+                return
+            delta = text
+            if self._live_output_text and text.startswith(self._live_output_text):
+                delta = text[len(self._live_output_text):]
+                self._live_output_text = text
+            else:
+                self._live_output_text += text
+            snapshot_out = self._live_output_text.strip()
+            if delta:
+                pieces_to_speak = self._live_breeze_splitter.feed(delta)
+        with self.epoch.lock:
+            gen = self.epoch.value
+        if snapshot_out:
+            self._emit_turn(gen, result=snapshot_out, route="gemini_live", reason_code="gemini_live")
+        if pieces_to_speak:
+            self._enqueue_live_breeze_pieces(pieces_to_speak)
 
     def _resolve_gui_agent_api_key(self) -> Tuple[str, str]:
         key, src = self.voice_engine.gemini_live.resolve_api_key()
@@ -3704,6 +3974,7 @@ class VoiceCompanionBridge:
         self.desktop_actions.emergency_stop(reason="live_interrupted")
         self.desktop_actions.reset_turn_click_budget(reason="live_interrupted")
         self._notify_fg_gui_idle()
+        drained_breeze = self._abort_live_breeze_stream(reason="live_interrupted", record_interrupt=True)
         with self._live_lock:
             self._live_speaking_gen = None
             self._live_output_text = ""
@@ -3711,12 +3982,21 @@ class VoiceCompanionBridge:
         with self.epoch.lock:
             new_gen = self.epoch.next()
             self._clear_audio_queue_locked()
-        self._record_telemetry("gemini_live_interrupted", new_gen, continuous_mode=self.continuous_mode)
+        self._cancel_aborts(reason="live_interrupted", keep_generation=new_gen)
+        self._record_telemetry(
+            "gemini_live_interrupted",
+            new_gen,
+            continuous_mode=self.continuous_mode,
+            live_voice_output=self.voice_engine.gemini_live.live_voice_output,
+            drained_breeze_sentences=drained_breeze,
+        )
         self._broadcast_json(
             {
                 "type": "live_interrupted",
                 "generation": new_gen,
                 "reason": "server_interrupted",
+                "live_voice_output": self.voice_engine.gemini_live.live_voice_output,
+                "drained_breeze_sentences": drained_breeze,
                 "mono_ms": self._now_ms(),
             }
         )
@@ -3744,24 +4024,45 @@ class VoiceCompanionBridge:
     def _on_live_turn_complete(self) -> None:
         if not self.is_gemini_live_mode() or self._shutdown.is_set():
             return
+        tail_pieces: List[str] = []
+        breeze_pq_to_close: Optional["queue.Queue[Optional[str]]"] = None
+        use_local_breeze = self.is_live_local_breeze_output()
         with self._live_lock:
             pending_user = ""
             if self._live_input_text.strip() and not self._live_input_logged:
                 pending_user = self._live_input_text.strip()
             out_text = self._live_output_text.strip()
             speak_gen = self._live_speaking_gen
+            if use_local_breeze and not self._live_muted_until_turn_complete:
+                tail_pieces = self._live_breeze_splitter.flush()
+            else:
+                self._live_breeze_splitter.reset()
             self._live_input_text = ""
             self._live_input_logged = False
             self._live_output_text = ""
             self._live_speaking_gen = None
             self._live_muted_until_turn_complete = False
+            self._live_breeze_turn_has_output_tr = False
+        if use_local_breeze:
+            if tail_pieces:
+                self._enqueue_live_breeze_pieces(tail_pieces)
+            with self._live_lock:
+                breeze_pq_to_close = self._live_breeze_piece_queue
+                self._live_breeze_piece_queue = None
+                self._live_breeze_turn_gen = None
+            if breeze_pq_to_close is not None:
+                breeze_pq_to_close.put(None)
         with self.epoch.lock:
             gen = self.epoch.value
             cur_state = self.ui_state
         if pending_user:
+            self._maybe_apply_verbal_habit(pending_user, gen)
             self._append_session_log("语音", pending_user, kind="user", generation=gen)
         if out_text:
             self._append_session_log("回复", out_text, kind="assistant", generation=gen)
+        if breeze_pq_to_close is not None:
+            # _speech_loop will emit `stream_end` once Breeze finishes streaming the flushed tail!
+            return
         if speak_gen is not None:
             self._broadcast_json(
                 {
@@ -5433,9 +5734,10 @@ class VoiceCompanionBridge:
             )
             return {
                 "type": "init",
-                "backend_version": 45,
+                "backend_version": 46,
                 "voice_engine_mode": self.voice_engine.voice_engine_mode,
                 "gemini_live": self.get_gemini_live_snapshot(),
+                "user_habits": self.get_user_habits_snapshot(),
                 "audio_purifier": self.get_audio_purifier_snapshot(),
                 "desktop_control": self.get_desktop_control_snapshot(),
                 "gui_agent": self.gui_agent.snapshot(),
@@ -6824,6 +7126,7 @@ class VoiceCompanionBridge:
             self._close_continuous_mic()
         self._close_mic()
         if self.is_gemini_live_mode():
+            self._abort_live_breeze_stream(reason="stop", record_interrupt=True)
             with self._live_lock:
                 if self._live_speaking_gen is not None:
                     self._live_muted_until_turn_complete = True
@@ -6888,6 +7191,7 @@ class VoiceCompanionBridge:
         self._trigger_restore_parasite(token, reason="ptt_start_recording")
 
         if live_mode:
+            self._abort_live_breeze_stream(reason="ptt_start", record_interrupt=False)
             with self._live_lock:
                 self._live_input_text = ""
                 self._live_input_logged = False
@@ -7461,6 +7765,18 @@ class VoiceCompanionBridge:
                                     phase="speaking",
                                     source="tts",
                                 )
+                            elif kind == "live" and stream_meta.get("live_local_breeze"):
+                                with self._live_lock:
+                                    self._live_breeze_stats["breeze_degraded"] = False
+                                    self._live_breeze_stats["last_error"] = ""
+                                self._emit_state(
+                                    token,
+                                    "speaking",
+                                    f"Gemini Live 本地 Breeze 定制音色播报中「{preset['voice_id']}」（按 Esc 或开口随时打断）",
+                                    phase="live_speaking",
+                                    energy_reset=False,
+                                    source="tts",
+                                )
                         seq = self._next_seq()
                         sent_any = True
                         self._record_telemetry("pcm_chunk_sent", token, kind=kind, seq=seq, bytes=len(chunk))
@@ -7501,18 +7817,46 @@ class VoiceCompanionBridge:
             except Exception as exc:
                 if alive():
                     is_voice_err = isinstance(exc, VoiceSelectionError)
+                    err_code = exc.code if is_voice_err else "tts_error"
                     self._record_telemetry("audio_error", token, kind=kind, detail=str(exc), voice_invalid=is_voice_err)
                     self._broadcast_json(
                         {
                             "type": "audio_error",
                             "generation": token,
                             "kind": kind,
-                            "code": exc.code if is_voice_err else "tts_error",
+                            "code": err_code,
                             "detail": str(exc),
                             "mono_ms": self._now_ms(),
                         }
                     )
-                    if kind in ("audition", "result") or is_voice_err:
+                    if kind == "live" and stream_meta.get("live_local_breeze"):
+                        with self._live_lock:
+                            self._live_breeze_stats["breeze_degraded"] = True
+                            self._live_breeze_stats["breeze_offline_errors"] = int(
+                                self._live_breeze_stats.get("breeze_offline_errors", 0)
+                            ) + 1
+                            self._live_breeze_stats["last_error"] = str(exc)[:220]
+                        self._broadcast_json(
+                            {
+                                "type": "live_breeze_degraded",
+                                "generation": token,
+                                "code": err_code,
+                                "error": str(exc),
+                                "can_fallback_native": True,
+                                "voice_id": preset.get("voice_id", ""),
+                                "mono_ms": self._now_ms(),
+                            }
+                        )
+                        self._broadcast_voice_engine_updated()
+                        self._emit_state(
+                            token,
+                            "idle",
+                            f"本地 Breeze 暂不可用，Live 会话仍在线（可一键切回 Gemini 原生音色）：{exc}",
+                            phase="live_duplex" if self.continuous_mode else "idle",
+                            energy_reset=True,
+                            source="none",
+                        )
+                    elif kind in ("audition", "result") or is_voice_err:
                         self._emit_state(
                             token,
                             "error",
@@ -10055,6 +10399,7 @@ class VoiceCompanionBridge:
 
         live_mode = self.is_gemini_live_mode()
         if live_mode:
+            self._abort_live_breeze_stream(reason="ptt_start", record_interrupt=False)
             with self._live_lock:
                 self._live_input_text = ""
                 self._live_input_logged = False

@@ -72,6 +72,7 @@ class CompanionServer:
         screen_overlay_backend: Optional[Any] = None,
         gui_vision_caller: Optional[Callable[..., Any]] = None,
         gui_agent_enable_fast_path: bool = True,
+        user_habits_config_path: Optional[Path] = None,
         focus_prefs_path: Optional[Path] = None,
         smart_turn_model_path: Optional[Path] = None,
         skip_smart_turn_warm: bool = False,
@@ -136,6 +137,7 @@ class CompanionServer:
             screen_overlay_backend=screen_overlay_backend,
             gui_vision_caller=gui_vision_caller,
             gui_agent_enable_fast_path=gui_agent_enable_fast_path,
+            user_habits_config_path=user_habits_config_path,
             focus_prefs_path=focus_prefs_path,
             smart_turn_model_path=smart_turn_model_path,
             skip_smart_turn_warm=skip_smart_turn_warm,
@@ -601,6 +603,7 @@ class CompanionServer:
                 ws_url=body.get("ws_url"),
                 model=body.get("model"),
                 voice_name=body.get("voice_name"),
+                live_voice_output=body.get("live_voice_output"),
                 thinking_level=body.get("thinking_level"),
                 api_key_env=body.get("api_key_env"),
                 api_key=body.get("api_key"),
@@ -623,6 +626,32 @@ class CompanionServer:
     async def _handle_discover_gemini_live_models(self, request: web.Request) -> web.Response:
         res = await asyncio.to_thread(self.bridge.discover_gemini_live_models)
         return web.json_response(res)
+
+    async def _handle_get_user_habits(self, request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, **self.bridge.get_user_habits_snapshot()})
+
+    async def _handle_set_user_habits(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "json object required"}, status=400)
+        try:
+            res = await asyncio.to_thread(
+                self.bridge.update_user_habits,
+                action=str(body.get("action") or ""),
+                intent=body.get("intent"),
+                app_name=body.get("app_name"),
+                locked=body.get("locked"),
+                note=body.get("note"),
+                text=body.get("text"),
+                intent_defaults=body.get("intent_defaults") if isinstance(body.get("intent_defaults"), dict) else None,
+                app_notes=body.get("app_notes") if isinstance(body.get("app_notes"), dict) else None,
+            )
+            return web.json_response({"ok": True, **res})
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
     async def _handle_get_audio_purifier(self, request: web.Request) -> web.Response:
         return web.json_response({"ok": True, **self.bridge.get_audio_purifier_snapshot()})
@@ -1221,6 +1250,7 @@ class CompanionServer:
                             ws_url=cmd.get("ws_url"),
                             model=cmd.get("model"),
                             voice_name=cmd.get("voice_name"),
+                            live_voice_output=cmd.get("live_voice_output"),
                             thinking_level=cmd.get("thinking_level"),
                             api_key_env=cmd.get("api_key_env"),
                             api_key=cmd.get("api_key"),
@@ -1236,6 +1266,23 @@ class CompanionServer:
                     await asyncio.to_thread(self.bridge.connect_gemini_live)
                 elif action == "disconnect_gemini_live":
                     await asyncio.to_thread(self.bridge.disconnect_gemini_live)
+                elif action == "set_user_habits":
+                    try:
+                        await asyncio.to_thread(
+                            self.bridge.update_user_habits,
+                            action=str(cmd.get("sub_action") or cmd.get("action_kind") or ""),
+                            intent=cmd.get("intent"),
+                            app_name=cmd.get("app_name"),
+                            locked=cmd.get("locked"),
+                            note=cmd.get("note"),
+                            text=cmd.get("text"),
+                            intent_defaults=cmd.get("intent_defaults") if isinstance(cmd.get("intent_defaults"), dict) else None,
+                            app_notes=cmd.get("app_notes") if isinstance(cmd.get("app_notes"), dict) else None,
+                        )
+                    except ValueError as exc:
+                        await ws.send_str(
+                            json.dumps({"type": "user_habits_error", "error": str(exc)}, ensure_ascii=False)
+                        )
                 elif action == "set_audio_purifier":
                     try:
                         await asyncio.to_thread(
@@ -1688,6 +1735,8 @@ class CompanionServer:
         app.router.add_post("/api/gemini_live/connect", self._handle_connect_gemini_live)
         app.router.add_post("/api/gemini_live/disconnect", self._handle_disconnect_gemini_live)
         app.router.add_get("/api/gemini_live/models", self._handle_discover_gemini_live_models)
+        app.router.add_get("/api/user_habits", self._handle_get_user_habits)
+        app.router.add_post("/api/user_habits", self._handle_set_user_habits)
         app.router.add_get("/api/audio_purifier", self._handle_get_audio_purifier)
         app.router.add_post("/api/audio_purifier", self._handle_set_audio_purifier)
         app.router.add_post("/api/audio_purifier/enroll", self._handle_enroll_audio_purifier)
