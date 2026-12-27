@@ -57,7 +57,7 @@ from screen_frames import (
 )
 
 
-DESKTOP_CONTROL_VERSION = 44
+DESKTOP_CONTROL_VERSION = 45
 CONFIRMATION_TOKEN_TTL_S = 30.0
 WINDOW_SELECTION_TOKEN_TTL_S = 30.0
 APP_INDEX_DEFAULT_TTL_S = 600.0
@@ -290,7 +290,50 @@ SAFE_HOTKEY_SPECS: Dict[str, Tuple[Tuple[int, ...], str, bool]] = {
     "right": ((0x27,), "navigation", True),
     "pageup": ((0x21,), "navigation", True),
     "pagedown": ((0x22,), "navigation", True),
+    "home": ((0x24,), "navigation", True),
+    "end": ((0x23,), "navigation", True),
+    "ctrl+home": ((0x11, 0x24), "navigation", True),
+    "ctrl+end": ((0x11, 0x23), "navigation", True),
+    # Safe browser navigation / zoom shortcuts (v45 instant command layer)
+    "ctrl+tab": ((0x11, 0x09), "browser", False),
+    "ctrl+shift+tab": ((0x11, 0x10, 0x09), "browser", False),
+    "ctrl+t": ((0x11, 0x54), "browser", False),
+    "ctrl+r": ((0x11, 0x52), "browser", False),
+    "alt+left": ((0x12, 0x25), "browser", True),
+    "alt+right": ((0x12, 0x27), "browser", True),
+    "ctrl+=": ((0x11, 0xBB), "browser", False),
+    "ctrl+-": ((0x11, 0xBD), "browser", False),
+    "ctrl+0": ((0x11, 0x30), "browser", False),
 }
+
+# Known foreground browser processes allowed for zero-model browser instant hotkeys (v45)
+KNOWN_BROWSER_PROCESSES = frozenset(
+    {
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "arc.exe",
+        "opera.exe",
+        "chrome",
+        "msedge",
+        "firefox",
+        "brave",
+        "arc",
+        "opera",
+    }
+)
+
+
+def is_known_browser_window(win: Optional[Dict[str, Any]]) -> bool:
+    """Return True strictly when `win` belongs to a known desktop web browser process."""
+    if not isinstance(win, dict):
+        return False
+    proc = str(win.get("process_name") or "").strip().lower()
+    if not proc:
+        return False
+    base = proc.rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+    return base in KNOWN_BROWSER_PROCESSES
 
 SAFE_HOTKEY_NAMES: Tuple[str, ...] = tuple(SAFE_HOTKEY_SPECS.keys())
 
@@ -359,6 +402,12 @@ _HOTKEY_TOKEN_ALIASES: Dict[str, str] = {
     "arrow_left": "left",
     "arrow_right": "right",
     "back": "backspace",
+    "plus": "=",
+    "equal": "=",
+    "equals": "=",
+    "minus": "-",
+    "dash": "-",
+    "hyphen": "-",
 }
 
 _MODIFIER_ORDER: Tuple[str, ...] = ("ctrl", "alt", "shift", "win")
@@ -2041,7 +2090,8 @@ def normalize_and_validate_hotkey(keys: Any) -> Dict[str, Any]:
             "error_code": "empty_hotkey",
             "error": "快捷键参数 keys 不能为空。",
         }
-    parts = [p.strip().lower() for p in re.split(r"[\+\s]+", raw) if p.strip()]
+    norm_raw = re.sub(r"\+\s*\+\s*$", "+=", raw)
+    parts = [p.strip().lower() for p in re.split(r"[\+\s]+", norm_raw) if p.strip()]
     if not parts:
         return {
             "ok": False,
@@ -5774,6 +5824,63 @@ class DesktopActionManager:
             return res
 
         return self._run_guarded("desktop_open_url", "low", _exec)
+
+    def get_foreground_business_window(self) -> Optional[Dict[str, Any]]:
+        """Inspect the LIVE foreground business window (never stale capture meta, skipping self/tool widgets)."""
+        fg_fn = getattr(self._executor, "get_foreground_window", None)
+        if callable(fg_fn):
+            try:
+                fg = fg_fn(self_pid=self._self_pid)
+            except TypeError:
+                try:
+                    fg = fg_fn()
+                except Exception:
+                    fg = None
+            except Exception:
+                fg = None
+            if (
+                isinstance(fg, dict)
+                and not is_self_parasite_window(fg, self_pid=self._self_pid)
+                and not is_protected_shell_window(fg)
+                and not is_tool_or_widget_window(fg)
+            ):
+                return dict(fg)
+        top_fn = getattr(self._executor, "get_top_business_window", None)
+        if callable(top_fn):
+            try:
+                tw = top_fn(self_pid=self._self_pid)
+            except TypeError:
+                try:
+                    tw = top_fn()
+                except Exception:
+                    tw = None
+            except Exception:
+                tw = None
+            if (
+                isinstance(tw, dict)
+                and not is_self_parasite_window(tw, self_pid=self._self_pid)
+                and not is_protected_shell_window(tw)
+                and not is_tool_or_widget_window(tw)
+            ):
+                return dict(tw)
+        try:
+            wins = self._executor.list_windows("") or []
+        except Exception:
+            wins = []
+        picked = select_target_business_window(wins, self_pid=self._self_pid)
+        if isinstance(picked, dict):
+            return dict(picked)
+        for w in wins:
+            if not isinstance(w, dict) or w.get("minimized") is True or w.get("visible") is False:
+                continue
+            if (
+                is_self_parasite_window(w, self_pid=self._self_pid)
+                or is_protected_shell_window(w)
+                or is_tool_or_widget_window(w)
+            ):
+                continue
+            return dict(w)
+        return None
 
     def _resolve_active_window_for_type_text(self) -> Optional[Dict[str, Any]]:
         """Best-effort inspection of the current foreground business window for smart press_enter classification."""

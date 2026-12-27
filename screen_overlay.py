@@ -43,7 +43,7 @@ from screen_frames import (
 )
 
 
-SCREEN_OVERLAY_VERSION = 44
+SCREEN_OVERLAY_VERSION = 45
 SCREEN_OVERLAY_TOOL_NAME = "desktop_annotate"
 SCREEN_OVERLAY_TOOL_NAMES: Tuple[str, ...] = (SCREEN_OVERLAY_TOOL_NAME,)
 

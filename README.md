@@ -57,6 +57,16 @@
 
 ## 核心亮点
 
+- **v45 极速流式「一行一指令」边吐边执行 + 20ms 零模型即时指令层（`backend_version=45`）**：
+  - **SSE 流式「一行一指令」边吐边执行（Streaming Line-Command Grammar，`gui_agent.py`）**：
+    - 新增极简流式指令文法解析器（`parse_line_command`，大小写不敏感、引号感知），支持 `click` / `double` / `right`、`type text [enter] [clear]`、`press KEY[+KEY]`、`scroll DY [X Y]`、`drag X1 Y1 X2 Y2`、`open` / `focus` / `url` / `search`、`window minimize|maximize|restore|shrink|enlarge|snap_left|snap_right|center|show_desktop [target]`、`annotate box|arrow|label ...` / `clear_annotate`、`wait MS`、`confirm summary`、`done summary`、`failed reason`；
+    - `openai_compat`（`stream=True`）与 `gemini_native`（`:streamGenerateContent?alt=sse`）均升级为实时流式读取：每收到完整换行符 `\n` 瞬间立刻解析并实时派发给 `desktop_actions.desktop_act`（完整经过安全护栏、人类接管检测、虚拟 AI 光标滑行、Pointer Lease、单坐标系 `explicit_bbox` 绑定与点击前像素校验），不等整段回复生成完；
+    - 遇到 `done` / `failed` / `confirm` 或人类接管 `paused_by_user` / 急停 / `stale_target` 时立即关闭底层流连接，零浪费后续 Token；若模型或测试桩仍输出 JSON，无缝自动回退现有 `parse_vision_plan_json` 逻辑（100% 向后兼容）；
+    - 在 `gui_agent.last_event`、`stats` 与 `/api/status` 中新增 `first_action_ms`（从发起视觉请求到首条动作开始执行的毫秒数）与 `stream_lines_executed` 计数。
+  - **20ms 零模型即时指令层（Instant Commands，`gui_agent._match_fast_path` + `desktop_actions.py`）**：
+    - **浏览器安全上下文感知**：实时检测当前前台业务窗进程（`chrome.exe` / `msedge.exe` / `firefox.exe` / `brave.exe` / `arc.exe` / `opera.exe`），仅在浏览器前台时本地直发安全浏览器快捷键（下一个/上一个标签页 `ctrl+tab`/`ctrl+shift+tab`、新建标签页 `ctrl+t`、刷新 `ctrl+r`、后退/前进 `alt+left`/`alt+right`、网页放大/缩小/恢复缩放 `ctrl+=`/`ctrl+-`/`ctrl+0`、页面查找 `ctrl+f`），非浏览器窗口安全回退视觉模型绝不乱按；
+    - **滚屏与 15 秒记忆微调**：零模型直达「往下滑 / 向下滚 / 向上滑 / 往上滚 / 滚到底 / 回到顶部」，并记住最近 15 秒内的上次滚动方向与幅度，支持「再来一点 / 再滚一点」（半幅微调）与「继续滑 / 继续滚」（同向续滚）；
+    - **安全白名单裸域名/URL 直开**：自动识别 `打开 github.com` / `打开 bilibili.com` / `打开 https://...`，经 `http`/`https` 安全协议白名单校验自动补全 `https://` 用默认浏览器毫秒级直开，显式拦截 `javascript:` / `file:` / `data:` 等危险协议；全部即时指令与既有窗口/媒体/应用快手路径统一受 `_run_lock` 与 `abort_epoch` 保护。
 - **v44 Skydive 完整手感升级：Act-First 行动优先、前台浏览器边界、`operate_desktop` 非阻塞边说边做与独立透明穿透虚拟 AI 光标（`backend_version=44`）**：
   - **Act-First 行动优先与前后台清晰边界（`gemini_live_client.py` + `gui_agent.py`）**：
     - 重塑 Gemini Live 系统提示词与 5 项工具声明，明确桌面副驾（Act-First Copilot）身份铁律：凡涉及实时信息查询与页面浏览（查天气、搜附近好吃的餐厅/点评、看开源大模型排行榜、查新闻/股价/攻略、打开网页、搜歌播歌、操作任意桌面软件、屏幕画框指路），**严禁凭训练记忆瞎答、严禁口头教用户自己去搜或去点、严禁误派给后台 `dispatch_to_orca`**，一律立刻调用前台 `operate_desktop` 打开浏览器/软件把关键结果页点开展示在用户眼前并汇报亲眼看到的真实结论；
@@ -296,10 +306,10 @@ orca-voice-companion-ui/
 ├── dual_brain.py                 # Tier 2 快脑主备自动故障转移与 SharedContextLedger
 ├── chat_backends.py              # Gemini Native / OpenAI Compat / Ollama 流式客户端 + Keep-Alive
 ├── gemini_live_client.py         # v44 Gemini Live (BidiGenerateContent) 全双工 WebSocket 客户端、Act-First 桌面副驾提示词与 5 项清晰边界工具
-├── gui_agent.py                  # v44 独立通用视觉 GUI 操控引擎（NON_BLOCKING 边说边做 · web_search/open_url 浏览器优先起手 · Gemini / OpenAI·CPA 双协议）
+├── gui_agent.py                  # v45 独立通用视觉 GUI 操控引擎（SSE 流式一行一指令边吐边执行 · 20ms 零模型即时指令层 · first_action_ms 遥测 · Gemini / OpenAI·CPA 双协议）
 ├── screen_frames.py              # v43 屏幕视觉内存截帧（0–1000 坐标网格标尺、高 DPI 物理 bbox、无污染内存 PIL 原图缓存、compare_patch_at 与稳定等待）
-├── screen_overlay.py             # v44 透明点击穿透 Win32 屏幕标注 + 独立 60fps 虚拟 AI 光标滑行与点击涟漪（animate_cursor_to + hide_cursor + flash_click_marker）
-├── desktop_actions.py            # v44 桌面快手底层执行器（虚拟 AI 光标滑行接入 + Pointer Lease 不抢鼠标 + parasite 自动避让 + open_url / web_search / desktop_act 批量连招）
+├── screen_overlay.py             # v45 透明点击穿透 Win32 屏幕标注 + 独立 60fps 虚拟 AI 光标滑行与点击涟漪（animate_cursor_to + hide_cursor + flash_click_marker）
+├── desktop_actions.py            # v45 桌面快手底层执行器（安全浏览器快捷键白名单 + 实时前台业务窗感知 + 虚拟 AI 光标 + Pointer Lease + parasite 自动避让 + desktop_act）
 ├── orca_targets.py               # Orca Bot / Session 只读发现与切窗聚焦计划
 ├── agent_command_policy.py       # 高危命令拦截、交付物识别与口语化清洗提炼
 ├── progress_observer.py          # 后台任务里程碑进度观察器
@@ -317,7 +327,7 @@ orca-voice-companion-ui/
 ├── web/                          # 前端静态资源（index.html / styles.css / app.js / sphere.js / audio-player.js / window-shell.js / assets/）
 ├── scripts/
 │   └── download_models.py        # 本地 CPU 语音模型一键下载脚本（支持 --hf-mirror）
-├── tests/                        # 33 套隔离自动化回归测试（0 WinMM / 0 真实外发 / 0 真实截屏与桌面操控 / 0 控制台报错）
+├── tests/                        # 34 套隔离自动化回归测试（0 WinMM / 0 真实外发 / 0 真实截屏与桌面操控 / 0 控制台报错）
 ├── docs/images/                  # 脱敏界面预览图
 ├── presets.example.json          # 脱敏通用音色预设模板
 ├── requirements.txt              # Python 运行依赖

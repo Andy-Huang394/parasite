@@ -5433,7 +5433,7 @@ class VoiceCompanionBridge:
             )
             return {
                 "type": "init",
-                "backend_version": 44,
+                "backend_version": 45,
                 "voice_engine_mode": self.voice_engine.voice_engine_mode,
                 "gemini_live": self.get_gemini_live_snapshot(),
                 "audio_purifier": self.get_audio_purifier_snapshot(),

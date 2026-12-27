@@ -25,13 +25,14 @@ import base64
 from collections import deque
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import re
 import socket
 import threading
 import time
-from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 import uuid
 
@@ -50,13 +51,15 @@ from desktop_actions import (
     DESKTOP_CONTROL_VERSION,
     DesktopActionManager,
     clean_app_or_window_query,
+    is_known_browser_window,
     local_desktop_control_config_path,
 )
 from screen_frames import ScreenVisionManager, normalize_scope
 
 
-GUI_AGENT_VERSION = 44
+GUI_AGENT_VERSION = 45
 OPERATE_DESKTOP_TOOL_NAME = "operate_desktop"
+SCROLL_MEMORY_TTL_S = 15.0
 
 GUI_PROVIDER_GEMINI = "gemini_native"
 GUI_PROVIDER_OPENAI = "openai_compat"
@@ -186,6 +189,505 @@ GUI_AGENT_VISION_SYSTEM_PROMPT = (
     "9. 窗口缩放与多窗口消歧：调用 `window_action` 执行 `shrink`/`enlarge`/`resize` 后若返回 `resized=false`（`not_resizable_or_min_size_reached`），"
     "必须直接返回 `status=\"done\"` 并在 `message` 中如实告知用户该窗口为固定大小或已触及最小尺寸限制，不要反复重试。"
 )
+
+GUI_AGENT_STREAM_SYSTEM_PROMPT = (
+    "你是一个独立、通用的 Windows 桌面视觉 GUI 操控引擎（流式一行一指令极速模式，不绑定任何特定软件）。\n"
+    "每一轮你会收到：用户目标（goal）、可选应用提示（app_hint）、当前截图（四边已标注 0-1000 红色坐标网格标尺）、"
+    "当前窗口信息以及前几轮执行历史 evidence。\n"
+    "【极速流式输出规范（严格一行一条指令，不要输出 Markdown 代码块，也不要多余废话；每吐完一行换行后系统会立刻实时执行！）】\n"
+    "- click X Y [reason]            （0-1000 坐标左键点击，如 click 320 45 点击搜索框）\n"
+    "- double X Y [reason]           （0-1000 坐标双击，列表播放/打开优先用双击）\n"
+    "- right X Y [reason]            （0-1000 坐标右键）\n"
+    "- type \"文本\" [enter] [clear]   （输入文字，可选 trailing enter/clear 标志）\n"
+    "- press KEY[+KEY]               （安全快捷键，如 press ctrl+f / press media_next / press enter）\n"
+    "- scroll DY [X Y]               （滚轮滚动，负值向下如 scroll -480 500 500）\n"
+    "- drag X1 Y1 X2 Y2              （拖拽）\n"
+    "- open app_name                 （打开软件，如 open QQ音乐）\n"
+    "- focus query                   （切换聚焦窗口）\n"
+    "- url https://...               （默认浏览器直接打开 http/https 网址）\n"
+    "- search query                  （默认浏览器直接搜索实时信息）\n"
+    "- window minimize|maximize|restore|shrink|enlarge|snap_left|snap_right|center|show_desktop [target]\n"
+    "- annotate box X1 Y1 X2 Y2 \"说明\" [color] / annotate arrow X1 Y1 [X2 Y2] \"说明\" [color] / annotate label X1 Y1 \"说明\" [color] / clear_annotate\n"
+    "- wait MS                       （等待毫秒，如 wait 1200）\n"
+    "- confirm 待确认的高风险动作说明  （涉及付款/转账/下单/删除/卸载/清空数据/对外发送/关闭窗口时必须输出此行中断并等用户确认）\n"
+    "- done 给用户的简短中文结论       （视觉确认目标已真正达成后输出，严禁谎称完成或编造页面未出现的信息）\n"
+    "- failed 无法完成的原因\n\n"
+    "【执行准则】\n"
+    "1. 严格对照四边 0-1000 红色标尺读出精确到十位数的目标中心坐标；\n"
+    "2. 查实时信息且当前不在目标网页时，首轮优先输出 `search 关键词` 或 `url https://...` + `wait 1200`；\n"
+    "3. 搜索框操作优先连发两行：`click X Y 点击搜索框` 后紧跟 `type \"关键词\" enter clear`；\n"
+    "4. 动作发完后留待下一轮观察新截图验收，确认真的生效后再输出 `done 真实结论`；\n"
+    "5. 若某次窗口缩放返回 `resized=false`，直接输出 `done` 如实告知用户，不要反复重试。"
+)
+
+_LINE_CMD_ENGINES = frozenset({"google", "bing", "baidu", "github", "bilibili", "youtube", "zhihu", "douyin"})
+_LINE_CMD_WINDOW_OPS = frozenset(
+    {
+        "minimize",
+        "maximize",
+        "restore",
+        "shrink",
+        "enlarge",
+        "snap_left",
+        "snap_right",
+        "center",
+        "show_desktop",
+        "resize",
+    }
+)
+_LINE_CMD_COLOR_NAMES = frozenset(
+    {
+        "cyan", "teal", "red", "rose", "orange", "amber", "yellow", "green", "emerald",
+        "blue", "sky", "purple", "violet", "pink", "white",
+        "红", "红色", "黄", "黄色", "橙", "橙色", "绿", "绿色", "蓝", "蓝色", "青", "青色", "紫", "紫色", "白", "白色",
+    }
+)
+_HEX_COLOR_TOKEN_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_KNOWN_LINE_VERBS = frozenset(
+    {
+        "click", "double", "double_click", "dblclick", "right", "right_click",
+        "type", "type_text", "press", "hotkey", "key", "scroll", "drag",
+        "open", "open_app", "focus", "focus_window", "close", "close_window",
+        "url", "open_url", "search", "web_search", "window", "window_action",
+        "annotate", "clear_annotate", "wait", "confirm", "need_confirm",
+        "done", "failed", "fail", "thought", "think",
+    }
+)
+
+
+def _tokenize_line_command(text: str) -> List[Tuple[str, bool]]:
+    """Quote-aware tokenizer preserving backslashes and tracking whether each token was quoted."""
+    tokens: List[Tuple[str, bool]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        ch = text[i]
+        if ch in ('"', "'"):
+            quote_ch = ch
+            i += 1
+            buf: List[str] = []
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n and text[i + 1] in (quote_ch, "\\", "n", "t"):
+                    nxt = text[i + 1]
+                    if nxt == "n":
+                        buf.append("\n")
+                    elif nxt == "t":
+                        buf.append("\t")
+                    else:
+                        buf.append(nxt)
+                    i += 2
+                    continue
+                if c == quote_ch:
+                    i += 1
+                    break
+                buf.append(c)
+                i += 1
+            tokens.append(("".join(buf), True))
+        else:
+            start = i
+            while i < n and not text[i].isspace():
+                i += 1
+            tokens.append((text[start:i], False))
+    return tokens
+
+
+def _parse_norm_coord_token(tok: str) -> Optional[float]:
+    clean = str(tok or "").strip().rstrip(",，")
+    if not clean:
+        return None
+    try:
+        val = float(clean)
+    except ValueError:
+        return None
+    if not math.isfinite(val) or val < 0.0 or val > 1000.0:
+        return None
+    return val
+
+
+def _is_color_token(tok: str) -> bool:
+    low = str(tok or "").strip().lower()
+    return low in _LINE_CMD_COLOR_NAMES or bool(_HEX_COLOR_TOKEN_RE.fullmatch(low))
+
+
+def parse_line_command(line: str) -> Optional[Dict[str, Any]]:
+    """Parse a single streaming line-command (v45) into a structured step or control directive.
+
+    Returns:
+      - `{"kind": "step", "step": {...}, "raw": ...}` for executable desktop_actions steps
+      - `{"kind": "done", "message": ...}`
+      - `{"kind": "failed", "message": ...}`
+      - `{"kind": "confirm", "summary": ...}`
+      - `{"kind": "thought", "thought": ...}`
+      - `None` for blank lines, comments, markdown fences, or unrecognized non-command lines.
+    """
+    raw = str(line or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("#") or raw.startswith("//") or raw.startswith("```"):
+        return None
+    if raw[0] in ("{", "}", "[", "]"):
+        return None
+
+    # Allow optional bullet prefix ("- click 100 200" or "* click 100 200") when followed by a known verb
+    if len(raw) > 2 and raw[0] in ("-", "*", "•") and raw[1].isspace():
+        candidate = raw[2:].strip()
+        first_word = candidate.split(None, 1)[0].lower() if candidate else ""
+        if first_word in _KNOWN_LINE_VERBS:
+            raw = candidate
+
+    tokens = _tokenize_line_command(raw)
+    if not tokens:
+        return None
+    verb = tokens[0][0].lower()
+    args = tokens[1:]
+
+    def _join(seq: Sequence[Tuple[str, bool]]) -> str:
+        return " ".join(t[0] for t in seq).strip()
+
+    if verb in ("thought", "think"):
+        txt = _join(args)
+        return {"kind": "thought", "thought": txt, "raw": raw} if txt else None
+
+    if verb == "done":
+        return {"kind": "done", "message": _join(args) or "已完成桌面操作并视觉验证生效。", "raw": raw}
+
+    if verb in ("failed", "fail"):
+        return {"kind": "failed", "message": _join(args) or "视觉引擎判断无法完成该操作。", "raw": raw}
+
+    if verb in ("confirm", "need_confirm"):
+        return {"kind": "confirm", "summary": _join(args) or "高风险操作需要用户口头确认", "raw": raw}
+
+    if verb in ("click", "double", "double_click", "dblclick", "right", "right_click"):
+        if len(args) < 2:
+            return None
+        x_val = _parse_norm_coord_token(args[0][0])
+        y_val = _parse_norm_coord_token(args[1][0])
+        if x_val is None or y_val is None:
+            return None
+        action = "click" if verb == "click" else ("double_click" if verb in ("double", "double_click", "dblclick") else "right_click")
+        reason = _join(args[2:])
+        return {
+            "kind": "step",
+            "step": {
+                "action": action,
+                "x_norm": x_val,
+                "y_norm": y_val,
+                "scope": "window",
+                "reason": reason,
+            },
+            "raw": raw,
+        }
+
+    if verb in ("type", "type_text"):
+        if not args:
+            return None
+        press_enter = False
+        clear_first = False
+        end_idx = len(args)
+        while end_idx > 1:
+            tok_val, was_q = args[end_idx - 1]
+            low_t = tok_val.lower()
+            if not was_q and low_t in ("enter", "press_enter"):
+                press_enter = True
+                end_idx -= 1
+            elif not was_q and low_t in ("clear", "clear_first"):
+                clear_first = True
+                end_idx -= 1
+            else:
+                break
+        text_val = _join(args[:end_idx])
+        if not text_val:
+            return None
+        return {
+            "kind": "step",
+            "step": {
+                "action": "type_text",
+                "text": text_val,
+                "press_enter": press_enter,
+                "clear_first": clear_first,
+            },
+            "raw": raw,
+        }
+
+    if verb in ("press", "hotkey", "key"):
+        keys_val = _join(args)
+        if not keys_val:
+            return None
+        return {
+            "kind": "step",
+            "step": {"action": "hotkey", "keys": keys_val},
+            "raw": raw,
+        }
+
+    if verb == "scroll":
+        if not args:
+            return None
+        first_tok = args[0][0].strip().rstrip(",，").lower()
+        rest_idx = 1
+        if first_tok in ("down", "up"):
+            sign = -1.0 if first_tok == "down" else 1.0
+            dy_val = sign * 360.0
+            if len(args) >= 2:
+                try:
+                    amt = float(args[1][0].rstrip(",，"))
+                    if math.isfinite(amt) and amt != 0:
+                        dy_val = sign * abs(amt)
+                        rest_idx = 2
+                except ValueError:
+                    pass
+        else:
+            try:
+                dy_val = float(first_tok)
+            except ValueError:
+                return None
+            if not math.isfinite(dy_val):
+                return None
+        step: Dict[str, Any] = {"action": "scroll", "delta": dy_val, "scope": "window"}
+        if len(args) >= rest_idx + 2:
+            x_val = _parse_norm_coord_token(args[rest_idx][0])
+            y_val = _parse_norm_coord_token(args[rest_idx + 1][0])
+            if x_val is not None and y_val is not None:
+                step["x_norm"] = x_val
+                step["y_norm"] = y_val
+        return {"kind": "step", "step": step, "raw": raw}
+
+    if verb == "drag":
+        if len(args) < 4:
+            return None
+        coords = [_parse_norm_coord_token(args[i][0]) for i in range(4)]
+        if any(c is None for c in coords):
+            return None
+        return {
+            "kind": "step",
+            "step": {
+                "action": "drag",
+                "x1_norm": coords[0],
+                "y1_norm": coords[1],
+                "x2_norm": coords[2],
+                "y2_norm": coords[3],
+                "scope": "window",
+            },
+            "raw": raw,
+        }
+
+    if verb in ("open", "open_app"):
+        app_name = _join(args)
+        if not app_name:
+            return None
+        return {
+            "kind": "step",
+            "step": {"action": "open_app", "app_name": app_name},
+            "raw": raw,
+        }
+
+    if verb in ("focus", "focus_window"):
+        q_val = _join(args)
+        if not q_val:
+            return None
+        return {
+            "kind": "step",
+            "step": {"action": "focus_window", "query": q_val},
+            "raw": raw,
+        }
+
+    if verb in ("close", "close_window"):
+        q_val = _join(args)
+        if not q_val:
+            return None
+        return {
+            "kind": "step",
+            "step": {"action": "close_window", "query": q_val},
+            "raw": raw,
+        }
+
+    if verb in ("url", "open_url"):
+        if not args:
+            return None
+        raw_u = args[0][0].strip()
+        if not raw_u:
+            return None
+        return {
+            "kind": "step",
+            "step": {"action": "open_url", "url": raw_u},
+            "raw": raw,
+        }
+
+    if verb in ("search", "web_search"):
+        if not args:
+            return None
+        engine = "google"
+        q_tokens = list(args)
+        if len(q_tokens) >= 2 and not q_tokens[0][1] and q_tokens[0][0].lower().startswith("engine="):
+            cand_eng = q_tokens[0][0].split("=", 1)[1].strip().lower()
+            if cand_eng in _LINE_CMD_ENGINES:
+                engine = cand_eng
+                q_tokens = q_tokens[1:]
+        elif len(q_tokens) >= 2 and not q_tokens[-1][1] and q_tokens[-1][0].lower().startswith("engine="):
+            cand_eng = q_tokens[-1][0].split("=", 1)[1].strip().lower()
+            if cand_eng in _LINE_CMD_ENGINES:
+                engine = cand_eng
+                q_tokens = q_tokens[:-1]
+        elif len(q_tokens) == 2 and q_tokens[0][1] and not q_tokens[1][1] and q_tokens[1][0].lower() in _LINE_CMD_ENGINES:
+            engine = q_tokens[1][0].lower()
+            q_tokens = q_tokens[:1]
+        q_val = _join(q_tokens)
+        if not q_val:
+            return None
+        return {
+            "kind": "step",
+            "step": {"action": "web_search", "query": q_val, "engine": engine},
+            "raw": raw,
+        }
+
+    if verb in ("window", "window_action"):
+        if not args:
+            return None
+        op = args[0][0].strip().lower()
+        if op not in _LINE_CMD_WINDOW_OPS:
+            return None
+        target = _join(args[1:])
+        return {
+            "kind": "step",
+            "step": {"action": "window_action", "window_action": op, "query": target},
+            "raw": raw,
+        }
+
+    if verb == "clear_annotate":
+        return {
+            "kind": "step",
+            "step": {"action": "annotate", "annotate_action": "clear"},
+            "raw": raw,
+        }
+
+    if verb == "annotate":
+        if not args:
+            return None
+        sub = args[0][0].strip().lower()
+        if sub == "clear":
+            return {
+                "kind": "step",
+                "step": {"action": "annotate", "annotate_action": "clear"},
+                "raw": raw,
+            }
+        if sub in ("box", "draw_box"):
+            if len(args) < 5:
+                return None
+            coords = [_parse_norm_coord_token(args[i][0]) for i in range(1, 5)]
+            if any(c is None for c in coords):
+                return None
+            rem = list(args[5:])
+            color = "cyan"
+            if rem and not rem[-1][1] and _is_color_token(rem[-1][0]):
+                color = rem[-1][0].strip().lower()
+                rem = rem[:-1]
+            return {
+                "kind": "step",
+                "step": {
+                    "action": "annotate",
+                    "annotate_action": "draw_box",
+                    "x1": coords[0],
+                    "y1": coords[1],
+                    "x2": coords[2],
+                    "y2": coords[3],
+                    "text": _join(rem),
+                    "color": color,
+                    "scope": "window",
+                },
+                "raw": raw,
+            }
+        if sub in ("arrow", "draw_arrow"):
+            if len(args) < 3:
+                return None
+            x1 = _parse_norm_coord_token(args[1][0])
+            y1 = _parse_norm_coord_token(args[2][0])
+            if x1 is None or y1 is None:
+                return None
+            x2: Optional[float] = None
+            y2: Optional[float] = None
+            rem_start = 3
+            if len(args) >= 5:
+                cx2 = _parse_norm_coord_token(args[3][0])
+                cy2 = _parse_norm_coord_token(args[4][0])
+                if cx2 is not None and cy2 is not None:
+                    x2, y2 = cx2, cy2
+                    rem_start = 5
+            rem = list(args[rem_start:])
+            color = "cyan"
+            if rem and not rem[-1][1] and _is_color_token(rem[-1][0]):
+                color = rem[-1][0].strip().lower()
+                rem = rem[:-1]
+            step_a: Dict[str, Any] = {
+                "action": "annotate",
+                "annotate_action": "draw_arrow",
+                "x1": x1,
+                "y1": y1,
+                "text": _join(rem),
+                "color": color,
+                "scope": "window",
+            }
+            if x2 is not None and y2 is not None:
+                step_a["x2"] = x2
+                step_a["y2"] = y2
+            return {"kind": "step", "step": step_a, "raw": raw}
+        if sub == "label":
+            if len(args) < 4:
+                return None
+            x1 = _parse_norm_coord_token(args[1][0])
+            y1 = _parse_norm_coord_token(args[2][0])
+            if x1 is None or y1 is None:
+                return None
+            rem = list(args[3:])
+            color = "cyan"
+            if len(rem) >= 2 and not rem[-1][1] and _is_color_token(rem[-1][0]):
+                color = rem[-1][0].strip().lower()
+                rem = rem[:-1]
+            label_text = _join(rem)
+            if not label_text:
+                return None
+            return {
+                "kind": "step",
+                "step": {
+                    "action": "annotate",
+                    "annotate_action": "label",
+                    "x1": x1,
+                    "y1": y1,
+                    "text": label_text,
+                    "color": color,
+                    "scope": "window",
+                },
+                "raw": raw,
+            }
+        return None
+
+    if verb == "wait":
+        if not args:
+            return None
+        tok = args[0][0].strip().lower()
+        mult = 1.0
+        if tok.endswith("ms"):
+            tok = tok[:-2]
+        elif tok.endswith("s"):
+            tok = tok[:-1]
+            mult = 1000.0
+        try:
+            ms_val = float(tok) * mult
+        except ValueError:
+            return None
+        if not math.isfinite(ms_val):
+            return None
+        ms_int = max(0, min(3000, int(round(ms_val))))
+        return {
+            "kind": "step",
+            "step": {"action": "wait", "ms": ms_int},
+            "raw": raw,
+        }
+
+    return None
 
 
 def build_operate_desktop_tool_declaration() -> Dict[str, Any]:
@@ -388,13 +890,16 @@ def build_openai_chat_vision_payload(
     use_json_format: bool = True,
     use_max_completion_tokens: bool = False,
     include_temperature: bool = True,
+    stream: bool = False,
+    use_line_grammar: bool = False,
 ) -> Dict[str, Any]:
     """Construct standard OpenAI / CPA `/v1/chat/completions` multimodal vision payload."""
     img_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+    sys_prompt = GUI_AGENT_STREAM_SYSTEM_PROMPT if use_line_grammar else GUI_AGENT_VISION_SYSTEM_PROMPT
     payload: Dict[str, Any] = {
         "model": _strip_model_prefix(model),
         "messages": [
-            {"role": "system", "content": GUI_AGENT_VISION_SYSTEM_PROMPT},
+            {"role": "system", "content": sys_prompt},
             {
                 "role": "user",
                 "content": [
@@ -410,13 +915,15 @@ def build_openai_chat_vision_payload(
             },
         ],
     }
+    if stream:
+        payload["stream"] = True
     if include_temperature:
         payload["temperature"] = 0.1
     if use_max_completion_tokens:
         payload["max_completion_tokens"] = 2048
     else:
         payload["max_tokens"] = 2048
-    if use_json_format:
+    if use_json_format and not use_line_grammar:
         payload["response_format"] = {"type": "json_object"}
     if reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
@@ -432,12 +939,15 @@ def build_openai_responses_vision_payload(
     jpeg_bytes: bytes,
     reasoning_effort: str = DEFAULT_OPENAI_GUI_EFFORT,
     service_tier: str = DEFAULT_OPENAI_GUI_SERVICE_TIER,
+    stream: bool = False,
+    use_line_grammar: bool = False,
 ) -> Dict[str, Any]:
     """Construct OpenAI / CPA `/v1/responses` multimodal `input_image` vision payload."""
     img_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+    sys_prompt = GUI_AGENT_STREAM_SYSTEM_PROMPT if use_line_grammar else GUI_AGENT_VISION_SYSTEM_PROMPT
     payload: Dict[str, Any] = {
         "model": _strip_model_prefix(model),
-        "instructions": GUI_AGENT_VISION_SYSTEM_PROMPT,
+        "instructions": sys_prompt,
         "input": [
             {
                 "role": "user",
@@ -453,6 +963,8 @@ def build_openai_responses_vision_payload(
         ],
         "max_output_tokens": 2048,
     }
+    if stream:
+        payload["stream"] = True
     if reasoning_effort:
         payload["reasoning"] = {"effort": reasoning_effort}
     if service_tier and service_tier != "auto":
@@ -555,19 +1067,22 @@ def build_vision_request_payload(
     jpeg_bytes: bytes,
     thinking_level: str = DEFAULT_GUI_THINKING_LEVEL,
     use_thinking: bool = True,
+    use_line_grammar: bool = False,
 ) -> Dict[str, Any]:
-    """Construct the Gemini v1beta `:generateContent` multimodal JSON payload."""
+    """Construct the Gemini v1beta `:generateContent` / `:streamGenerateContent` multimodal payload."""
     img_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
     gen_cfg: Dict[str, Any] = {
-        "responseMimeType": "application/json",
         "temperature": 0.1,
         "maxOutputTokens": 2048,
     }
+    if not use_line_grammar:
+        gen_cfg["responseMimeType"] = "application/json"
     if use_thinking and thinking_level:
         gen_cfg["thinkingConfig"] = {"thinkingLevel": thinking_level}
+    sys_prompt = GUI_AGENT_STREAM_SYSTEM_PROMPT if use_line_grammar else GUI_AGENT_VISION_SYSTEM_PROMPT
     return {
         "systemInstruction": {
-            "parts": [{"text": GUI_AGENT_VISION_SYSTEM_PROMPT}],
+            "parts": [{"text": sys_prompt}],
         },
         "contents": [
             {
@@ -709,26 +1224,241 @@ def _is_web_lookup_goal(goal: str) -> bool:
     return bool(_WEB_LOOKUP_GOAL_RE.search(str(goal or "")))
 
 
-# ── Conservative Zero-Vision Fast-Path Patterns (single-intent unambiguous commands only) ──
+# ── Conservative Zero-Vision Fast-Path & 20ms Instant Command Layer (v45) ──
 
 _MULTI_STEP_CONNECTOR_RE = re.compile(
     r"(?:然后|并且|接着|再去|再点|再把|再搜|再播|并把|并点|并搜|并播|输入|搜索|搜一下|搜歌|查一下|点击|双击|右键|画框|标出|圈出|指向|打开.+并|play\s+\S+)",
     re.I,
 )
 
+_URL_SCHEME_PREFIX_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*):")
+_BARE_DOMAIN_RE = re.compile(
+    r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+([a-zA-Z]{2,24})(?::\d{1,5})?(?:/[^\s]*)?$"
+)
+_LOCALHOST_URL_RE = re.compile(r"^localhost(?::\d{1,5})(?:/[^\s]*)?$", re.I)
+_NON_DOMAIN_FILE_EXTS = frozenset(
+    {
+        "exe", "bat", "cmd", "ps1", "psm1", "vbs", "js", "ts", "jsx", "tsx", "py", "pyw",
+        "txt", "md", "json", "yaml", "yml", "xml", "csv", "ini", "cfg", "log",
+        "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf",
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico",
+        "mp3", "mp4", "wav", "flac", "avi", "mkv", "mov",
+        "zip", "rar", "7z", "tar", "gz", "lnk", "dll", "msi", "reg", "html", "htm", "css",
+    }
+)
 
-def _match_fast_path(goal: str, app_hint: str = "") -> Optional[Tuple[str, Dict[str, Any]]]:
-    """Match unambiguous single-step commands that need zero vision latency.
+
+def normalize_safe_instant_url(raw: str) -> Tuple[Optional[str], Optional[str]]:
+    """Validate and normalize a bare domain or explicit URL for zero-model instant launch.
+
+    Returns `(safe_url, error_code)`:
+      - Valid `http://` or `https://` URL -> `(url, None)`
+      - Valid bare domain (e.g. `github.com`, `bilibili.com/video`) -> `("https://" + domain, None)`
+      - Dangerous / non-http(s) scheme (`javascript:`, `file:`, `data:`, `vbscript:`, etc.)
+        -> `(None, "invalid_url_scheme")`
+      - Not a URL/domain -> `(None, None)`
+    """
+    cand = str(raw or "").strip().strip("。！!？?，,；;\"'“”‘’()（）[]【】")
+    if not cand or len(cand) > 2048 or any(ord(c) < 32 or c.isspace() for c in cand):
+        return None, None
+
+    m_scheme = _URL_SCHEME_PREFIX_RE.match(cand)
+    if m_scheme:
+        scheme = m_scheme.group(1).lower()
+        if scheme in ("http", "https"):
+            parsed = urlsplit(cand)
+            if parsed.hostname:
+                return cand, None
+            return None, "invalid_url"
+        # Windows drive path like C:\... is not a web URL, reject as unsafe scheme if file/js/etc.
+        if len(scheme) == 1 and len(cand) >= 3 and cand[2] in ("\\", "/"):
+            return None, "invalid_url_scheme"
+        return None, "invalid_url_scheme"
+
+    if _LOCALHOST_URL_RE.fullmatch(cand):
+        return f"http://{cand}", None
+
+    m_dom = _BARE_DOMAIN_RE.fullmatch(cand)
+    if m_dom:
+        tld = m_dom.group(1).lower()
+        if tld in _NON_DOMAIN_FILE_EXTS:
+            return None, None
+        return f"https://{cand}", None
+
+    return None, None
+
+
+_BROWSER_NAV_FAST_PATTERNS: Tuple[Tuple[str, str, str], ...] = (
+    ("ctrl+tab", "切换下一个标签页", r"(?:帮我|请)?(?:切到|切换到|切)?(?:下一个|下个)(?:标签页|标签|tab)[。！!？?]*|(?:next\s*tab)[。！!？?]*"),
+    ("ctrl+shift+tab", "切换上一个标签页", r"(?:帮我|请)?(?:切到|切换到|切)?(?:上一个|上个)(?:标签页|标签|tab)[。！!？?]*|(?:prev(?:ious)?\s*tab)[。！!？?]*"),
+    ("ctrl+t", "新建标签页", r"(?:帮我|请)?(?:新建|新开|打开新|开个新|开一个新|新)(?:标签页|标签|tab)[。！!？?]*|(?:new\s*tab)[。！!？?]*"),
+    ("ctrl+r", "刷新当前页面", r"(?:帮我|请)?(?:刷新页面|刷新网页|刷新一下|刷新|重新加载|reload|refresh)[。！!？?]*"),
+    ("alt+left", "网页后退", r"(?:帮我|请)?(?:网页后退|页面后退|后退一下|后退|返回上一页|上一页|go\s*back)[。！!？?]*"),
+    ("alt+right", "网页前进", r"(?:帮我|请)?(?:网页前进|页面前进|前进一下|前进|go\s*forward)[。！!？?]*"),
+    ("ctrl+=", "放大网页", r"(?:帮我|请)?(?:网页放大|放大网页|页面放大|放大页面|网页放大一点|页面放大一点|zoom\s*in)[。！!？?]*"),
+    ("ctrl+-", "缩小网页", r"(?:帮我|请)?(?:网页缩小|缩小网页|页面缩小|缩小页面|网页缩小一点|页面缩小一点|zoom\s*out)[。！!？?]*"),
+    ("ctrl+0", "恢复网页默认缩放", r"(?:帮我|请)?(?:恢复缩放|重置缩放|恢复默认缩放|恢复网页缩放|网页恢复默认大小|reset\s*zoom)[。！!？?]*"),
+    ("ctrl+f", "打开页面查找", r"(?:帮我|请)?(?:页面查找|页内查找|网页查找|在页面查找|查找页面|find\s*in\s*page)[。！!？?]*"),
+)
+
+
+def _match_fast_path(
+    goal: str,
+    app_hint: str = "",
+    *,
+    foreground_window: Optional[Dict[str, Any]] = None,
+    last_scroll: Optional[Dict[str, Any]] = None,
+    now: Optional[float] = None,
+) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Match unambiguous single-step 20ms instant commands that need zero vision latency.
 
     Returns `(kind, args)` or `None` to enter the full visual closed-loop.
+    Browser navigation shortcuts strictly require `is_known_browser_window(foreground_window)`
+    and safely return `None` (falling back to visual model) on non-browser windows.
     """
     clean = str(goal or "").strip()
-    if not clean or len(clean) > 48:
+    if not clean:
+        return None
+
+    # 0. Direct URL / bare-domain instant open (allowed up to 240 chars; strictly validates http/https!)
+    if len(clean) <= 240 and not _MULTI_STEP_CONNECTOR_RE.search(clean):
+        m_url_cmd = re.fullmatch(
+            r"(?:(?:帮我|请)?(?:打开|访问|进入|去|浏览|open|visit|go\s*to)\s*(?:一下|网页|网站)?\s*)?(?P<target>\S+)[。！!？?]*",
+            clean,
+            re.I,
+        )
+        if m_url_cmd:
+            raw_target = (m_url_cmd.group("target") or "").strip()
+            safe_url, url_err = normalize_safe_instant_url(raw_target)
+            if url_err == "invalid_url_scheme":
+                return ("open_url", {"url": raw_target, "unsafe_scheme": True})
+            if safe_url:
+                return ("open_url", {"url": safe_url})
+
+    if len(clean) > 48:
         return None
     if _MULTI_STEP_CONNECTOR_RE.search(clean):
         return None
 
     low = clean.lower()
+
+    # 0b. Scroll instant commands + 15s scroll memory ("再来一点" / "再滚一点" / "继续滑")
+    if re.fullmatch(
+        r"(?:帮我|请)?(?:往下滑|向下滚|往下滚|向下滑|下滑|下滚|往下滚一下|向下滚动|往下滑一点|向下翻|往下翻|scroll\s*down)[。！!？?]*",
+        low,
+    ):
+        return ("scroll", {"delta": -480, "direction": "down", "label": "向下滚动"})
+    if re.fullmatch(
+        r"(?:帮我|请)?(?:向上滑|往上滚|往上滑|向上滚|上滑|上滚|往上滚一下|向上滚动|往上滑一点|向上翻|往上翻|scroll\s*up)[。！!？?]*",
+        low,
+    ):
+        return ("scroll", {"delta": 480, "direction": "up", "label": "向上滚动"})
+    if re.fullmatch(
+        r"(?:帮我|请)?(?:滚到底|滑到底|拉到底|滚到底部|滑到底部|到底部|scroll\s*(?:to\s*)?bottom)[。！!？?]*",
+        low,
+    ):
+        return ("scroll", {"delta": -3600, "direction": "down", "extreme": "bottom", "label": "滚动到底部"})
+    if re.fullmatch(
+        r"(?:帮我|请)?(?:回到顶部|滚到顶部|滑到顶部|滚到头|滑到头|拉到顶|回顶部|scroll\s*(?:to\s*)?top)[。！!？?]*",
+        low,
+    ):
+        return ("scroll", {"delta": 3600, "direction": "up", "extreme": "top", "label": "回到顶部"})
+
+    cur_now = time.monotonic() if now is None else float(now)
+    scroll_mem_fresh = (
+        isinstance(last_scroll, dict)
+        and int(last_scroll.get("delta") or 0) != 0
+        and 0.0 <= (cur_now - float(last_scroll.get("ts") or 0.0)) <= SCROLL_MEMORY_TTL_S
+    )
+
+    if re.fullmatch(
+        r"(?:帮我|请)?(?:再来一点|再滚一点|再滑一点|稍微再滚一点|再往下一点|再往上一点|再往下滚一点|再往上滚一点|scroll\s*a\s*bit\s*more)[。！!？?]*",
+        low,
+    ):
+        explicit_dir: Optional[str] = None
+        if any(k in clean for k in ("往下", "向下")):
+            explicit_dir = "down"
+        elif any(k in clean for k in ("往上", "向上")):
+            explicit_dir = "up"
+        if scroll_mem_fresh and isinstance(last_scroll, dict):
+            prev_d = int(last_scroll["delta"])
+            sign = (-1 if explicit_dir == "down" else (1 if explicit_dir == "up" else (-1 if prev_d < 0 else 1)))
+            mag = max(120, min(600, int(round(abs(prev_d) * 0.5))))
+            return (
+                "scroll",
+                {
+                    "delta": sign * mag,
+                    "direction": "down" if sign < 0 else "up",
+                    "from_memory": True,
+                    "half_step": True,
+                    "label": "继续微调滚动",
+                },
+            )
+        if explicit_dir is not None:
+            return (
+                "scroll",
+                {
+                    "delta": -240 if explicit_dir == "down" else 240,
+                    "direction": explicit_dir,
+                    "from_memory": False,
+                    "half_step": True,
+                    "label": "微调滚动",
+                },
+            )
+        return None
+
+    if re.fullmatch(
+        r"(?:帮我|请)?(?:继续滑|继续滚|继续滚动|继续往下滑|继续往上滑|继续往下滚|继续往上滚|再滚一下|再滑一下|keep\s*scrolling)[。！!？?]*",
+        low,
+    ):
+        explicit_dir = None
+        if any(k in clean for k in ("往下", "向下")):
+            explicit_dir = "down"
+        elif any(k in clean for k in ("往上", "向上")):
+            explicit_dir = "up"
+        if scroll_mem_fresh and isinstance(last_scroll, dict):
+            prev_d = int(last_scroll["delta"])
+            sign = (-1 if explicit_dir == "down" else (1 if explicit_dir == "up" else (-1 if prev_d < 0 else 1)))
+            mag = max(240, min(960, abs(prev_d)))
+            return (
+                "scroll",
+                {
+                    "delta": sign * mag,
+                    "direction": "down" if sign < 0 else "up",
+                    "from_memory": True,
+                    "half_step": False,
+                    "label": "继续滚动",
+                },
+            )
+        if explicit_dir is not None:
+            return (
+                "scroll",
+                {
+                    "delta": -480 if explicit_dir == "down" else 480,
+                    "direction": explicit_dir,
+                    "from_memory": False,
+                    "half_step": False,
+                    "label": "继续滚动",
+                },
+            )
+        return None
+
+    # 0c. Browser-context-aware navigation hotkeys (strictly ONLY when foreground window is a known browser!)
+    for b_keys, b_label, b_pat in _BROWSER_NAV_FAST_PATTERNS:
+        if re.fullmatch(b_pat, low):
+            if is_known_browser_window(foreground_window):
+                proc_name = str((foreground_window or {}).get("process_name") or "")
+                return (
+                    "hotkey",
+                    {
+                        "keys": b_keys,
+                        "label": b_label,
+                        "browser_only": True,
+                        "browser_process": proc_name,
+                    },
+                )
+            # Non-browser foreground window: NEVER press browser shortcut; fall back safely to vision model!
+            return None
 
     # 1. Media & volume hotkeys (zero vision overhead)
     if re.fullmatch(r"(?:帮我|请)?(?:下一首|下一曲|切下一首|切歌|换一首歌|切到下一首|next\s*track)[。！!？?]*", low):
@@ -842,7 +1572,7 @@ def _match_fast_path(goal: str, app_hint: str = "") -> Optional[Tuple[str, Dict[
         _NON_APP_OPEN_EXCLUDE = (
             "麦克风", "麦", "连续对话", "免提", "看屏", "盯屏", "持续盯屏", "声音", "静音",
             "防打扰", "免打扰", "设置抽屉", "控制台", "指挥台", "菜单", "右键菜单", "下拉框",
-            "网页", "链接", "这个按钮", "那个按钮",
+            "网页", "链接", "这个按钮", "那个按钮", "新标签页", "标签页",
             "天气", "排行榜", "榜单", "餐厅", "美食", "点评", "新闻", "股价", "攻略",
         )
         if cleaned_q and not any(ex in raw_q or ex == cleaned_q for ex in _NON_APP_OPEN_EXCLUDE):
@@ -902,6 +1632,9 @@ class GuiAgentManager:
         self._primary_cooldown_model: str = ""
         self._primary_cooldown_reason: str = ""
 
+        # Recent 15s scroll memory for instant "再来一点 / 继续滑" follow-ups (v45)
+        self._last_scroll_memory: Optional[Dict[str, Any]] = None
+
         # Live runtime telemetry
         self._active: bool = False
         self._current_goal: str = ""
@@ -913,10 +1646,11 @@ class GuiAgentManager:
         self._last_model_used: str = ""
         self._last_message: str = ""
         self._last_round_ms: Optional[float] = None
+        self._last_first_action_ms: Optional[float] = None
         self._last_primary_error_reason: str = ""
         self._last_event: Optional[Dict[str, Any]] = None
         self._audit_log: Deque[Dict[str, Any]] = deque(maxlen=MAX_GUI_AUDIT_LOG)
-        self._stats: Dict[str, int] = {
+        self._stats: Dict[str, Any] = {
             "runs": 0,
             "succeeded": 0,
             "failed": 0,
@@ -928,6 +1662,8 @@ class GuiAgentManager:
             "failovers": 0,
             "primary_429_hits": 0,
             "cooldown_skips": 0,
+            "stream_lines_executed": 0,
+            "first_action_ms": None,
         }
         self._load()
 
@@ -1262,6 +1998,12 @@ class GuiAgentManager:
         goal: str = "",
         detail: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        det = dict(detail or {})
+        with self._lock:
+            cur_first_ms = det.get("first_action_ms", self._last_first_action_ms)
+            cur_stream_cnt = int(det.get("stream_lines_executed", self._stats.get("stream_lines_executed", 0)))
+        det.setdefault("first_action_ms", cur_first_ms)
+        det.setdefault("stream_lines_executed", cur_stream_cnt)
         evt = {
             "id": uuid.uuid4().hex[:10],
             "ts": round(time.time(), 3),
@@ -1272,7 +2014,9 @@ class GuiAgentManager:
             "model": str(model or ""),
             "goal": str(goal or "")[:120],
             "summary": str(summary or "")[:200],
-            "detail": dict(detail or {}),
+            "first_action_ms": cur_first_ms,
+            "stream_lines_executed": cur_stream_cnt,
+            "detail": det,
         }
         with self._lock:
             self._last_event = evt
@@ -1336,6 +2080,8 @@ class GuiAgentManager:
                 "last_model_used": self._last_model_used,
                 "last_message": self._last_message,
                 "last_round_ms": self._last_round_ms,
+                "first_action_ms": self._last_first_action_ms,
+                "stream_lines_executed": int(self._stats.get("stream_lines_executed", 0)),
                 "last_primary_error_reason": self._last_primary_error_reason,
                 "primary_cooldown_active": bool(cd_active),
                 "primary_cooldown_remaining_s": round(cd_rem, 1) if cd_active else 0.0,
@@ -1594,6 +2340,444 @@ class GuiAgentManager:
             if api_key and api_key in str(exc):
                 raise RuntimeError(_sanitize_vision_error(exc, api_key=api_key)) from None
             raise
+
+    # ── v45 SSE Streaming Transport (Gemini :streamGenerateContent & OpenAI/CPA stream=True) ──
+
+    @staticmethod
+    def _extract_gemini_stream_delta_text(data: Any) -> str:
+        """Extract raw text delta from a Gemini SSE chunk WITHOUT stripping newlines."""
+        if not isinstance(data, dict):
+            return ""
+        cands = data.get("candidates")
+        if not isinstance(cands, list) or not cands:
+            return ""
+        first = cands[0] if isinstance(cands[0], dict) else {}
+        content = first.get("content") if isinstance(first.get("content"), dict) else {}
+        parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+        out: List[str] = []
+        for p in parts:
+            if not isinstance(p, dict):
+                continue
+            if p.get("thought") is True:
+                continue
+            txt = p.get("text")
+            if isinstance(txt, str) and txt:
+                out.append(txt)
+        return "".join(out)
+
+    @staticmethod
+    def _extract_openai_chat_stream_delta_text(data: Any) -> str:
+        """Extract raw text delta from an OpenAI/CPA chat completions SSE chunk WITHOUT stripping newlines."""
+        if not isinstance(data, dict):
+            return ""
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return ""
+        first = choices[0] if isinstance(choices[0], dict) else {}
+        delta = first.get("delta") if isinstance(first.get("delta"), dict) else None
+        if delta is not None:
+            content = delta.get("content")
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
+                parts: List[str] = []
+                for item in content:
+                    if isinstance(item, dict) and isinstance(item.get("text"), str):
+                        parts.append(item["text"])
+                    elif isinstance(item, str):
+                        parts.append(item)
+                return "".join(parts)
+            return ""
+        msg = first.get("message") if isinstance(first.get("message"), dict) else {}
+        content = msg.get("content")
+        if isinstance(content, str):
+            return content
+        return ""
+
+    def _stream_gemini_vision(
+        self,
+        *,
+        model: str,
+        prompt_text: str,
+        jpeg_bytes: bytes,
+        thinking_level: str,
+        timeout_s: float,
+        abort_token: AbortToken,
+    ) -> Iterator[str]:
+        base = validate_http_base_url(self.config.base_url, field_name="gui_agent.base_url")
+        host = urlsplit(base).hostname
+        is_local = is_loopback_host(host)
+        if not self._allow_external and not is_local:
+            raise PermissionError("隔离测试模式禁止向外部 Gemini Vision 接口发起真实网络请求。")
+
+        api_key, _ = self._resolve_api_key()
+        if not api_key and not is_local:
+            raise RuntimeError("未检测到 GEMINI_API_KEY 环境变量或内存临时密钥，无法调用 GUI 视觉引擎。")
+
+        clean_model = _strip_model_prefix(model)
+        endpoint = f"{base}/models/{clean_model}:streamGenerateContent?alt=sse"
+
+        def _open_stream(use_thinking: bool) -> Tuple[Any, Any, Callable[[], None]]:
+            body_obj = build_vision_request_payload(
+                prompt_text=prompt_text,
+                jpeg_bytes=jpeg_bytes,
+                thinking_level=thinking_level,
+                use_thinking=use_thinking,
+                use_line_grammar=True,
+            )
+            payload = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+            }
+            if api_key:
+                headers["x-goog-api-key"] = api_key
+            conn, resp, closer = open_abortable_http(
+                endpoint,
+                method="POST",
+                body=payload,
+                headers=headers,
+                timeout=max(1.5, float(timeout_s)),
+                abort_token=abort_token,
+            )
+            if resp.status != 200:
+                try:
+                    raw_text = resp.read(256 * 1024).decode("utf-8", "replace")
+                finally:
+                    try:
+                        abort_token.unregister(closer)
+                    except Exception:
+                        pass
+                    closer()
+                safe_body = _sanitize_vision_error(raw_text[:600], api_key=api_key)
+                raise HTTPStatusError(
+                    resp.status,
+                    f"GUI 视觉模型（{clean_model}）返回 HTTP {resp.status}：{safe_body}",
+                    body=safe_body,
+                )
+            return conn, resp, closer
+
+        try:
+            try:
+                _conn, resp, closer = _open_stream(bool(thinking_level))
+            except Exception as exc:
+                if thinking_level and _is_thinking_config_unsupported_error(exc):
+                    _conn, resp, closer = _open_stream(False)
+                else:
+                    raise
+        except Exception as exc:
+            if api_key and api_key in str(exc):
+                raise RuntimeError(_sanitize_vision_error(exc, api_key=api_key)) from None
+            raise
+
+        def _iter_chunks() -> Iterator[str]:
+            try:
+                ctype = (resp.getheader("Content-Type") or "").lower()
+                if "application/json" in ctype and "text/event-stream" not in ctype:
+                    raw_text = resp.read(2 * 1024 * 1024).decode("utf-8", "replace")
+                    if abort_token.is_cancelled():
+                        raise RequestAbortedError(abort_token.reason or "aborted")
+                    data = json.loads(raw_text)
+                    items = data if isinstance(data, list) else [data]
+                    for item in items:
+                        piece = self._extract_gemini_stream_delta_text(item)
+                        if piece:
+                            yield piece
+                    return
+
+                while not abort_token.is_cancelled():
+                    raw_line = resp.readline()
+                    if abort_token.is_cancelled():
+                        raise RequestAbortedError(abort_token.reason or "aborted")
+                    if not raw_line:
+                        break
+                    line = raw_line.decode("utf-8", "replace").strip()
+                    if not line or line.startswith(":"):
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str:
+                        continue
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        evt = json.loads(data_str)
+                    except ValueError:
+                        continue
+                    if isinstance(evt, dict) and evt.get("error"):
+                        err_obj = evt["error"]
+                        err_code = err_obj.get("code", 500) if isinstance(err_obj, dict) else 500
+                        err_msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
+                        safe_err = _sanitize_vision_error(err_msg, api_key=api_key)
+                        if isinstance(err_code, int) and err_code >= 400:
+                            raise HTTPStatusError(err_code, f"Gemini 视觉流返回错误：{safe_err}", body=safe_err)
+                        raise RuntimeError(f"Gemini 视觉流返回错误：{safe_err}")
+                    piece = self._extract_gemini_stream_delta_text(evt)
+                    if piece:
+                        yield piece
+            except RequestAbortedError:
+                raise
+            except Exception as exc:
+                if abort_token.is_cancelled():
+                    raise RequestAbortedError(abort_token.reason or "aborted") from None
+                if api_key and api_key in str(exc):
+                    raise RuntimeError(_sanitize_vision_error(exc, api_key=api_key)) from None
+                raise
+            finally:
+                try:
+                    abort_token.unregister(closer)
+                except Exception:
+                    pass
+                closer()
+
+        return _iter_chunks()
+
+    def _stream_openai_compat_vision(
+        self,
+        *,
+        model: str,
+        prompt_text: str,
+        jpeg_bytes: bytes,
+        timeout_s: float,
+        abort_token: AbortToken,
+    ) -> Iterator[str]:
+        with self._lock:
+            base_url = self.config.openai_base_url or DEFAULT_OPENAI_GUI_BASE_URL
+            api_format = self.config.openai_api_format or DEFAULT_OPENAI_GUI_API_FORMAT
+            effort = self.config.reasoning_effort
+            tier = self.config.service_tier
+        base = validate_http_base_url(base_url, field_name="gui_agent.openai_base_url")
+        host = urlsplit(base).hostname
+        is_local = is_loopback_host(host)
+        if not self._allow_external and not is_local:
+            raise PermissionError("隔离测试模式禁止向外部 OpenAI / CPA 中转站发起真实网络请求。")
+
+        api_key, _ = self._resolve_openai_api_key()
+        if not api_key and not is_local:
+            raise RuntimeError(
+                f"未检测到环境变量 {self.config.openai_api_key_env} 或临时内存密钥，无法调用 OpenAI/CPA 视觉引擎。"
+            )
+
+        clean_model = _strip_model_prefix(model) or DEFAULT_OPENAI_GUI_MODEL
+
+        def _open_post(endpoint: str, body_obj: Dict[str, Any]) -> Tuple[int, Any, Callable[[], None], str]:
+            payload = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream, application/json",
+            }
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+            _conn, resp, closer = open_abortable_http(
+                endpoint,
+                method="POST",
+                body=payload,
+                headers=headers,
+                timeout=max(1.5, float(timeout_s)),
+                abort_token=abort_token,
+            )
+            status = int(resp.status)
+            if status != 200:
+                try:
+                    err_txt = resp.read(256 * 1024).decode("utf-8", "replace")
+                finally:
+                    try:
+                        abort_token.unregister(closer)
+                    except Exception:
+                        pass
+                    closer()
+                return status, None, lambda: None, err_txt
+            return status, resp, closer, ""
+
+        def _open_chat() -> Tuple[Any, Callable[[], None], str]:
+            endpoint = resolve_openai_compat_endpoint(base, "chat_completions")
+            use_mct = False
+            inc_temp = True
+            cur_effort = effort
+            cur_tier = tier
+            for _attempt in range(3):
+                body_obj = build_openai_chat_vision_payload(
+                    model=clean_model,
+                    prompt_text=prompt_text,
+                    jpeg_bytes=jpeg_bytes,
+                    reasoning_effort=cur_effort,
+                    service_tier=cur_tier,
+                    use_json_format=False,
+                    use_max_completion_tokens=use_mct,
+                    include_temperature=inc_temp,
+                    stream=True,
+                    use_line_grammar=True,
+                )
+                status, resp, closer, raw_err = _open_post(endpoint, body_obj)
+                if status == 200 and resp is not None:
+                    return resp, closer, "chat_completions"
+                safe_body = _sanitize_vision_error(raw_err[:600], api_key=api_key)
+                low_b = safe_body.lower()
+                if status == 400:
+                    changed = False
+                    if "max_completion_tokens" in low_b and not use_mct:
+                        use_mct = True
+                        changed = True
+                    if "temperature" in low_b and inc_temp:
+                        inc_temp = False
+                        changed = True
+                    if "reasoning_effort" in low_b and cur_effort:
+                        cur_effort = ""
+                        changed = True
+                    if "service_tier" in low_b and cur_tier != "auto":
+                        cur_tier = "auto"
+                        changed = True
+                    if changed:
+                        continue
+                raise HTTPStatusError(
+                    status,
+                    f"OpenAI/CPA 视觉模型（{clean_model}）返回 HTTP {status}：{safe_body}",
+                    body=safe_body,
+                )
+            raise RuntimeError(f"OpenAI/CPA 视觉模型（{clean_model}）请求参数协商失败。")
+
+        def _open_responses() -> Tuple[Any, Callable[[], None], str]:
+            endpoint = resolve_openai_compat_endpoint(base, "responses")
+            cur_effort = effort
+            cur_tier = tier
+            for _attempt in range(2):
+                body_obj = build_openai_responses_vision_payload(
+                    model=clean_model,
+                    prompt_text=prompt_text,
+                    jpeg_bytes=jpeg_bytes,
+                    reasoning_effort=cur_effort,
+                    service_tier=cur_tier,
+                    stream=True,
+                    use_line_grammar=True,
+                )
+                status, resp, closer, raw_err = _open_post(endpoint, body_obj)
+                if status == 200 and resp is not None:
+                    return resp, closer, "responses"
+                safe_body = _sanitize_vision_error(raw_err[:600], api_key=api_key)
+                low_b = safe_body.lower()
+                if status == 400:
+                    changed = False
+                    if "reasoning" in low_b and cur_effort:
+                        cur_effort = ""
+                        changed = True
+                    if "service_tier" in low_b and cur_tier != "auto":
+                        cur_tier = "auto"
+                        changed = True
+                    if changed:
+                        continue
+                raise HTTPStatusError(
+                    status,
+                    f"OpenAI/CPA Responses 视觉模型（{clean_model}）返回 HTTP {status}：{safe_body}",
+                    body=safe_body,
+                )
+            raise RuntimeError(f"OpenAI/CPA Responses 视觉模型（{clean_model}）请求失败。")
+
+        prefer_responses = api_format == "responses" or (
+            api_format == "auto" and base.rstrip("/").endswith("/responses")
+        )
+        try:
+            if prefer_responses:
+                try:
+                    resp, closer, used_fmt = _open_responses()
+                except HTTPStatusError as exc:
+                    if api_format == "auto" and exc.status_code in (404, 405):
+                        resp, closer, used_fmt = _open_chat()
+                    else:
+                        raise
+            else:
+                try:
+                    resp, closer, used_fmt = _open_chat()
+                except HTTPStatusError as exc:
+                    low_msg = f"{exc} {exc.body}".lower()
+                    if api_format == "auto" and exc.status_code in (400, 404, 405, 422) and (
+                        exc.status_code in (404, 405)
+                        or "responses" in low_msg
+                        or "not a chat model" in low_msg
+                        or "unsupported endpoint" in low_msg
+                    ):
+                        resp, closer, used_fmt = _open_responses()
+                    else:
+                        raise
+        except Exception as exc:
+            if api_key and api_key in str(exc):
+                raise RuntimeError(_sanitize_vision_error(exc, api_key=api_key)) from None
+            raise
+
+        def _iter_chunks() -> Iterator[str]:
+            emitted_any = False
+            try:
+                ctype = (resp.getheader("Content-Type") or "").lower()
+                if "application/json" in ctype and "text/event-stream" not in ctype:
+                    raw_text = resp.read(2 * 1024 * 1024).decode("utf-8", "replace")
+                    if abort_token.is_cancelled():
+                        raise RequestAbortedError(abort_token.reason or "aborted")
+                    data = json.loads(raw_text)
+                    txt = (
+                        _extract_openai_responses_text(data)
+                        if used_fmt == "responses"
+                        else _extract_openai_chat_response_text(data)
+                    )
+                    if txt:
+                        yield txt
+                    return
+
+                while not abort_token.is_cancelled():
+                    raw_line = resp.readline()
+                    if abort_token.is_cancelled():
+                        raise RequestAbortedError(abort_token.reason or "aborted")
+                    if not raw_line:
+                        break
+                    line = raw_line.decode("utf-8", "replace").strip()
+                    if not line or line.startswith(":") or line.startswith("event:"):
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str:
+                        continue
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        evt = json.loads(data_str)
+                    except ValueError:
+                        continue
+                    if not isinstance(evt, dict):
+                        continue
+                    if evt.get("error"):
+                        err_obj = evt["error"]
+                        err_msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
+                        raise RuntimeError(f"OpenAI/CPA 视觉流返回错误：{_sanitize_vision_error(err_msg, api_key=api_key)}")
+                    piece = ""
+                    if used_fmt == "responses":
+                        etype = str(evt.get("type") or "")
+                        if etype == "response.output_text.delta" and isinstance(evt.get("delta"), str):
+                            piece = evt["delta"]
+                        elif etype == "response.completed" and not emitted_any:
+                            piece = _extract_openai_responses_text(evt.get("response"))
+                        elif isinstance(evt.get("choices"), list):
+                            piece = self._extract_openai_chat_stream_delta_text(evt)
+                    else:
+                        piece = self._extract_openai_chat_stream_delta_text(evt)
+                    if piece:
+                        emitted_any = True
+                        yield piece
+            except RequestAbortedError:
+                raise
+            except Exception as exc:
+                if abort_token.is_cancelled():
+                    raise RequestAbortedError(abort_token.reason or "aborted") from None
+                if api_key and api_key in str(exc):
+                    raise RuntimeError(_sanitize_vision_error(exc, api_key=api_key)) from None
+                raise
+            finally:
+                try:
+                    abort_token.unregister(closer)
+                except Exception:
+                    pass
+                closer()
+
+        return _iter_chunks()
 
     def test_connectivity(
         self,
@@ -1887,6 +3071,151 @@ class GuiAgentManager:
             "plaintext_secret_persisted": False,
         }
 
+    def _consume_vision_stream(
+        self,
+        chunk_iter: Iterator[str],
+        *,
+        t_attempt: float,
+        abort_token: AbortToken,
+        is_aborted: Optional[Callable[[], bool]] = None,
+        on_stream_step: Optional[Callable[[Dict[str, Any], float], Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Consume a streaming text iterator line-by-line, dispatching each command immediately on `\\n`.
+
+        Seamlessly falls back to `parse_vision_plan_json` if the model outputs JSON instead of lines.
+        Closes `chunk_iter` immediately on terminal commands (`done`/`failed`/`confirm`) or halt signals.
+        """
+        full_parts: List[str] = []
+        line_buf = ""
+        json_mode = False
+        stream_thoughts: List[str] = []
+        buffered_steps: List[Dict[str, Any]] = []
+        executed_steps: List[Dict[str, Any]] = []
+        executed_results: List[Dict[str, Any]] = []
+        stream_halt: Optional[Dict[str, Any]] = None
+        terminal_kind: Optional[str] = None
+        terminal_msg: str = ""
+        confirm_summary: str = ""
+        first_action_ms: Optional[float] = None
+        stream_lines_executed = 0
+
+        def _aborted_now() -> bool:
+            return abort_token.is_cancelled() or (is_aborted is not None and is_aborted())
+
+        def _handle_line(raw_line: str) -> bool:
+            """Return True to stop streaming immediately."""
+            nonlocal terminal_kind, terminal_msg, confirm_summary, first_action_ms, stream_lines_executed, stream_halt
+            parsed = parse_line_command(raw_line)
+            if parsed is None:
+                return False
+            kind = parsed["kind"]
+            if kind == "thought":
+                stream_thoughts.append(parsed["thought"])
+                return False
+            if kind == "done":
+                terminal_kind = "done"
+                terminal_msg = parsed["message"]
+                return True
+            if kind == "failed":
+                terminal_kind = "failed"
+                terminal_msg = parsed["message"]
+                return True
+            if kind == "confirm":
+                terminal_kind = "need_confirm"
+                confirm_summary = parsed["summary"]
+                terminal_msg = parsed["summary"]
+                return True
+            if kind == "step":
+                step = dict(parsed["step"])
+                if first_action_ms is None:
+                    first_action_ms = round((time.perf_counter() - t_attempt) * 1000.0, 1)
+                if on_stream_step is not None:
+                    outcome = on_stream_step(step, first_action_ms)
+                    stream_lines_executed += 1
+                    executed_steps.append(step)
+                    executed_results.append(outcome)
+                    if outcome.get("stop_stream"):
+                        stream_halt = outcome
+                        return True
+                else:
+                    buffered_steps.append(step)
+                    stream_lines_executed += 1
+            return False
+
+        stopped_early = False
+        try:
+            for chunk in chunk_iter:
+                if _aborted_now():
+                    raise RequestAbortedError(abort_token.reason or "emergency_stop")
+                if not isinstance(chunk, str) or not chunk:
+                    continue
+                full_parts.append(chunk)
+                line_buf += chunk
+
+                if not json_mode and stream_lines_executed == 0 and terminal_kind is None and not stream_thoughts:
+                    probe = "".join(full_parts).lstrip()
+                    if probe.startswith("{") or probe.startswith("```json"):
+                        json_mode = True
+                        continue
+
+                if json_mode:
+                    continue
+
+                while "\n" in line_buf:
+                    raw_line, line_buf = line_buf.split("\n", 1)
+                    if _aborted_now():
+                        raise RequestAbortedError(abort_token.reason or "emergency_stop")
+                    if _handle_line(raw_line):
+                        stopped_early = True
+                        break
+                if stopped_early:
+                    break
+
+            if not stopped_early and not json_mode and line_buf.strip():
+                if _aborted_now():
+                    raise RequestAbortedError(abort_token.reason or "emergency_stop")
+                _handle_line(line_buf)
+        finally:
+            close_fn = getattr(chunk_iter, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+        full_text = "".join(full_parts).strip()
+        if json_mode or (
+            stream_lines_executed == 0
+            and terminal_kind is None
+            and not stream_thoughts
+            and ("{" in full_text and "}" in full_text)
+        ):
+            plan = parse_vision_plan_json(full_text)
+            plan["streamed"] = False
+            plan["stream_lines_executed"] = 0
+            plan["first_action_ms"] = None
+            return plan
+
+        if stream_lines_executed == 0 and terminal_kind is None and not stream_thoughts:
+            # Empty or unparseable output: try JSON parser for a clear error message
+            return parse_vision_plan_json(full_text)
+
+        return {
+            "status": terminal_kind or "continue",
+            "thought": "; ".join(stream_thoughts),
+            "steps": buffered_steps,
+            "message": terminal_msg,
+            "confirm_summary": confirm_summary,
+            "scope": "",
+            "streamed": True,
+            "stream_lines_executed": stream_lines_executed,
+            "first_action_ms": first_action_ms,
+            "stream_executed_steps": executed_steps,
+            "stream_step_results": executed_results,
+            "stream_halt": stream_halt,
+            "stopped_early": stopped_early,
+        }
+
     def _call_vision_with_failover(
         self,
         *,
@@ -1896,6 +3225,8 @@ class GuiAgentManager:
         meta: Dict[str, Any],
         timeout_s: float,
         abort_token: AbortToken,
+        is_aborted: Optional[Callable[[], bool]] = None,
+        on_stream_step: Optional[Callable[[Dict[str, Any], float], Dict[str, Any]]] = None,
     ) -> Tuple[Dict[str, Any], str, Optional[Dict[str, Any]], Dict[str, Any]]:
         with self._lock:
             provider = self.config.provider
@@ -1944,7 +3275,7 @@ class GuiAgentManager:
             }
 
         for idx, model_id in enumerate(models_to_try):
-            if abort_token.is_cancelled():
+            if abort_token.is_cancelled() or (is_aborted is not None and is_aborted()):
                 raise RequestAbortedError(abort_token.reason or "emergency_stop")
             with self._lock:
                 self._current_model = model_id
@@ -1957,6 +3288,15 @@ class GuiAgentManager:
                 attempt_timeout = min(rem_round_s, max(DEFAULT_GUI_PER_ROUND_TIMEOUT_S, 18.0))
 
             t_attempt = time.perf_counter()
+            steps_dispatched_this_attempt = 0
+
+            def _tracked_on_step(step: Dict[str, Any], fa_ms: float) -> Dict[str, Any]:
+                nonlocal steps_dispatched_this_attempt
+                steps_dispatched_this_attempt += 1
+                assert on_stream_step is not None
+                return on_stream_step(step, fa_ms)
+
+            eff_on_step = _tracked_on_step if on_stream_step is not None else None
             try:
                 if self._vision_caller is not None:
                     raw_out = self._vision_caller(
@@ -1968,23 +3308,62 @@ class GuiAgentManager:
                         thinking_level=thinking_level,
                         timeout_s=attempt_timeout,
                     )
-                    plan = parse_vision_plan_json(raw_out)
+                    if isinstance(raw_out, dict):
+                        plan = parse_vision_plan_json(raw_out)
+                        plan["streamed"] = False
+                        plan["stream_lines_executed"] = 0
+                        plan["first_action_ms"] = None
+                    elif isinstance(raw_out, str):
+                        plan = self._consume_vision_stream(
+                            iter([raw_out]),
+                            t_attempt=t_attempt,
+                            abort_token=abort_token,
+                            is_aborted=is_aborted,
+                            on_stream_step=eff_on_step,
+                        )
+                    elif hasattr(raw_out, "__iter__") and not isinstance(raw_out, (bytes, bytearray, list)):
+                        plan = self._consume_vision_stream(
+                            iter(raw_out),
+                            t_attempt=t_attempt,
+                            abort_token=abort_token,
+                            is_aborted=is_aborted,
+                            on_stream_step=eff_on_step,
+                        )
+                    else:
+                        plan = parse_vision_plan_json(raw_out)
+                        plan["streamed"] = False
+                        plan["stream_lines_executed"] = 0
+                        plan["first_action_ms"] = None
                 elif provider == GUI_PROVIDER_OPENAI:
-                    plan = self._default_call_openai_compat_vision(
+                    stream_it = self._stream_openai_compat_vision(
                         model=model_id,
                         prompt_text=prompt_text,
                         jpeg_bytes=jpeg_bytes,
                         timeout_s=attempt_timeout,
                         abort_token=abort_token,
                     )
+                    plan = self._consume_vision_stream(
+                        stream_it,
+                        t_attempt=t_attempt,
+                        abort_token=abort_token,
+                        is_aborted=is_aborted,
+                        on_stream_step=eff_on_step,
+                    )
                 else:
-                    plan = self._default_call_gemini_vision(
+                    stream_it = self._stream_gemini_vision(
                         model=model_id,
                         prompt_text=prompt_text,
                         jpeg_bytes=jpeg_bytes,
                         thinking_level=thinking_level,
                         timeout_s=attempt_timeout,
                         abort_token=abort_token,
+                    )
+                    plan = self._consume_vision_stream(
+                        stream_it,
+                        t_attempt=t_attempt,
+                        abort_token=abort_token,
+                        is_aborted=is_aborted,
+                        on_stream_step=eff_on_step,
                     )
                 attempt_ms = round((time.perf_counter() - t_attempt) * 1000.0, 1)
                 if idx == 0 and not skipped_by_cooldown:
@@ -1998,6 +3377,10 @@ class GuiAgentManager:
                     "fallback_ms": fallback_ms,
                     "primary_error_reason": primary_error_reason,
                     "skipped_primary_by_cooldown": skipped_by_cooldown,
+                    "t_attempt": t_attempt,
+                    "first_action_ms": plan.get("first_action_ms"),
+                    "stream_lines_executed": int(plan.get("stream_lines_executed") or 0),
+                    "streamed": bool(plan.get("streamed", False)),
                 }
                 return plan, model_id, failover_info, round_meta
             except RequestAbortedError:
@@ -2025,7 +3408,7 @@ class GuiAgentManager:
                             self._primary_cooldown_model = primary
                             self._primary_cooldown_reason = safe_err or "http_429"
                             self._stats["primary_429_hits"] += 1
-                if idx == 0 and len(models_to_try) > 1 and retryable:
+                if idx == 0 and len(models_to_try) > 1 and retryable and steps_dispatched_this_attempt == 0:
                     failover_info = {
                         "from_model": model_id,
                         "to_model": models_to_try[1],
@@ -2113,9 +3496,83 @@ class GuiAgentManager:
         goal: str,
         confirmed: bool,
         confirmation_token: str,
+        foreground_window: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             self._stats["fast_path_hits"] += 1
+        if fp_kind == "scroll":
+            delta = int(fp_args.get("delta") or -480)
+            fg = foreground_window
+            fg_rect = fg.get("rect") if isinstance(fg, dict) else None
+            if isinstance(fg_rect, (tuple, list)) and len(fg_rect) == 4:
+                step_scroll: Dict[str, Any] = {
+                    "action": "scroll",
+                    "delta": delta,
+                    "x_norm": 500,
+                    "y_norm": 500,
+                    "scope": "window",
+                }
+                res = self.desktop_actions.desktop_act(
+                    [step_scroll],
+                    explicit_bbox=[int(v) for v in fg_rect],
+                    explicit_scope="window",
+                )
+                if not res.get("ok") and res.get("error_code") in ("protected_window", "window_bbox_unavailable"):
+                    res = self.desktop_actions.desktop_act([{"action": "scroll", "delta": delta}])
+            else:
+                res = self.desktop_actions.desktop_act([{"action": "scroll", "delta": delta}])
+            ok = bool(res.get("ok"))
+            if ok:
+                with self._lock:
+                    self._last_scroll_memory = {
+                        "delta": delta,
+                        "direction": "down" if delta < 0 else "up",
+                        "ts": time.monotonic(),
+                    }
+            msg = str(res.get("message") or fp_args.get("label") or ("已完成滚动" if ok else res.get("error") or "滚动失败"))
+            status = "done" if ok else ("blocked" if res.get("blocked") else "failed")
+            return {
+                "ok": ok,
+                "status": status,
+                "message": msg,
+                "rounds": 0,
+                "model_used": "fast_path",
+                "fast_path": True,
+                "steps_executed": [{"action": "scroll", "delta": delta}],
+                "evidence": [res],
+                "requires_confirmation": False,
+                "confirmation_token": "",
+                "delta": delta,
+                "from_scroll_memory": bool(fp_args.get("from_memory", False)),
+                **({"error_code": res["error_code"]} if res.get("error_code") else {}),
+            }
+
+        if fp_kind == "open_url":
+            target_url = str(fp_args.get("url") or "")
+            res = self.desktop_actions.desktop_open_url(target_url)
+            ok = bool(res.get("ok"))
+            msg = str(
+                res.get("message")
+                or res.get("error")
+                or (f"已打开网址：{res.get('url') or target_url}" if ok else "打开网址失败")
+            )
+            status = "done" if ok else ("blocked" if res.get("blocked") else "failed")
+            return {
+                "ok": ok,
+                "status": status,
+                "blocked": bool(res.get("blocked", False)),
+                "message": msg,
+                "rounds": 0,
+                "model_used": "fast_path",
+                "fast_path": True,
+                "steps_executed": [{"action": "open_url", "url": target_url}] if ok else [],
+                "evidence": [res],
+                "requires_confirmation": False,
+                "confirmation_token": "",
+                "url": str(res.get("url") or target_url),
+                **({"error_code": res["error_code"]} if res.get("error_code") else {}),
+            }
+
         if fp_kind == "hotkey":
             res = self.desktop_actions.desktop_hotkey(fp_args["keys"])
             ok = bool(res.get("ok"))
@@ -2489,22 +3946,41 @@ class GuiAgentManager:
                     **({"error_code": sel_res["error_code"]} if sel_res.get("error_code") else {}),
                 }
 
-            # Conservative zero-vision fast path for unambiguous single-step operations (now strictly under _run_lock + epoch guard!)
+            # Conservative zero-vision 20ms instant command layer (now strictly under _run_lock + epoch guard!)
             if self._enable_fast_path and resumed_confirm is None:
-                fp = _match_fast_path(clean_goal, clean_hint)
+                fg_win_fn = getattr(self.desktop_actions, "get_foreground_business_window", None)
+                live_fg_win: Optional[Dict[str, Any]] = None
+                if callable(fg_win_fn):
+                    try:
+                        live_fg_win = fg_win_fn()
+                    except Exception:
+                        live_fg_win = None
+                with self._lock:
+                    scroll_mem_snap = dict(self._last_scroll_memory) if self._last_scroll_memory else None
+                t_fp_start = time.perf_counter()
+                fp = _match_fast_path(
+                    clean_goal,
+                    clean_hint,
+                    foreground_window=live_fg_win,
+                    last_scroll=scroll_mem_snap,
+                )
                 if fp is not None:
                     fp_kind, fp_args = fp
                     with self._lock:
                         self._stats["runs"] += 1
                     self._set_active_state(True, goal=clean_goal, round_idx=0, model="fast_path")
                     try:
+                        fp_first_ms = round((time.perf_counter() - t_fp_start) * 1000.0, 1)
                         res = self._run_fast_path(
                             fp_kind,
                             fp_args,
                             goal=clean_goal,
                             confirmed=confirmed,
                             confirmation_token=clean_tok,
+                            foreground_window=live_fg_win,
                         )
+                        res.setdefault("first_action_ms", fp_first_ms)
+                        res.setdefault("stream_lines_executed", 0)
                     finally:
                         self._set_active_state(False)
 
@@ -2528,6 +4004,8 @@ class GuiAgentManager:
                         self._last_rounds = 0
                         self._last_model_used = res.get("model_used", "fast_path")
                         self._last_message = res.get("message", "")
+                        self._last_first_action_ms = res.get("first_action_ms")
+                        self._stats["first_action_ms"] = res.get("first_action_ms")
                         if res["status"] == "done":
                             self._stats["succeeded"] += 1
                         elif res["status"] == "need_confirm":
@@ -2552,6 +4030,8 @@ class GuiAgentManager:
                         detail={
                             "fast_path": True,
                             "kind": fp_kind,
+                            "first_action_ms": res.get("first_action_ms"),
+                            "stream_lines_executed": int(self._stats.get("stream_lines_executed", 0)),
                             **(
                                 {
                                     "error_code": res.get("error_code"),
@@ -2679,6 +4159,8 @@ class GuiAgentManager:
         failover_events: List[Dict[str, Any]] = []
         round_timings_ms: List[float] = []
         last_round_ms: Optional[float] = None
+        goal_first_action_ms: Optional[float] = None
+        goal_stream_lines: int = 0
         last_primary_error_reason: str = ""
         model_used = primary_model
         rounds_done = 0
@@ -2865,6 +4347,65 @@ class GuiAgentManager:
                     "grid_overlay": bool(cap.get("grid_overlay", True)),
                 }
 
+                # 2b) Real-time per-line streaming executor (dispatched the instant each `\n` arrives!)
+                def _on_stream_step(step: Dict[str, Any], fa_ms: float) -> Dict[str, Any]:
+                    nonlocal goal_first_action_ms, goal_stream_lines
+                    if goal_first_action_ms is None:
+                        goal_first_action_ms = float(fa_ms)
+                        with self._lock:
+                            self._last_first_action_ms = goal_first_action_ms
+                            self._stats["first_action_ms"] = goal_first_action_ms
+                    with self._lock:
+                        self._stats["stream_lines_executed"] = int(self._stats.get("stream_lines_executed", 0)) + 1
+                    goal_stream_lines += 1
+
+                    if confirmed and resumed_confirm is not None:
+                        act_res_s = self._exec_steps_user_confirmed(
+                            [step],
+                            explicit_bbox=frame_bbox,
+                            explicit_scope=frame_scope,
+                        )
+                    else:
+                        act_res_s = self.desktop_actions.desktop_act(
+                            [step],
+                            explicit_bbox=frame_bbox,
+                            explicit_scope=frame_scope,
+                        )
+
+                    if act_res_s.get("ok"):
+                        steps_executed.append(step)
+                        if step.get("action") == "scroll":
+                            s_delta = int(act_res_s.get("delta") or step.get("delta") or -360)
+                            with self._lock:
+                                self._last_scroll_memory = {
+                                    "delta": s_delta,
+                                    "direction": "down" if s_delta < 0 else "up",
+                                    "ts": time.monotonic(),
+                                }
+                    evidence.append(
+                        {
+                            "round": round_idx,
+                            "model": self._current_model or model_used,
+                            "stream_line": True,
+                            "steps": [step],
+                            "result": act_res_s,
+                        }
+                    )
+
+                    if act_res_s.get("paused_by_user") or act_res_s.get("error_code") == "paused_by_user":
+                        return {"stop_stream": True, "halt_kind": "paused_by_user", "step": step, "act_res": act_res_s}
+                    if _is_aborted() or act_res_s.get("aborted") or act_res_s.get("error_code") == "emergency_stopped":
+                        return {"stop_stream": True, "halt_kind": "emergency_stopped", "step": step, "act_res": act_res_s}
+                    if act_res_s.get("status") == "disambiguation_required" or act_res_s.get("error_code") == "multiple_windows_matched":
+                        return {"stop_stream": True, "halt_kind": "disambiguation_required", "step": step, "act_res": act_res_s}
+                    if act_res_s.get("requires_confirmation"):
+                        return {"stop_stream": True, "halt_kind": "need_confirm", "step": step, "act_res": act_res_s}
+                    if act_res_s.get("stale_target") or act_res_s.get("error_code") == "stale_target":
+                        return {"stop_stream": True, "halt_kind": "stale_target", "step": step, "act_res": act_res_s}
+                    if not act_res_s.get("ok"):
+                        return {"stop_stream": True, "halt_kind": "step_failed", "step": step, "act_res": act_res_s}
+                    return {"stop_stream": False, "ok": True, "step": step, "act_res": act_res_s}
+
                 try:
                     plan, used_this_round, fo, round_meta = self._call_vision_with_failover(
                         round_idx=round_idx,
@@ -2873,6 +4414,8 @@ class GuiAgentManager:
                         meta=call_meta,
                         timeout_s=min(remaining, 24.0),
                         abort_token=abort_tok,
+                        is_aborted=_is_aborted,
+                        on_stream_step=_on_stream_step,
                     )
                 except RequestAbortedError:
                     return self._finalize_result(
@@ -2887,6 +4430,8 @@ class GuiAgentManager:
                         thoughts=thoughts,
                         failover_events=failover_events,
                         round_ms=last_round_ms,
+                        first_action_ms=goal_first_action_ms,
+                        stream_lines_executed=goal_stream_lines,
                         primary_error_reason=last_primary_error_reason,
                         extra={"emergency_stopped": True, "aborted": True, "error_code": "emergency_stopped"},
                     )
@@ -2906,6 +4451,8 @@ class GuiAgentManager:
                         thoughts=thoughts,
                         failover_events=failover_events,
                         round_ms=last_round_ms,
+                        first_action_ms=goal_first_action_ms,
+                        stream_lines_executed=goal_stream_lines,
                         primary_error_reason=safe_err,
                         extra={"error_code": "vision_call_failed"},
                     )
@@ -2923,10 +4470,140 @@ class GuiAgentManager:
                 plan_thought = plan["thought"]
                 plan_steps = plan["steps"]
                 plan_msg = plan["message"]
+                streamed_round = bool(plan.get("streamed", False))
+                stream_halt = plan.get("stream_halt") if isinstance(plan.get("stream_halt"), dict) else None
+                stream_exec_steps = list(plan.get("stream_executed_steps") or [])
                 if plan_thought:
                     thoughts.append(f"R{round_idx}: {plan_thought}")
                 if plan.get("scope") in ("window", "screen"):
                     eff_scope = plan["scope"]
+
+                # Handle mid-stream halts immediately (stream socket already closed!)
+                if stream_halt is not None:
+                    hk = str(stream_halt.get("halt_kind") or "")
+                    h_act = stream_halt.get("act_res") if isinstance(stream_halt.get("act_res"), dict) else {}
+                    h_step = stream_halt.get("step") if isinstance(stream_halt.get("step"), dict) else {}
+                    if hk == "paused_by_user":
+                        return self._finalize_result(
+                            goal=goal,
+                            ok=False,
+                            status="paused_by_user",
+                            message=str(h_act.get("error") or "检测到你正在操作键鼠，已立即停手交还控制权。"),
+                            rounds=rounds_done,
+                            model_used=model_used,
+                            steps_executed=steps_executed,
+                            evidence=evidence,
+                            thoughts=thoughts,
+                            failover_events=failover_events,
+                            round_ms=last_round_ms,
+                            first_action_ms=goal_first_action_ms,
+                            stream_lines_executed=goal_stream_lines,
+                            primary_error_reason=last_primary_error_reason,
+                            extra={
+                                "paused_by_user": True,
+                                "aborted": True,
+                                "takeover_reason": str(h_act.get("takeover_reason") or "human_takeover"),
+                                "error_code": "paused_by_user",
+                            },
+                        )
+                    if hk == "emergency_stopped":
+                        return self._finalize_result(
+                            goal=goal,
+                            ok=False,
+                            status="emergency_stopped",
+                            message="已触发急停（Esc / Stop），已立即中止流式桌面操控。",
+                            rounds=rounds_done,
+                            model_used=model_used,
+                            steps_executed=steps_executed,
+                            evidence=evidence,
+                            thoughts=thoughts,
+                            failover_events=failover_events,
+                            round_ms=last_round_ms,
+                            first_action_ms=goal_first_action_ms,
+                            stream_lines_executed=goal_stream_lines,
+                            primary_error_reason=last_primary_error_reason,
+                            extra={"emergency_stopped": True, "aborted": True, "error_code": "emergency_stopped"},
+                        )
+                    if hk == "disambiguation_required":
+                        return self._finalize_result(
+                            goal=goal,
+                            ok=False,
+                            status="disambiguation_required",
+                            message=str(h_act.get("error") or "匹配到多个同名窗口，请确认要操作第几个。"),
+                            rounds=rounds_done,
+                            model_used=model_used,
+                            steps_executed=steps_executed,
+                            evidence=evidence,
+                            thoughts=thoughts,
+                            failover_events=failover_events,
+                            round_ms=last_round_ms,
+                            first_action_ms=goal_first_action_ms,
+                            stream_lines_executed=goal_stream_lines,
+                            primary_error_reason=last_primary_error_reason,
+                            extra={
+                                "error_code": "multiple_windows_matched",
+                                "query": str(h_act.get("query") or ""),
+                                "candidates": list(h_act.get("candidates") or []),
+                                "selection_token": str(h_act.get("selection_token") or ""),
+                                "expires_in_s": int(h_act.get("expires_in_s") or 30),
+                            },
+                        )
+                    if hk == "need_confirm":
+                        dc_tok = str(h_act.get("confirmation_token") or "")
+                        summary = str(h_act.get("action_summary") or h_act.get("error") or f"高风险操作：{goal}")
+                        if dc_tok:
+                            now_m = time.monotonic()
+                            with self._lock:
+                                self._pending_confirmations[dc_tok] = _PendingGuiConfirmation(
+                                    token=dc_tok,
+                                    goal=goal,
+                                    app_hint=app_hint,
+                                    summary=summary,
+                                    source="desktop_actions",
+                                    pending_steps=[h_step] if h_step else [],
+                                    intercepted_step_index=0,
+                                    created_at=now_m,
+                                    expires_at=now_m + self._confirmation_ttl_s,
+                                    frame_bbox=list(frame_bbox) if frame_bbox else None,
+                                    frame_scope=frame_scope,
+                                )
+                        return self._finalize_result(
+                            goal=goal,
+                            ok=False,
+                            status="need_confirm",
+                            message=str(h_act.get("error") or f"高风险操作需要口头确认：{summary}"),
+                            rounds=rounds_done,
+                            model_used=model_used,
+                            steps_executed=steps_executed,
+                            evidence=evidence,
+                            thoughts=thoughts,
+                            failover_events=failover_events,
+                            requires_confirmation=True,
+                            confirmation_token=dc_tok,
+                            round_ms=last_round_ms,
+                            first_action_ms=goal_first_action_ms,
+                            stream_lines_executed=goal_stream_lines,
+                            primary_error_reason=last_primary_error_reason,
+                            extra={
+                                "action_summary": summary,
+                                "expires_in_s": int(h_act.get("expires_in_s") or self._confirmation_ttl_s),
+                            },
+                        )
+                    # stale_target or step_failed: record in history and let next round re-capture fresh frame!
+                    history.append(
+                        {
+                            "round": round_idx,
+                            "streamed": True,
+                            "thought": plan_thought,
+                            "steps": stream_exec_steps,
+                            "ok": False,
+                            "completed_steps": max(0, len(stream_exec_steps) - 1),
+                            "stale_target": bool(hk == "stale_target" or h_act.get("stale_target")),
+                            "error_code": str(h_act.get("error_code") or hk),
+                            "error": str(h_act.get("error") or "")[:160],
+                        }
+                    )
+                    continue
 
                 if _is_aborted():
                     return self._finalize_result(
@@ -2940,6 +4617,10 @@ class GuiAgentManager:
                         evidence=evidence,
                         thoughts=thoughts,
                         failover_events=failover_events,
+                        round_ms=last_round_ms,
+                        first_action_ms=goal_first_action_ms,
+                        stream_lines_executed=goal_stream_lines,
+                        primary_error_reason=last_primary_error_reason,
                         extra={"emergency_stopped": True, "aborted": True, "error_code": "emergency_stopped"},
                     )
 
@@ -2956,10 +4637,13 @@ class GuiAgentManager:
                     ),
                     detail={
                         "status": plan_status,
-                        "planned_steps": len(plan_steps),
+                        "streamed": streamed_round,
+                        "planned_steps": len(stream_exec_steps) if streamed_round else len(plan_steps),
                         "frame_scope": frame_scope,
                         "frame_bbox": frame_bbox,
                         "round_ms": last_round_ms,
+                        "first_action_ms": goal_first_action_ms,
+                        "stream_lines_executed": int(self._stats.get("stream_lines_executed", 0)),
                         "primary_error_reason": round_meta.get("primary_error_reason", ""),
                     },
                 )
@@ -2978,6 +4662,8 @@ class GuiAgentManager:
                         thoughts=thoughts,
                         failover_events=failover_events,
                         round_ms=last_round_ms,
+                        first_action_ms=goal_first_action_ms,
+                        stream_lines_executed=goal_stream_lines,
                         primary_error_reason=last_primary_error_reason,
                         extra={"round_timings_ms": round_timings_ms},
                     )
@@ -2995,6 +4681,8 @@ class GuiAgentManager:
                         thoughts=thoughts,
                         failover_events=failover_events,
                         round_ms=last_round_ms,
+                        first_action_ms=goal_first_action_ms,
+                        stream_lines_executed=goal_stream_lines,
                         primary_error_reason=last_primary_error_reason,
                         extra={"round_timings_ms": round_timings_ms},
                     )
@@ -3017,6 +4705,9 @@ class GuiAgentManager:
                                 evidence=evidence,
                                 thoughts=thoughts,
                                 failover_events=failover_events,
+                                round_ms=last_round_ms,
+                                first_action_ms=goal_first_action_ms,
+                                stream_lines_executed=goal_stream_lines,
                             )
                     else:
                         tok = f"ga_{uuid.uuid4().hex[:12]}"
@@ -3051,13 +4742,33 @@ class GuiAgentManager:
                             failover_events=failover_events,
                             requires_confirmation=True,
                             confirmation_token=tok,
+                            round_ms=last_round_ms,
+                            first_action_ms=goal_first_action_ms,
+                            stream_lines_executed=goal_stream_lines,
                             extra={
                                 "action_summary": confirm_summary,
                                 "expires_in_s": int(self._confirmation_ttl_s),
                             },
                         )
 
-                # 4) Execute planned steps through unified desktop_actions.desktop_act()
+                # If steps were already executed live via streaming line commands, record history & advance to next verification round!
+                if streamed_round and stream_exec_steps:
+                    history.append(
+                        {
+                            "round": round_idx,
+                            "streamed": True,
+                            "thought": plan_thought,
+                            "steps": stream_exec_steps,
+                            "ok": True,
+                            "completed_steps": len(stream_exec_steps),
+                            "stale_target": False,
+                            "error_code": "",
+                            "error": "",
+                        }
+                    )
+                    continue
+
+                # 4) JSON fallback: Execute planned steps through unified desktop_actions.desktop_act()
                 if not plan_steps:
                     history.append(
                         {
@@ -3068,6 +4779,14 @@ class GuiAgentManager:
                         }
                     )
                     continue
+
+                if goal_first_action_ms is None:
+                    t_att = round_meta.get("t_attempt")
+                    if isinstance(t_att, (int, float)):
+                        goal_first_action_ms = round((time.perf_counter() - float(t_att)) * 1000.0, 1)
+                        with self._lock:
+                            self._last_first_action_ms = goal_first_action_ms
+                            self._stats["first_action_ms"] = goal_first_action_ms
 
                 if confirmed and resumed_confirm is not None:
                     act_res = self._exec_steps_user_confirmed(
@@ -3280,6 +4999,8 @@ class GuiAgentManager:
         requires_confirmation: bool = False,
         confirmation_token: str = "",
         round_ms: Optional[float] = None,
+        first_action_ms: Optional[float] = None,
+        stream_lines_executed: int = 0,
         primary_error_reason: str = "",
         extra: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
@@ -3291,6 +5012,9 @@ class GuiAgentManager:
             self._last_model_used = str(model_used or "")
             self._last_message = str(message or "")[:200]
             self._last_round_ms = float(round_ms) if isinstance(round_ms, (int, float)) else None
+            if isinstance(first_action_ms, (int, float)):
+                self._last_first_action_ms = float(first_action_ms)
+                self._stats["first_action_ms"] = float(first_action_ms)
             self._last_primary_error_reason = safe_primary_err
             if status == "done":
                 self._stats["succeeded"] += 1
@@ -3304,6 +5028,7 @@ class GuiAgentManager:
                 self._stats["emergency_stopped"] += 1
             else:
                 self._stats["failed"] += 1
+            total_stream_lines = int(self._stats.get("stream_lines_executed", 0))
 
         ev_status = {
             "done": "executed",
@@ -3332,6 +5057,9 @@ class GuiAgentManager:
                 "failover_used": bool(failover_events),
                 "requires_confirmation": requires_confirmation,
                 "round_ms": self._last_round_ms,
+                "first_action_ms": first_action_ms if isinstance(first_action_ms, (int, float)) else self._last_first_action_ms,
+                "stream_lines_executed": total_stream_lines,
+                "goal_stream_lines_executed": int(stream_lines_executed),
                 "primary_error_reason": safe_primary_err,
             },
         )
@@ -3349,6 +5077,8 @@ class GuiAgentManager:
             "failover_used": bool(failover_events),
             "failover_events": failover_events,
             "round_ms": self._last_round_ms,
+            "first_action_ms": first_action_ms if isinstance(first_action_ms, (int, float)) else self._last_first_action_ms,
+            "stream_lines_executed": int(stream_lines_executed),
             "primary_error_reason": safe_primary_err,
             "thoughts": thoughts,
         }

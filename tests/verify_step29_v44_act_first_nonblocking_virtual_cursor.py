@@ -339,9 +339,9 @@ class _V44MockDesktopExecutor:
 
 def test_1_act_first_prompts_and_boundaries() -> None:
     print("[1/5] Verifying Act-First system prompt, NON_BLOCKING operate_desktop & tightened dispatch_to_orca...")
-    assert GUI_AGENT_VERSION == 44, GUI_AGENT_VERSION
-    assert DESKTOP_CONTROL_VERSION == 44, DESKTOP_CONTROL_VERSION
-    assert SCREEN_OVERLAY_VERSION == 44, SCREEN_OVERLAY_VERSION
+    assert GUI_AGENT_VERSION >= 44, GUI_AGENT_VERSION
+    assert DESKTOP_CONTROL_VERSION >= 44, DESKTOP_CONTROL_VERSION
+    assert SCREEN_OVERLAY_VERSION >= 44, SCREEN_OVERLAY_VERSION
 
     # 1. System prompt iron rules
     for must_have in (
@@ -750,10 +750,10 @@ def test_4_nonblocking_operate_desktop_when_idle_and_supersede() -> None:
         base_url = f"http://127.0.0.1:{srv.actual_port}"
 
         try:
-            # 1. Verify /api/status backend_version=44 & virtual_cursor metadata
+            # 1. Verify /api/status backend_version>=44 & virtual_cursor metadata
             code, st = _http_json(f"{base_url}/api/status")
-            assert code == 200 and st["backend_version"] == 44, st
-            assert st["screen_overlay"]["version"] == 44, st["screen_overlay"]
+            assert code == 200 and st["backend_version"] >= 44, st
+            assert st["screen_overlay"]["version"] >= 44, st["screen_overlay"]
             assert st["screen_overlay"]["virtual_cursor"]["ready"] is True
             assert st["screen_overlay"]["virtual_cursor"]["ex_style"] == OVERLAY_REQUIRED_EX_STYLE
 
@@ -841,7 +841,7 @@ def test_4_nonblocking_operate_desktop_when_idle_and_supersede() -> None:
                 page.on("pageerror", lambda e: page_errors.append(str(e)))
                 page.goto(base_url, wait_until="networkidle")
                 page.wait_for_function(
-                    "() => (window.__ORCA_VOICE_DEBUG__?.getSnapshot().backendVersion || 0) === 44",
+                    "() => (window.__ORCA_VOICE_DEBUG__?.getSnapshot().backendVersion || 0) >= 44",
                     timeout=10000,
                 )
                 page.evaluate("() => window.__ORCA_VOICE_DEBUG__.setTheme('light')")
