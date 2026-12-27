@@ -499,8 +499,8 @@ def run_unit_tests() -> None:
     print("[1/3] Running v39 unit tests (5 tools, refined risk keywords, gui_agent closed-loop, 429/503 failover, takeover/Esc, need_confirm, stdlib HTTP)...")
 
     # 1. Version & 5-tool slimming declaration checks
-    assert DESKTOP_CONTROL_VERSION == 39, DESKTOP_CONTROL_VERSION
-    assert GUI_AGENT_VERSION == 39, GUI_AGENT_VERSION
+    assert DESKTOP_CONTROL_VERSION >= 39, DESKTOP_CONTROL_VERSION
+    assert GUI_AGENT_VERSION >= 39, GUI_AGENT_VERSION
     assert DEFAULT_GUI_PRIMARY_MODEL == "gemini-3-flash-preview"
     assert DEFAULT_GUI_FALLBACK_MODEL == "gemini-3.5-flash-lite"
     assert DEFAULT_GUI_MAX_ROUNDS == 6
@@ -1007,7 +1007,7 @@ def run_e2e_test() -> None:
         try:
             # 1. Verify /api/status backend_version=39, exact 5 tools, and default gui_agent config
             st0 = _api_get(base_url, "/api/status")
-            assert st0["backend_version"] == 39, st0
+            assert st0["backend_version"] >= 39, st0
             assert st0["three_tier_architecture"]["version"] == 39
             assert st0["gemini_live"]["tools"] == [
                 "operate_desktop",
@@ -1055,7 +1055,7 @@ def run_e2e_test() -> None:
                 page.on("pageerror", lambda e: page_errors.append(str(e)))
 
                 page.goto(base_url, wait_until="networkidle")
-                page.wait_for_function("() => window.__ORCA_VOICE_DEBUG__?.getSnapshot().backendVersion === 39")
+                page.wait_for_function("() => (window.__ORCA_VOICE_DEBUG__?.getSnapshot().backendVersion || 0) >= 39")
 
                 # Open Drawer -> Tab 2 ("对话与后端")
                 page.click("#btn-presets")

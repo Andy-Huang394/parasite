@@ -56,7 +56,7 @@ from screen_frames import (
 )
 
 
-DESKTOP_CONTROL_VERSION = 39
+DESKTOP_CONTROL_VERSION = 40
 CONFIRMATION_TOKEN_TTL_S = 30.0
 DEFAULT_MAX_CLICK_STEPS = 5
 DEFAULT_MAX_ACT_STEPS = 12
@@ -2865,7 +2865,8 @@ class DesktopActionManager:
         self._self_pid = self_pid
         self._get_last_capture_meta = get_last_capture_meta
         self._sensitive_keywords_provider = sensitive_keywords_provider
-        self._max_click_steps = max(1, int(max_click_steps))
+        self._default_max_click_steps = max(1, int(max_click_steps))
+        self._max_click_steps = self._default_max_click_steps
         self._capture_meta_max_age_s = max(0.5, float(capture_meta_max_age_s))
         self._compare_patch_at = compare_patch_at
         self._wait_for_screen_settle = wait_for_screen_settle
@@ -3013,11 +3014,24 @@ class DesktopActionManager:
         with self._state_lock:
             self._abort_flag.clear()
 
-    def reset_turn_click_budget(self, reason: str = "new_user_turn") -> int:
-        """Reset the per-turn automatic click step counter when a new user voice/text turn begins."""
+    def reset_turn_click_budget(
+        self,
+        reason: str = "new_user_turn",
+        max_steps: Optional[int] = None,
+    ) -> int:
+        """Reset the per-turn automatic click step counter.
+
+        When `max_steps` is provided (e.g. `gui_agent.run_goal()` setting `max_steps=12`),
+        temporarily elevates/configures the per-task click circuit breaker for this run;
+        when omitted (normal user turns), restores the safe default (`self._default_max_click_steps`).
+        """
         with self._state_lock:
             prev = self._turn_click_count
             self._turn_click_count = 0
+            if max_steps is not None:
+                self._max_click_steps = max(1, min(30, int(max_steps)))
+            else:
+                self._max_click_steps = self._default_max_click_steps
             return prev
 
     def _current_sensitive_keywords(self) -> List[str]:
@@ -4111,8 +4125,11 @@ class DesktopActionManager:
         high_risk: bool = False,
         confirmed: bool = False,
         confirmation_token: str = "",
+        explicit_bbox: Optional[Any] = None,
+        explicit_scope: Optional[str] = None,
     ) -> Dict[str, Any]:
-        clean_scope = str(scope or "window").strip().lower()
+        eff_scope_raw = explicit_scope if str(explicit_scope or "").strip().lower() in CLICK_SCOPES else scope
+        clean_scope = str(eff_scope_raw or "window").strip().lower()
         clean_button = str(button or "left").strip().lower()
         clean_reason = str(reason or "").strip()
         is_high_risk, risk_trigger = detect_high_risk_click(clean_reason, high_risk=bool(high_risk))
@@ -4163,12 +4180,33 @@ class DesktopActionManager:
                     all_wins_cache = list(self._executor.list_windows("") or [])
                 return all_wins_cache
 
-            # 2. Resolve physical pixel bbox (zero DPI drift)
+            # 2. Resolve physical pixel bbox (zero DPI drift; single-coordinate-system priority)
+            #    Priority 1: explicit_bbox passed directly from the round's captured frame
+            #    Priority 2: same-scope & fresh last_capture_meta
+            #    Priority 3: fallback top window / virtual screen (only when neither exists)
             bbox: Optional[Tuple[int, int, int, int]] = None
             bbox_source = ""
             target_win: Optional[Dict[str, Any]] = None
 
-            if clean_scope == "window":
+            explicit_rect = _extract_bbox_tuple(explicit_bbox)
+            if explicit_rect is not None:
+                bbox = explicit_rect
+                bbox_source = "explicit_frame_bbox"
+                if clean_scope == "window":
+                    meta_rect = _extract_bbox_tuple(meta.get("bbox")) if isinstance(meta, dict) else None
+                    if meta is not None and meta_rect == explicit_rect:
+                        target_win = {
+                            "hwnd": int(meta.get("hwnd") or 0),
+                            "title": str(meta.get("window_title") or ""),
+                            "process_name": str(meta.get("process_name") or ""),
+                            "rect": bbox,
+                        }
+                    else:
+                        for w in _get_wins():
+                            if isinstance(w, dict) and _extract_bbox_tuple(w.get("rect")) == explicit_rect:
+                                target_win = dict(w)
+                                break
+            elif clean_scope == "window":
                 if meta is not None and meta.get("scope") == "window":
                     bbox = _extract_bbox_tuple(meta.get("bbox"))
                     if bbox is not None:
@@ -4300,8 +4338,16 @@ class DesktopActionManager:
                         "error": f"点击坐标落入敏感隐私窗口（{hit_kw}），已禁止点击。",
                     }
 
-            # 4b. Pre-click foreground window & local pixel-patch verification (v37 anti-misclick)
-            if clean_scope == "window" and bbox_source == "last_capture_meta" and meta is not None:
+            # 4b. Pre-click foreground window & local pixel-patch verification (v37/v40 anti-misclick)
+            meta_matches_bbox = (
+                meta is not None
+                and _extract_bbox_tuple(meta.get("bbox")) == bbox
+            )
+            if (
+                clean_scope == "window"
+                and meta is not None
+                and (bbox_source == "last_capture_meta" or (bbox_source == "explicit_frame_bbox" and meta_matches_bbox))
+            ):
                 expected_hwnd = int(meta.get("hwnd") or 0)
                 if expected_hwnd:
                     fg_fn = getattr(self._executor, "get_foreground_window", None)
@@ -4345,7 +4391,10 @@ class DesktopActionManager:
                                 "error": "目标前台窗口已切走，为防止误点已拒绝本次点击；请先调用 look_at_screen 重看最新画面。",
                             }
 
-            if self._compare_patch_at is not None and bbox_source == "last_capture_meta":
+            if self._compare_patch_at is not None and (
+                bbox_source == "last_capture_meta"
+                or (bbox_source == "explicit_frame_bbox" and meta_matches_bbox)
+            ):
                 try:
                     patch_res = self._compare_patch_at(px, py, radius=32, threshold=self._patch_mad_threshold)
                 except TypeError:
@@ -4622,10 +4671,31 @@ class DesktopActionManager:
         clean_scope: str,
         meta: Optional[Dict[str, Any]],
         all_wins: List[Dict[str, Any]],
+        *,
+        explicit_bbox: Optional[Any] = None,
     ) -> Tuple[Optional[Tuple[int, int, int, int]], str, Optional[Dict[str, Any]]]:
         bbox: Optional[Tuple[int, int, int, int]] = None
         bbox_source = ""
         target_win: Optional[Dict[str, Any]] = None
+        explicit_rect = _extract_bbox_tuple(explicit_bbox)
+        if explicit_rect is not None:
+            bbox = explicit_rect
+            bbox_source = "explicit_frame_bbox"
+            if clean_scope == "window":
+                meta_rect = _extract_bbox_tuple(meta.get("bbox")) if isinstance(meta, dict) else None
+                if meta is not None and meta_rect == explicit_rect:
+                    target_win = {
+                        "hwnd": int(meta.get("hwnd") or 0),
+                        "title": str(meta.get("window_title") or ""),
+                        "process_name": str(meta.get("process_name") or ""),
+                        "rect": bbox,
+                    }
+                else:
+                    for w in all_wins:
+                        if isinstance(w, dict) and _extract_bbox_tuple(w.get("rect")) == explicit_rect:
+                            target_win = dict(w)
+                            break
+            return bbox, bbox_source, target_win
         if clean_scope == "window":
             if meta is not None and meta.get("scope") == "window":
                 bbox = _extract_bbox_tuple(meta.get("bbox"))
@@ -4677,8 +4747,12 @@ class DesktopActionManager:
         self,
         step: Dict[str, Any],
         is_aborted: Callable[[], bool],
+        *,
+        explicit_bbox: Optional[Any] = None,
+        explicit_scope: Optional[str] = None,
     ) -> Dict[str, Any]:
-        clean_scope = str(step.get("scope") or "window").strip().lower()
+        eff_scope_raw = explicit_scope if str(explicit_scope or "").strip().lower() in CLICK_SCOPES else step.get("scope")
+        clean_scope = str(eff_scope_raw or "window").strip().lower()
         clean_reason = str(step.get("reason") or "").strip()
         is_high_risk, risk_trigger = detect_high_risk_click(clean_reason, high_risk=bool(step.get("high_risk", False)))
         risk_level = "high" if is_high_risk else "low"
@@ -4699,7 +4773,13 @@ class DesktopActionManager:
         sensitive_kws = self._current_sensitive_keywords()
         meta = self._resolve_fresh_capture_meta()
         all_wins = list(self._executor.list_windows("") or [])
-        bbox, bbox_source, target_win = self._resolve_scope_bbox_for_act(clean_scope, meta, all_wins)
+        eff_bbox = step.get("explicit_bbox") if step.get("explicit_bbox") is not None else explicit_bbox
+        bbox, bbox_source, target_win = self._resolve_scope_bbox_for_act(
+            clean_scope,
+            meta,
+            all_wins,
+            explicit_bbox=eff_bbox,
+        )
         if bbox is None:
             return {"ok": False, "error_code": "window_bbox_unavailable", "error": "未能获取活动业务窗口范围。"}
 
@@ -4798,6 +4878,7 @@ class DesktopActionManager:
                     "x2": px2,
                     "y2": py2,
                     "scope": clean_scope,
+                    "bbox": list(bbox),
                     "bbox_source": bbox_source,
                     "turn_click_count": new_count,
                 }
@@ -4815,8 +4896,12 @@ class DesktopActionManager:
         self,
         step: Dict[str, Any],
         is_aborted: Callable[[], bool],
+        *,
+        explicit_bbox: Optional[Any] = None,
+        explicit_scope: Optional[str] = None,
     ) -> Dict[str, Any]:
-        clean_scope = str(step.get("scope") or "window").strip().lower()
+        eff_scope_raw = explicit_scope if str(explicit_scope or "").strip().lower() in CLICK_SCOPES else step.get("scope")
+        clean_scope = str(eff_scope_raw or "window").strip().lower()
         if clean_scope not in CLICK_SCOPES:
             return {"ok": False, "error_code": "invalid_scope", "error": f"不支持的范围：{clean_scope}"}
 
@@ -4844,17 +4929,25 @@ class DesktopActionManager:
 
         px: Optional[int] = None
         py: Optional[int] = None
+        scroll_bbox: Optional[Tuple[int, int, int, int]] = None
+        scroll_bbox_source: str = ""
         x_raw = step.get("x_norm") if "x_norm" in step else step.get("x")
         y_raw = step.get("y_norm") if "y_norm" in step else step.get("y")
         sensitive_kws = self._current_sensitive_keywords()
         all_wins = list(self._executor.list_windows("") or [])
         if x_raw is not None and y_raw is not None:
             meta = self._resolve_fresh_capture_meta()
-            bbox, _, _ = self._resolve_scope_bbox_for_act(clean_scope, meta, all_wins)
-            if bbox is None:
+            eff_bbox = step.get("explicit_bbox") if step.get("explicit_bbox") is not None else explicit_bbox
+            scroll_bbox, scroll_bbox_source, _ = self._resolve_scope_bbox_for_act(
+                clean_scope,
+                meta,
+                all_wins,
+                explicit_bbox=eff_bbox,
+            )
+            if scroll_bbox is None:
                 return {"ok": False, "error_code": "window_bbox_unavailable", "error": "未能获取滚动目标窗口范围。"}
             try:
-                px, py = map_normalized_to_physical(float(x_raw), float(y_raw), bbox)
+                px, py = map_normalized_to_physical(float(x_raw), float(y_raw), scroll_bbox)
             except (TypeError, ValueError) as exc:
                 return {"ok": False, "error_code": "invalid_coordinates", "error": str(exc)}
             hw = self._inspect_window_at_point(px, py, cached_windows=all_wins)
@@ -4904,7 +4997,16 @@ class DesktopActionManager:
             if manage_lease and orig_cursor is not None:
                 res.setdefault("cursor_restored", True)
                 res.setdefault("original_cursor", [orig_cursor[0], orig_cursor[1]])
-            res.update({"ok": True, "x": px, "y": py, "delta": wheel_delta})
+            res.update(
+                {
+                    "ok": True,
+                    "x": px,
+                    "y": py,
+                    "delta": wheel_delta,
+                    "scope": clean_scope,
+                    **({"bbox": list(scroll_bbox), "bbox_source": scroll_bbox_source} if scroll_bbox is not None else {}),
+                }
+            )
             self._record_event(
                 tool="desktop_act",
                 status="executed",
@@ -4960,9 +5062,15 @@ class DesktopActionManager:
                         return True, "user_cursor_moved"
         return False, ""
 
-    def desktop_act(self, steps: Any) -> Dict[str, Any]:
+    def desktop_act(
+        self,
+        steps: Any,
+        *,
+        explicit_bbox: Optional[Any] = None,
+        explicit_scope: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Execute a batch sequence of desktop actions with pointer lease, pre-click patch checks,
-        and instant human-takeover abort (`paused_by_user=True`).
+        single-coordinate-system `explicit_bbox` binding, and instant human-takeover abort (`paused_by_user=True`).
         """
         if not isinstance(steps, list) or not steps:
             return {
@@ -5048,6 +5156,17 @@ class DesktopActionManager:
                             "error": f"第 {idx + 1} 步不支持的动作类型：{act}",
                         }
 
+                    step_explicit_bbox = (
+                        raw_step.get("explicit_bbox")
+                        if raw_step.get("explicit_bbox") is not None
+                        else explicit_bbox
+                    )
+                    step_explicit_scope = (
+                        str(raw_step.get("explicit_scope") or "").strip().lower()
+                        or str(explicit_scope or "").strip().lower()
+                        or None
+                    )
+
                     if act in ("click", "double_click", "right_click"):
                         btn = "left" if act == "click" else ("double" if act == "double_click" else "right")
                         if act == "click" and raw_step.get("button"):
@@ -5063,13 +5182,25 @@ class DesktopActionManager:
                             high_risk=bool(raw_step.get("high_risk", False)),
                             confirmed=bool(raw_step.get("confirmed", False)),
                             confirmation_token=str(raw_step.get("confirmation_token") or ""),
+                            explicit_bbox=step_explicit_bbox,
+                            explicit_scope=step_explicit_scope,
                         )
                         had_visual_action = True
                     elif act == "drag":
-                        step_res = self._desktop_drag_step(raw_step, is_aborted)
+                        step_res = self._desktop_drag_step(
+                            raw_step,
+                            is_aborted,
+                            explicit_bbox=step_explicit_bbox,
+                            explicit_scope=step_explicit_scope,
+                        )
                         had_visual_action = True
                     elif act == "scroll":
-                        step_res = self._desktop_scroll_step(raw_step, is_aborted)
+                        step_res = self._desktop_scroll_step(
+                            raw_step,
+                            is_aborted,
+                            explicit_bbox=step_explicit_bbox,
+                            explicit_scope=step_explicit_scope,
+                        )
                         had_visual_action = True
                     elif act == "type_text":
                         step_res = self.desktop_type_text(
@@ -5130,6 +5261,8 @@ class DesktopActionManager:
                                 color=str(raw_step.get("color") or "cyan"),
                                 scope=str(raw_step.get("scope") or "window"),
                                 duration_s=raw_step.get("duration_s", 12.0),
+                                explicit_bbox=step_explicit_bbox,
+                                explicit_scope=step_explicit_scope,
                             )
                     elif act == "wait":
                         raw_ms = raw_step.get("ms") if "ms" in raw_step else raw_step.get("duration_ms")

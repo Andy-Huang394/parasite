@@ -4854,7 +4854,7 @@ class VoiceCompanionBridge:
             )
             return {
                 "type": "init",
-                "backend_version": 39,
+                "backend_version": 40,
                 "voice_engine_mode": self.voice_engine.voice_engine_mode,
                 "gemini_live": self.get_gemini_live_snapshot(),
                 "desktop_control": self.get_desktop_control_snapshot(),

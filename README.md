@@ -57,6 +57,10 @@
 
 ## 核心亮点
 
+- **v40 GUI 引擎单坐标系零偏移契约、视觉超时/观测性精修与 12 次自救点击预算（`backend_version=40`）**：
+  - **单坐标系零偏移契约（`gui_agent.py` + `desktop_actions.py` + `screen_frames.py` + `screen_overlay.py`）**：彻底根治 `screen` 截帧与默认 `window` 点击 `scope` 不一致导致回退 `fallback_top_window` 产生 100+ 像素漂移的问题；`gui_agent` 每轮截帧后提取该帧精确物理 `frame_bbox=[left, top, right, bottom]` 与 `frame_scope`，直接通过 `explicit_bbox` / `explicit_scope` 透传给本轮 `desktop_act` 的全部 `click` / `double_click` / `right_click` / `drag` / `scroll` / `annotate` 步骤（`bbox_source="explicit_frame_bbox"` 优先级最高）；目标应用在前台时优先截 `scope="window"`（字更大、标尺更细），桌面/跨窗场景自动用 `scope="screen"`，且 0–1000 网格标尺绘制（`compute_grid_ruler_pixel`）与物理像素映射在高 DPI 非零偏移窗口下保持 0 像素误差。
+  - **视觉请求稳定性与可观测性（`gui_agent.py`）**：核验 `gemini-3-flash-preview` 带图请求原生兼容 `inlineData`、`responseMimeType="application/json"` 与 `thinkingConfig={"thinkingLevel": "low"}`（温态单轮约 2.5–2.8s），将 `maxOutputTokens` 提升至 2048 防止思考+JSON 截断，细化单轮主/备超时预算并在 `audit_log`、`gui_agent.last_event` 与 `/api/status` 中记录脱敏后的 `primary_error_reason` 与每轮 `round_ms` 耗时。
+  - **GUI 任务 12 次自救点击预算**：`gui_agent.run_goal()` 每次启动新目标时显式调用 `reset_turn_click_budget(max_steps=12)`，让多步操作与纠偏自救不再被 5 次上限熔断拦死，同时保持普通单次非 `gui_agent` 调用的 5 次安全上限不变。
 - **并列双语音引擎一键切换（本地双脑模式 ↔ Gemini Live 全双工 · v39 嘴脑分离）**：默认使用**本地双脑模式**（CPU ASR + Breeze TTS + 三层双脑），可在设置抽屉第 2 页顶部液态墨滴滑块一键切换为 **Gemini Live 全双工**（基于 `aiohttp` WebSocket 直连 `BidiGenerateContent`）：16kHz PCM ~100ms 块实时直推、24kHz PCM 零转码直通播放与电平驱动（不占 Breeze 显存、不占本地 ASR CPU）、实时双语字幕与毫秒级打断清空；v39 采用 **Skydive / sayhand 同款「嘴脑分离」架构**，将 Gemini Live 注册工具大瘦身至 **5 项清晰高层工具**（`operate_desktop`、`look_at_screen`、`dispatch_to_orca`、`check_orca_progress`、`steer_or_cancel_orca`），让实时音频模型专注极速语音对话与高层意图理解。
 - **v39 独立通用视觉 GUI 操控引擎（`gui_agent.py` · 免费双模型自动兜底 + 高风险误拦截修复）**：
   - **嘴脑分离视觉闭环（`operate_desktop`）**：将一切桌面 GUI 操控（开/关/最小化/最大化/分屏窗口、搜歌播放、点击打字、网页搜索、透明点击穿透屏幕画框标注）统一交由独立的通用视觉引擎 `gui_agent.py` 闭环执行（支持最多 6 轮、总限时 30s 的「带 0–1000 标尺截帧 → 结构化 JSON 决策 → `desktop_act` 安全执行 → 再次看新图视觉验收」闭环，单步媒体键/快捷窗口/显式关窗内置零视觉开销快速路径；执行期间圆脸小人自动切到深度思考问号 `?` 表情，抽屉 Tab 2 实时展示当前轮次与模型名）。

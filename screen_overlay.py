@@ -43,7 +43,7 @@ from screen_frames import (
 )
 
 
-SCREEN_OVERLAY_VERSION = 38
+SCREEN_OVERLAY_VERSION = 40
 SCREEN_OVERLAY_TOOL_NAME = "desktop_annotate"
 SCREEN_OVERLAY_TOOL_NAMES: Tuple[str, ...] = (SCREEN_OVERLAY_TOOL_NAME,)
 
@@ -1005,7 +1005,15 @@ class ScreenOverlayManager:
                 return None
         return get_standalone_last_capture_meta()
 
-    def _resolve_scope_bbox(self, scope: str) -> Tuple[Tuple[int, int, int, int], str]:
+    def _resolve_scope_bbox(
+        self,
+        scope: str,
+        *,
+        explicit_bbox: Optional[Any] = None,
+    ) -> Tuple[Tuple[int, int, int, int], str]:
+        eb = _extract_bbox_tuple(explicit_bbox)
+        if eb is not None:
+            return eb, "explicit_frame_bbox"
         meta = self._get_capture_meta()
         if scope == "window":
             if isinstance(meta, dict) and meta.get("scope") == "window":
@@ -1214,6 +1222,8 @@ class ScreenOverlayManager:
         color: str = "cyan",
         scope: str = "window",
         duration_s: Any = DEFAULT_ANNOTATE_DURATION_S,
+        explicit_bbox: Optional[Any] = None,
+        explicit_scope: Optional[str] = None,
     ) -> Dict[str, Any]:
         clean_action = str(action or "").strip().lower()
         if clean_action not in ANNOTATE_ACTIONS:
@@ -1225,7 +1235,8 @@ class ScreenOverlayManager:
         if clean_action == "clear":
             return self.clear(reason="tool_clear")
 
-        clean_scope = str(scope or "window").strip().lower()
+        eff_scope_raw = explicit_scope if str(explicit_scope or "").strip().lower() in ANNOTATE_SCOPES else scope
+        clean_scope = str(eff_scope_raw or "window").strip().lower()
         if clean_scope not in ANNOTATE_SCOPES:
             return {
                 "ok": False,
@@ -1269,7 +1280,7 @@ class ScreenOverlayManager:
         except ValueError as exc:
             return {"ok": False, "error_code": "invalid_coordinates", "error": str(exc)}
 
-        bbox, bbox_source = self._resolve_scope_bbox(clean_scope)
+        bbox, bbox_source = self._resolve_scope_bbox(clean_scope, explicit_bbox=explicit_bbox)
         px1, py1 = map_norm_point(nx1, ny1, bbox)
         px2, py2 = map_norm_point(nx2, ny2, bbox)
         rgb, color_hex = parse_overlay_color(color)

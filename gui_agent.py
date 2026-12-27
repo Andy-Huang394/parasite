@@ -53,12 +53,13 @@ from desktop_actions import (
 from screen_frames import ScreenVisionManager, normalize_scope
 
 
-GUI_AGENT_VERSION = 39
+GUI_AGENT_VERSION = 40
 OPERATE_DESKTOP_TOOL_NAME = "operate_desktop"
 
 DEFAULT_GUI_PRIMARY_MODEL = "gemini-3-flash-preview"
 DEFAULT_GUI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_GUI_MAX_ROUNDS = 6
+DEFAULT_GUI_MAX_CLICK_STEPS = 12
 DEFAULT_GUI_TIMEOUT_S = 30.0
 DEFAULT_GUI_THINKING_LEVEL = "low"
 DEFAULT_GUI_CONFIRM_TTL_S = 30.0
@@ -113,8 +114,9 @@ GUI_AGENT_VISION_SYSTEM_PROMPT = (
     '- {"action": "annotate", "annotate_action": "draw_box|draw_arrow|label|clear", "x1": 100, "y1": 100, "x2": 300, "y2": 200, "text": "标注说明", "color": "cyan", "scope": "window"}\n'
     '- {"action": "wait", "ms": 600}\n\n'
     "【通用桌面交互常识与严守准则（绝不假设任何固定 App 坐标）】\n"
-    "1. 坐标精准读数：严格对照截图四边 0-1000 红色坐标网格标尺（100 间隔红线、50 间隔四边刻度、上/左 100..900 数字胶囊）"
-    "读出目标中心精确到十位数的坐标（例如 x=315, y=42，绝不瞎估整百）。\n"
+    "1. 坐标精准读数与单坐标系绑定：严格对照当前这张截图四边的 0-1000 红色坐标网格标尺"
+    "（100 间隔红线、50 间隔四边刻度、上/左 100..900 数字胶囊）读出目标中心精确到十位数的坐标"
+    "（例如 x=315, y=42，绝不瞎估整百）；执行层会自动把你输出的坐标严格绑定到本轮截帧的精确物理边界，无需手动换算 scope。\n"
     "2. 列表优先双击：在桌面软件列表（如音乐软件歌曲列表、文件资源管理器列表、播放列表）触发播放或打开条目时，"
     "优先使用 `double_click` 双击目标行，而不是反复单击。\n"
     "3. 搜索框一步连招：在搜索框或输入框内搜内容时，优先合并为一步连招："
@@ -259,6 +261,86 @@ def parse_vision_plan_json(raw: Any) -> Dict[str, Any]:
     }
 
 
+_SECRET_SANITIZE_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"AIza[0-9A-Za-z\-_]{10,}"),
+    re.compile(r"sk-[0-9A-Za-z\-_]{10,}"),
+    re.compile(r"(?i)bearer\s+[0-9A-Za-z\-_.~+/=]{8,}"),
+    re.compile(r"(?i)(?:api[_-]?key|x-goog-api-key|key)\s*[:=]\s*[^\s&'\",;}{]+"),
+)
+
+
+def _sanitize_vision_error(exc_or_msg: Any, api_key: str = "") -> str:
+    """Return a concise, secret-free error summary safe for audit_log and last_event."""
+    raw = str(exc_or_msg or "").strip()
+    if not raw:
+        return ""
+    if api_key:
+        raw = raw.replace(api_key, "***")
+    for pat in _SECRET_SANITIZE_PATTERNS:
+        raw = pat.sub("***", raw)
+    raw = re.sub(r"\s+", " ", raw).strip()
+    return raw[:180]
+
+
+def build_vision_request_payload(
+    *,
+    prompt_text: str,
+    jpeg_bytes: bytes,
+    thinking_level: str = DEFAULT_GUI_THINKING_LEVEL,
+    use_thinking: bool = True,
+) -> Dict[str, Any]:
+    """Construct the Gemini v1beta `:generateContent` multimodal JSON payload."""
+    img_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+    gen_cfg: Dict[str, Any] = {
+        "responseMimeType": "application/json",
+        "temperature": 0.1,
+        "maxOutputTokens": 2048,
+    }
+    if use_thinking and thinking_level:
+        gen_cfg["thinkingConfig"] = {"thinkingLevel": thinking_level}
+    return {
+        "systemInstruction": {
+            "parts": [{"text": GUI_AGENT_VISION_SYSTEM_PROMPT}],
+        },
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {"text": prompt_text},
+                    {
+                        "inlineData": {
+                            "mimeType": "image/jpeg",
+                            "data": img_b64,
+                        }
+                    },
+                ],
+            }
+        ],
+        "generationConfig": gen_cfg,
+    }
+
+
+def _extract_frame_bbox_list(cap: Dict[str, Any]) -> Optional[List[int]]:
+    """Extract canonical physical `[left, top, right, bottom]` list from a capture result."""
+    meta = cap.get("capture_meta") if isinstance(cap.get("capture_meta"), dict) else {}
+    for cand in (meta.get("bbox_list"), meta.get("bbox"), cap.get("frame_bbox"), cap.get("bbox")):
+        if isinstance(cand, dict):
+            try:
+                l, t, r, b = int(cand["left"]), int(cand["top"]), int(cand["right"]), int(cand["bottom"])
+            except (KeyError, TypeError, ValueError):
+                continue
+        elif isinstance(cand, (list, tuple)) and len(cand) == 4:
+            try:
+                l, t, r, b = int(cand[0]), int(cand[1]), int(cand[2]), int(cand[3])
+            except (TypeError, ValueError):
+                continue
+        else:
+            continue
+        if (r - l) >= 16 and (b - t) >= 16:
+            return [l, t, r, b]
+    return None
+
+
 def _is_retryable_vision_error(exc: Exception) -> Tuple[bool, str]:
     if isinstance(exc, HTTPStatusError):
         code = int(exc.status_code)
@@ -313,6 +395,14 @@ class _PendingGuiConfirmation:
     intercepted_step_index: int
     created_at: float
     expires_at: float
+    frame_bbox: Optional[List[int]] = None
+    frame_scope: str = ""
+
+
+_DESKTOP_WIDE_GOAL_RE = re.compile(
+    r"(?:整个屏幕|全屏|整个桌面|桌面上|桌面图标|任务栏|多窗口|跨窗口|所有窗口|全部窗口|full\s*screen|entire\s*screen|desktop\s*icon)",
+    re.I,
+)
 
 
 # ── Conservative Zero-Vision Fast-Path Patterns (single-intent unambiguous commands only) ──
@@ -443,6 +533,8 @@ class GuiAgentManager:
         self._last_rounds: int = 0
         self._last_model_used: str = ""
         self._last_message: str = ""
+        self._last_round_ms: Optional[float] = None
+        self._last_primary_error_reason: str = ""
         self._last_event: Optional[Dict[str, Any]] = None
         self._audit_log: Deque[Dict[str, Any]] = deque(maxlen=MAX_GUI_AUDIT_LOG)
         self._stats: Dict[str, int] = {
@@ -679,8 +771,12 @@ class GuiAgentManager:
                 "last_rounds": self._last_rounds,
                 "last_model_used": self._last_model_used,
                 "last_message": self._last_message,
+                "last_round_ms": self._last_round_ms,
+                "last_primary_error_reason": self._last_primary_error_reason,
+                "max_click_steps": DEFAULT_GUI_MAX_CLICK_STEPS,
                 "pending_confirmation_count": len(self._pending_confirmations),
                 "last_event": dict(self._last_event) if self._last_event else None,
+                "recent_events": list(self._audit_log)[:10],
                 "stats": dict(self._stats),
             }
 
@@ -708,37 +804,14 @@ class GuiAgentManager:
 
         clean_model = _strip_model_prefix(model)
         endpoint = f"{base}/models/{clean_model}:generateContent"
-        img_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
 
         def _invoke(use_thinking: bool) -> Dict[str, Any]:
-            gen_cfg: Dict[str, Any] = {
-                "responseMimeType": "application/json",
-                "temperature": 0.1,
-                "maxOutputTokens": 1024,
-            }
-            if use_thinking and thinking_level:
-                gen_cfg["thinkingConfig"] = {"thinkingLevel": thinking_level}
-
-            body_obj = {
-                "systemInstruction": {
-                    "parts": [{"text": GUI_AGENT_VISION_SYSTEM_PROMPT}],
-                },
-                "contents": [
-                    {
-                        "role": "user",
-                        "parts": [
-                            {"text": prompt_text},
-                            {
-                                "inlineData": {
-                                    "mimeType": "image/jpeg",
-                                    "data": img_b64,
-                                }
-                            },
-                        ],
-                    }
-                ],
-                "generationConfig": gen_cfg,
-            }
+            body_obj = build_vision_request_payload(
+                prompt_text=prompt_text,
+                jpeg_bytes=jpeg_bytes,
+                thinking_level=thinking_level,
+                use_thinking=use_thinking,
+            )
             payload = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
             headers = {
                 "Content-Type": "application/json",
@@ -759,7 +832,7 @@ class GuiAgentManager:
                 raw_bytes = resp.read(2 * 1024 * 1024)
                 raw_text = raw_bytes.decode("utf-8", "replace")
                 if resp.status != 200:
-                    safe_body = raw_text[:600].replace(api_key, "***") if api_key else raw_text[:600]
+                    safe_body = _sanitize_vision_error(raw_text[:600], api_key=api_key)
                     raise HTTPStatusError(
                         resp.status,
                         f"GUI 视觉模型（{clean_model}）返回 HTTP {resp.status}：{safe_body}",
@@ -781,7 +854,7 @@ class GuiAgentManager:
             if thinking_level and _is_thinking_config_unsupported_error(exc):
                 return _invoke(False)
             if api_key and api_key in str(exc):
-                raise RuntimeError(str(exc).replace(api_key, "***")) from None
+                raise RuntimeError(_sanitize_vision_error(exc, api_key=api_key)) from None
             raise
 
     def _call_vision_with_failover(
@@ -793,7 +866,7 @@ class GuiAgentManager:
         meta: Dict[str, Any],
         timeout_s: float,
         abort_token: AbortToken,
-    ) -> Tuple[Dict[str, Any], str, Optional[Dict[str, Any]]]:
+    ) -> Tuple[Dict[str, Any], str, Optional[Dict[str, Any]], Dict[str, Any]]:
         with self._lock:
             primary = self.config.primary_model or DEFAULT_GUI_PRIMARY_MODEL
             fallback = self.config.fallback_model or ""
@@ -803,14 +876,27 @@ class GuiAgentManager:
         if fallback and fallback != primary:
             models_to_try.append(fallback)
 
+        api_key_for_redact, _ = self._resolve_api_key()
         failover_info: Optional[Dict[str, Any]] = None
         last_exc: Optional[Exception] = None
+        primary_error_reason = ""
+        t_round_start = time.perf_counter()
+        primary_ms: Optional[float] = None
+        fallback_ms: Optional[float] = None
 
         for idx, model_id in enumerate(models_to_try):
             if abort_token.is_cancelled():
                 raise RequestAbortedError(abort_token.reason or "emergency_stop")
             with self._lock:
                 self._current_model = model_id
+
+            elapsed_round_s = time.perf_counter() - t_round_start
+            if idx == 0 and len(models_to_try) > 1 and timeout_s > 6.0:
+                attempt_timeout = max(min(timeout_s, 8.0), min(timeout_s * 0.7, 14.0))
+            else:
+                attempt_timeout = max(2.0, min(timeout_s - elapsed_round_s, 15.0))
+
+            t_attempt = time.perf_counter()
             try:
                 if self._vision_caller is not None:
                     raw_out = self._vision_caller(
@@ -820,7 +906,7 @@ class GuiAgentManager:
                         jpeg_bytes=jpeg_bytes,
                         meta=dict(meta),
                         thinking_level=thinking_level,
-                        timeout_s=timeout_s,
+                        timeout_s=attempt_timeout,
                     )
                     plan = parse_vision_plan_json(raw_out)
                 else:
@@ -829,21 +915,43 @@ class GuiAgentManager:
                         prompt_text=prompt_text,
                         jpeg_bytes=jpeg_bytes,
                         thinking_level=thinking_level,
-                        timeout_s=timeout_s,
+                        timeout_s=attempt_timeout,
                         abort_token=abort_token,
                     )
-                return plan, model_id, failover_info
+                attempt_ms = round((time.perf_counter() - t_attempt) * 1000.0, 1)
+                if idx == 0:
+                    primary_ms = attempt_ms
+                else:
+                    fallback_ms = attempt_ms
+                round_ms = round((time.perf_counter() - t_round_start) * 1000.0, 1)
+                round_meta = {
+                    "round_ms": round_ms,
+                    "primary_ms": primary_ms,
+                    "fallback_ms": fallback_ms,
+                    "primary_error_reason": primary_error_reason,
+                }
+                return plan, model_id, failover_info, round_meta
             except RequestAbortedError:
                 raise
             except Exception as exc:
+                attempt_ms = round((time.perf_counter() - t_attempt) * 1000.0, 1)
+                if idx == 0:
+                    primary_ms = attempt_ms
+                else:
+                    fallback_ms = attempt_ms
                 last_exc = exc
                 retryable, reason = _is_retryable_vision_error(exc)
+                safe_err = _sanitize_vision_error(exc, api_key=api_key_for_redact)
+                if idx == 0:
+                    primary_error_reason = f"{reason}: {safe_err}" if safe_err else reason
                 if idx == 0 and len(models_to_try) > 1 and retryable:
                     failover_info = {
                         "from_model": model_id,
                         "to_model": models_to_try[1],
                         "reason": reason,
-                        "error": str(exc)[:180],
+                        "primary_error_reason": primary_error_reason,
+                        "primary_ms": primary_ms,
+                        "error": safe_err,
                     }
                     with self._lock:
                         self._stats["failovers"] += 1
@@ -853,7 +961,10 @@ class GuiAgentManager:
                         model=models_to_try[1],
                         goal=str(meta.get("goal") or ""),
                         summary=f"GUI 引擎 第 {round_idx}/{self.config.max_rounds} 轮 · {model_id} 触发 {reason}，自动切至 {models_to_try[1]}",
-                        detail=failover_info,
+                        detail={
+                            **failover_info,
+                            "round_ms": round((time.perf_counter() - t_round_start) * 1000.0, 1),
+                        },
                     )
                     continue
                 raise
@@ -876,6 +987,7 @@ class GuiAgentManager:
     ) -> str:
         meta = cap.get("capture_meta") if isinstance(cap.get("capture_meta"), dict) else {}
         bbox = meta.get("bbox") or {}
+        frame_bbox_list = _extract_frame_bbox_list(cap)
         win_title = str(cap.get("window_title") or meta.get("window_title") or "")
         proc_name = str(meta.get("process_name") or "")
         scope = str(cap.get("scope") or "window")
@@ -883,7 +995,7 @@ class GuiAgentManager:
             f"用户目标 (goal): {goal}",
             f"目标应用提示 (app_hint): {app_hint or '无'}",
             f"当前轮次: 第 {round_idx}/{max_rounds} 轮",
-            f"当前截图范围: {scope}（分辨率 {cap.get('width', 0)}x{cap.get('height', 0)}，四边已叠加 0-1000 坐标标尺）",
+            f"当前截图范围 (单坐标系锁定): scope={scope}, frame_bbox={json.dumps(frame_bbox_list or bbox, ensure_ascii=False)}（分辨率 {cap.get('width', 0)}x{cap.get('height', 0)}，四边已叠加 0-1000 坐标标尺）",
             f"当前前台业务窗口: title={win_title!r}, process={proc_name!r}, bbox={json.dumps(bbox, ensure_ascii=False)}",
         ]
         if user_confirmed:
@@ -1147,6 +1259,11 @@ class GuiAgentManager:
             }
 
         with self._run_lock:
+            # v40: Explicitly reset & elevate per-goal click budget to 12 so self-recovery never hits the 5-click wall
+            self.desktop_actions.reset_turn_click_budget(
+                reason="gui_agent_run_goal",
+                max_steps=DEFAULT_GUI_MAX_CLICK_STEPS,
+            )
             return self._run_visual_loop(
                 goal=clean_goal,
                 app_hint=clean_hint,
@@ -1155,6 +1272,24 @@ class GuiAgentManager:
                 resumed_confirm=resumed_confirm,
                 scope=scope,
             )
+
+    def _choose_initial_scope(self, requested_scope: Optional[str], goal: str, app_hint: str) -> str:
+        """Prefer `window` when a target business app window is visible (sharper text & exact window lock);
+        use `screen` for explicit screen requests or desktop/cross-window tasks.
+        """
+        if requested_scope is not None and str(requested_scope).strip().lower() in ("window", "screen"):
+            return normalize_scope(requested_scope)
+        if _DESKTOP_WIDE_GOAL_RE.search(goal or ""):
+            return "screen"
+        peek_fn = getattr(self.screen_vision, "peek_top_business_window", None)
+        if callable(peek_fn):
+            try:
+                top_win = peek_fn()
+                if isinstance(top_win, dict) and top_win.get("rect"):
+                    return "window"
+            except Exception:
+                pass
+        return normalize_scope(None, default=self.screen_vision.default_scope)
 
     def _run_visual_loop(
         self,
@@ -1196,10 +1331,13 @@ class GuiAgentManager:
         history: List[Dict[str, Any]] = []
         thoughts: List[str] = []
         failover_events: List[Dict[str, Any]] = []
+        round_timings_ms: List[float] = []
+        last_round_ms: Optional[float] = None
+        last_primary_error_reason: str = ""
         model_used = primary_model
         rounds_done = 0
         start_ts = time.monotonic()
-        eff_scope = normalize_scope(scope, default=self.screen_vision.default_scope)
+        eff_scope = self._choose_initial_scope(scope, goal, app_hint)
 
         self._set_active_state(True, goal=goal, round_idx=1, model=primary_model)
         self._emit_event(
@@ -1224,10 +1362,20 @@ class GuiAgentManager:
 
                 # For vision-model-originated confirmation, temporarily approve high-risk confirmation
                 # inside desktop_act because the user explicitly confirmed this exact GUI token.
+                resumed_bbox = resumed_confirm.frame_bbox
+                resumed_scope = resumed_confirm.frame_scope or None
                 if resumed_confirm.source == "vision_model":
-                    act_res = self._exec_steps_user_confirmed(prep_steps)
+                    act_res = self._exec_steps_user_confirmed(
+                        prep_steps,
+                        explicit_bbox=resumed_bbox,
+                        explicit_scope=resumed_scope,
+                    )
                 else:
-                    act_res = self.desktop_actions.desktop_act(prep_steps)
+                    act_res = self.desktop_actions.desktop_act(
+                        prep_steps,
+                        explicit_bbox=resumed_bbox,
+                        explicit_scope=resumed_scope,
+                    )
 
                 steps_executed.extend(prep_steps)
                 evidence.append({"round": 0, "resumed_confirmed": True, "result": act_res})
@@ -1332,7 +1480,12 @@ class GuiAgentManager:
                         extra={"blocked": bool(cap.get("blocked")), "error_code": err_code},
                     )
 
-                # 2) Build prompt & invoke vision model (with automatic primary -> fallback failover)
+                # 2) Lock single-coordinate-system contract for this round (frame_scope + physical frame_bbox)
+                frame_meta = cap.get("capture_meta") if isinstance(cap.get("capture_meta"), dict) else {}
+                frame_scope = normalize_scope(frame_meta.get("scope") or cap.get("scope"), default=eff_scope)
+                frame_bbox = _extract_frame_bbox_list(cap)
+
+                # Build prompt & invoke vision model (with automatic primary -> fallback failover)
                 prompt_text = self._build_round_prompt(
                     goal=goal,
                     app_hint=app_hint,
@@ -1345,17 +1498,18 @@ class GuiAgentManager:
                 call_meta = {
                     "goal": goal,
                     "app_hint": app_hint,
-                    "scope": cap.get("scope", eff_scope),
+                    "scope": frame_scope,
                     "window_title": cap.get("window_title", ""),
-                    "process_name": (cap.get("capture_meta") or {}).get("process_name", ""),
-                    "bbox": (cap.get("capture_meta") or {}).get("bbox"),
+                    "process_name": frame_meta.get("process_name", ""),
+                    "bbox": frame_meta.get("bbox"),
+                    "frame_bbox": frame_bbox,
                     "width": cap.get("width", 0),
                     "height": cap.get("height", 0),
                     "grid_overlay": bool(cap.get("grid_overlay", True)),
                 }
 
                 try:
-                    plan, used_this_round, fo = self._call_vision_with_failover(
+                    plan, used_this_round, fo, round_meta = self._call_vision_with_failover(
                         round_idx=round_idx,
                         prompt_text=prompt_text,
                         jpeg_bytes=cap["jpeg_bytes"],
@@ -1375,24 +1529,36 @@ class GuiAgentManager:
                         evidence=evidence,
                         thoughts=thoughts,
                         failover_events=failover_events,
+                        round_ms=last_round_ms,
+                        primary_error_reason=last_primary_error_reason,
                         extra={"emergency_stopped": True, "aborted": True, "error_code": "emergency_stopped"},
                     )
                 except Exception as exc:
+                    api_key_redact, _ = self._resolve_api_key()
+                    safe_err = _sanitize_vision_error(exc, api_key=api_key_redact)
+                    last_primary_error_reason = safe_err
                     return self._finalize_result(
                         goal=goal,
                         ok=False,
                         status="failed",
-                        message=f"视觉模型调用失败：{str(exc)[:180]}",
+                        message=f"视觉模型调用失败：{safe_err}",
                         rounds=rounds_done,
                         model_used=model_used,
                         steps_executed=steps_executed,
                         evidence=evidence,
                         thoughts=thoughts,
                         failover_events=failover_events,
+                        round_ms=last_round_ms,
+                        primary_error_reason=safe_err,
                         extra={"error_code": "vision_call_failed"},
                     )
 
                 model_used = used_this_round
+                last_round_ms = round_meta.get("round_ms")
+                if isinstance(last_round_ms, (int, float)):
+                    round_timings_ms.append(float(last_round_ms))
+                if round_meta.get("primary_error_reason"):
+                    last_primary_error_reason = str(round_meta["primary_error_reason"])
                 if fo is not None:
                     failover_events.append(fo)
 
@@ -1428,9 +1594,17 @@ class GuiAgentManager:
                     goal=goal,
                     summary=(
                         f"GUI 引擎 第 {round_idx}/{max_rounds} 轮 · {model_used}"
+                        + (f" ({last_round_ms:.0f}ms)" if isinstance(last_round_ms, (int, float)) else "")
                         + (f"：{plan_thought[:56]}" if plan_thought else "")
                     ),
-                    detail={"status": plan_status, "planned_steps": len(plan_steps)},
+                    detail={
+                        "status": plan_status,
+                        "planned_steps": len(plan_steps),
+                        "frame_scope": frame_scope,
+                        "frame_bbox": frame_bbox,
+                        "round_ms": last_round_ms,
+                        "primary_error_reason": round_meta.get("primary_error_reason", ""),
+                    },
                 )
 
                 # 3) Terminal statuses from vision model
@@ -1446,6 +1620,9 @@ class GuiAgentManager:
                         evidence=evidence,
                         thoughts=thoughts,
                         failover_events=failover_events,
+                        round_ms=last_round_ms,
+                        primary_error_reason=last_primary_error_reason,
+                        extra={"round_timings_ms": round_timings_ms},
                     )
 
                 if plan_status == "failed":
@@ -1460,6 +1637,9 @@ class GuiAgentManager:
                         evidence=evidence,
                         thoughts=thoughts,
                         failover_events=failover_events,
+                        round_ms=last_round_ms,
+                        primary_error_reason=last_primary_error_reason,
+                        extra={"round_timings_ms": round_timings_ms},
                     )
 
                 if plan_status == "need_confirm":
@@ -1495,6 +1675,8 @@ class GuiAgentManager:
                                 intercepted_step_index=0,
                                 created_at=now_m,
                                 expires_at=now_m + self._confirmation_ttl_s,
+                                frame_bbox=list(frame_bbox) if frame_bbox else None,
+                                frame_scope=frame_scope,
                             )
                         return self._finalize_result(
                             goal=goal,
@@ -1531,9 +1713,17 @@ class GuiAgentManager:
                     continue
 
                 if confirmed and resumed_confirm is not None:
-                    act_res = self._exec_steps_user_confirmed(plan_steps)
+                    act_res = self._exec_steps_user_confirmed(
+                        plan_steps,
+                        explicit_bbox=frame_bbox,
+                        explicit_scope=frame_scope,
+                    )
                 else:
-                    act_res = self.desktop_actions.desktop_act(plan_steps)
+                    act_res = self.desktop_actions.desktop_act(
+                        plan_steps,
+                        explicit_bbox=frame_bbox,
+                        explicit_scope=frame_scope,
+                    )
 
                 completed_cnt = int(act_res.get("completed_steps") or 0)
                 if act_res.get("ok"):
@@ -1607,6 +1797,8 @@ class GuiAgentManager:
                                 intercepted_step_index=stopped_idx,
                                 created_at=now_m,
                                 expires_at=now_m + self._confirmation_ttl_s,
+                                frame_bbox=list(frame_bbox) if frame_bbox else None,
+                                frame_scope=frame_scope,
                             )
                     return self._finalize_result(
                         goal=goal,
@@ -1651,7 +1843,9 @@ class GuiAgentManager:
                 evidence=evidence,
                 thoughts=thoughts,
                 failover_events=failover_events,
-                extra={"error_code": "max_rounds_exceeded"},
+                round_ms=last_round_ms,
+                primary_error_reason=last_primary_error_reason,
+                extra={"error_code": "max_rounds_exceeded", "round_timings_ms": round_timings_ms},
             )
         finally:
             with self._lock:
@@ -1661,13 +1855,23 @@ class GuiAgentManager:
                     pass
             self._set_active_state(False)
 
-    def _exec_steps_user_confirmed(self, steps: List[Dict[str, Any]]) -> Dict[str, Any]:
+    def _exec_steps_user_confirmed(
+        self,
+        steps: List[Dict[str, Any]],
+        *,
+        explicit_bbox: Optional[Any] = None,
+        explicit_scope: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Execute steps explicitly confirmed by user via GUI Agent's 30s token."""
         prev_confirm = self.desktop_actions.confirm_high_risk
         try:
             with self.desktop_actions._state_lock:
                 self.desktop_actions.confirm_high_risk = False
-            return self.desktop_actions.desktop_act(steps)
+            return self.desktop_actions.desktop_act(
+                steps,
+                explicit_bbox=explicit_bbox,
+                explicit_scope=explicit_scope,
+            )
         finally:
             with self.desktop_actions._state_lock:
                 self.desktop_actions.confirm_high_risk = prev_confirm
@@ -1687,14 +1891,19 @@ class GuiAgentManager:
         failover_events: List[Dict[str, Any]],
         requires_confirmation: bool = False,
         confirmation_token: str = "",
+        round_ms: Optional[float] = None,
+        primary_error_reason: str = "",
         extra: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        safe_primary_err = _sanitize_vision_error(primary_error_reason)
         with self._lock:
             self._last_goal = goal[:120]
             self._last_status = status
             self._last_rounds = int(rounds)
             self._last_model_used = str(model_used or "")
             self._last_message = str(message or "")[:200]
+            self._last_round_ms = float(round_ms) if isinstance(round_ms, (int, float)) else None
+            self._last_primary_error_reason = safe_primary_err
             if status == "done":
                 self._stats["succeeded"] += 1
             elif status == "need_confirm":
@@ -1731,6 +1940,8 @@ class GuiAgentManager:
                 "steps_count": len(steps_executed),
                 "failover_used": bool(failover_events),
                 "requires_confirmation": requires_confirmation,
+                "round_ms": self._last_round_ms,
+                "primary_error_reason": safe_primary_err,
             },
         )
 
@@ -1746,6 +1957,8 @@ class GuiAgentManager:
             "confirmation_token": str(confirmation_token or ""),
             "failover_used": bool(failover_events),
             "failover_events": failover_events,
+            "round_ms": self._last_round_ms,
+            "primary_error_reason": safe_primary_err,
             "thoughts": thoughts,
         }
         if extra:

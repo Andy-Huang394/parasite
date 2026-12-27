@@ -37,7 +37,7 @@ except ImportError:  # pragma: no cover - Pillow checked at runtime
     ImageGrab = None  # type: ignore
 
 
-SCREEN_VISION_VERSION = 38
+SCREEN_VISION_VERSION = 40
 SCREEN_VISION_TOOL_NAME = "look_at_screen"
 SCREEN_VISION_TOOL_NAMES: Tuple[str, ...] = (SCREEN_VISION_TOOL_NAME,)
 DEFAULT_PATCH_RADIUS = 32
@@ -600,6 +600,17 @@ def _load_grid_font(size_px: int = 11) -> Any:
     return font_obj
 
 
+def compute_grid_ruler_pixel(norm_val: float, size_px: int) -> int:
+    """Map a 0-1000 normalized ruler coordinate onto exact image pixel index [0, size_px - 1].
+
+    Matches `desktop_actions.map_normalized_to_physical`:
+      x_px = left + round((x_norm / 1000.0) * (right - left))
+      y_px = top  + round((y_norm / 1000.0) * (bottom - top))
+    """
+    sz = max(1, int(size_px))
+    return max(0, min(sz - 1, int(round((float(norm_val) / 1000.0) * sz))))
+
+
 def draw_coordinate_grid_overlay(img: "Image.Image") -> "Image.Image":
     """Draw a lightweight translucent 0-1000 normalized coordinate grid ruler onto a copy of `img`.
 
@@ -632,8 +643,8 @@ def draw_coordinate_grid_overlay(img: "Image.Image") -> "Image.Image":
     major_xs: List[Tuple[int, int]] = []
     major_ys: List[Tuple[int, int]] = []
     for val in range(100, 1000, 100):
-        px = max(0, min(w - 1, int(round((val / 1000.0) * w))))
-        py = max(0, min(h - 1, int(round((val / 1000.0) * h))))
+        px = compute_grid_ruler_pixel(val, w)
+        py = compute_grid_ruler_pixel(val, h)
         major_xs.append((val, px))
         major_ys.append((val, py))
         draw.line([(px, 0), (px, h - 1)], fill=line_rgba, width=1)
@@ -644,8 +655,8 @@ def draw_coordinate_grid_overlay(img: "Image.Image") -> "Image.Image":
         is_major = (val % 100) == 0
         t_len = 10 if is_major else 6
         t_col = major_tick_rgba if is_major else minor_tick_rgba
-        px = max(0, min(w - 1, int(round((val / 1000.0) * w))))
-        py = max(0, min(h - 1, int(round((val / 1000.0) * h))))
+        px = compute_grid_ruler_pixel(val, w)
+        py = compute_grid_ruler_pixel(val, h)
         # Top & bottom edges
         draw.line([(px, 0), (px, min(h - 1, t_len))], fill=t_col, width=1)
         draw.line([(px, max(0, h - 1 - t_len)), (px, h - 1)], fill=t_col, width=1)
@@ -752,22 +763,28 @@ def _build_capture_meta(
     hwnd: int,
     width: int,
     height: int,
+    raw_width: Optional[int] = None,
+    raw_height: Optional[int] = None,
     timestamp: Optional[float] = None,
     monotonic_ts: Optional[float] = None,
 ) -> Dict[str, Any]:
     ts = round(time.time(), 3) if timestamp is None else float(timestamp)
     mono = time.monotonic() if monotonic_ts is None else float(monotonic_ts)
     bbox_dict: Optional[Dict[str, int]] = None
+    bbox_list: Optional[List[int]] = None
     if phys_bbox is not None and _is_valid_bbox(phys_bbox):
+        l, t, r, b = (int(phys_bbox[0]), int(phys_bbox[1]), int(phys_bbox[2]), int(phys_bbox[3]))
         bbox_dict = {
-            "left": int(phys_bbox[0]),
-            "top": int(phys_bbox[1]),
-            "right": int(phys_bbox[2]),
-            "bottom": int(phys_bbox[3]),
+            "left": l,
+            "top": t,
+            "right": r,
+            "bottom": b,
         }
+        bbox_list = [l, t, r, b]
     return {
         "scope": normalize_scope(scope),
         "bbox": bbox_dict,
+        "bbox_list": bbox_list,
         "window_title": str(window_title or ""),
         "process_name": str(process_name or ""),
         "hwnd": int(hwnd or 0),
@@ -775,6 +792,8 @@ def _build_capture_meta(
         "monotonic_ts": mono,
         "width": int(width or 0),
         "height": int(height or 0),
+        "raw_width": int(raw_width if raw_width is not None else (width or 0)),
+        "raw_height": int(raw_height if raw_height is not None else (height or 0)),
     }
 
 
@@ -784,6 +803,8 @@ def _copy_capture_meta(meta: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any
     out = dict(meta)
     if isinstance(meta.get("bbox"), dict):
         out["bbox"] = dict(meta["bbox"])
+    if isinstance(meta.get("bbox_list"), list):
+        out["bbox_list"] = list(meta["bbox_list"])
     return out
 
 
@@ -1228,6 +1249,8 @@ def capture_frame_detailed(
         hwnd=window_hwnd,
         width=width,
         height=height,
+        raw_width=cached_rgb.width,
+        raw_height=cached_rgb.height,
     )
 
     if dedupe_state is not None:
@@ -1292,6 +1315,7 @@ def capture_frame_detailed(
         "process_name": process_name,
         "window_hwnd": window_hwnd,
         "bbox": list(bbox) if bbox else None,
+        "frame_bbox": list(phys_bbox) if phys_bbox else None,
         "capture_meta": _copy_capture_meta(capture_meta),
         "bytes": len(jpeg_bytes),
         "width": width,
@@ -1594,6 +1618,23 @@ class ScreenVisionManager:
             return [int(h) for h in (self._get_self_hwnds() or []) if h]
         except Exception:
             return []
+
+    def peek_top_business_window(self) -> Optional[Dict[str, Any]]:
+        """Inspect top visible business window without capturing pixels (isolated-safe)."""
+        if self._window_provider is not None:
+            try:
+                z_windows = list(self._window_provider() or [])
+            except Exception:
+                z_windows = []
+        elif self._grabber is not None and isinstance(self._grabber, NullBlockedScreenGrabber):
+            z_windows = []
+        else:
+            z_windows = enumerate_windows_z_order_win32()
+        return select_target_business_window(
+            z_windows,
+            self_pid=self._self_pid,
+            self_hwnds=self._current_self_hwnds(),
+        )
 
     def capture(
         self,
