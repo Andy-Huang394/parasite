@@ -392,6 +392,8 @@ const els = {
   desktopControlBadge: document.getElementById('desktop-control-badge'),
   drwChkDesktopControl: document.getElementById('drw-chk-desktop-control'),
   drwChkDesktopConfirmHighRisk: document.getElementById('drw-chk-desktop-confirm-high-risk'),
+  drwChkSpeculativeEarlyAct: document.getElementById('drw-chk-speculative-early-act'),
+  drwSpeculativeHitsBadge: document.getElementById('drw-speculative-hits-badge'),
   drwGuiEngineBox: document.getElementById('drw-gui-engine-box'),
   drwGuiProviderBadge: document.getElementById('drw-gui-provider-badge'),
   drwSelGuiProvider: document.getElementById('drw-sel-gui-provider'),
@@ -2836,6 +2838,29 @@ function connectWs() {
       return;
     }
 
+    if (msg.type === 'speculative_early_act_event') {
+      const ev = msg.event && typeof msg.event === 'object' ? msg.event : {};
+      if (msg.desktop_control) {
+        syncDesktopControlUi(msg.desktop_control, ev.status === 'executed' ? { ...ev, status: 'speculative' } : null);
+      } else if (msg.speculative_early_act && desktopControlState) {
+        syncDesktopControlUi(
+          {
+            ...desktopControlState,
+            speculative_early_act: msg.speculative_early_act,
+            speculative_early_act_enabled: Boolean(msg.speculative_early_act.enabled),
+          },
+          ev.status === 'executed' ? { ...ev, status: 'speculative' } : null
+        );
+      }
+      if (ev.status === 'executed' && ev.summary) {
+        flashStageEvent(ev.summary);
+        if (els.statusDetail) {
+          els.statusDetail.textContent = ev.summary;
+        }
+      }
+      return;
+    }
+
     if (msg.type === 'screen_vision_updated') {
       if (msg.screen_vision) {
         syncScreenVisionUi(msg.screen_vision);
@@ -4733,6 +4758,13 @@ function syncDesktopControlUi(dcState, explicitEvent = null) {
   desktopControlState = dcState;
   const enabled = Boolean(dcState.desktop_control_enabled);
   const confirmHigh = Boolean(dcState.confirm_high_risk);
+  const spec = dcState.speculative_early_act && typeof dcState.speculative_early_act === 'object'
+    ? dcState.speculative_early_act
+    : null;
+  const specEnabled = spec
+    ? Boolean(spec.enabled ?? spec.speculative_early_act_enabled ?? true)
+    : Boolean(dcState.speculative_early_act_enabled ?? true);
+  const specHits = Number(spec?.speculative_hits || 0);
   const ga = dcState.gui_agent && typeof dcState.gui_agent === 'object' ? dcState.gui_agent : null;
   const pendingCount = Number(dcState.pending_confirmation_count || 0) + Number(ga?.pending_confirmation_count || 0);
   const abortFlag = Boolean(dcState.abort_flag);
@@ -4753,6 +4785,17 @@ function syncDesktopControlUi(dcState, explicitEvent = null) {
   if (els.drwChkDesktopConfirmHighRisk) {
     els.drwChkDesktopConfirmHighRisk.checked = confirmHigh;
     els.drwChkDesktopConfirmHighRisk.disabled = !enabled;
+  }
+  if (els.drwChkSpeculativeEarlyAct) {
+    els.drwChkSpeculativeEarlyAct.checked = specEnabled;
+    els.drwChkSpeculativeEarlyAct.disabled = !enabled;
+  }
+  if (els.drwSpeculativeHitsBadge) {
+    els.drwSpeculativeHitsBadge.dataset.hits = String(specHits);
+    els.drwSpeculativeHitsBadge.dataset.enabled = String(enabled && specEnabled);
+    els.drwSpeculativeHitsBadge.textContent = (!enabled || !specEnabled)
+      ? `已关闭 · 命中 ${specHits} 次`
+      : `命中 ${specHits} 次`;
   }
   if (els.drwGuiProviderBadge) {
     els.drwGuiProviderBadge.textContent = provider === 'openai_compat'
@@ -5011,6 +5054,10 @@ els.drwChkDesktopControl?.addEventListener('change', () => {
 
 els.drwChkDesktopConfirmHighRisk?.addEventListener('change', () => {
   applyDesktopControlUpdate({ confirm_high_risk: Boolean(els.drwChkDesktopConfirmHighRisk.checked) });
+});
+
+els.drwChkSpeculativeEarlyAct?.addEventListener('change', () => {
+  applyDesktopControlUpdate({ speculative_early_act_enabled: Boolean(els.drwChkSpeculativeEarlyAct.checked) });
 });
 
 els.drwSelGuiModel?.addEventListener('change', () => {

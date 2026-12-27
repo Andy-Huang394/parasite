@@ -933,6 +933,20 @@ SAFE_APP_SPECS: Dict[str, Dict[str, Any]] = {
         ),
         "display_name": "Cursor",
     },
+    "amap": {
+        "aliases": ("高德地图", "amap"),
+        "exes": ("Amap.exe",),
+        "shortcut_hints": ("高德地图", "amap"),
+        "known_paths": (),
+        "display_name": "高德地图",
+    },
+    "baidumap": {
+        "aliases": ("百度地图", "baidumap"),
+        "exes": ("BaiduMap.exe",),
+        "shortcut_hints": ("百度地图", "baidumap"),
+        "known_paths": (),
+        "display_name": "百度地图",
+    },
 }
 
 _ALIAS_TO_CANONICAL: Dict[str, str] = {}
@@ -1008,6 +1022,10 @@ WINDOW_QUERY_ALIASES: Dict[str, Tuple[str, ...]] = {
     "电报": ("telegram",),
     "spotify": ("spotify",),
     "typora": ("typora",),
+    "高德地图": ("amap", "高德地图"),
+    "amap": ("amap", "高德地图"),
+    "百度地图": ("baidumap", "百度地图"),
+    "baidumap": ("baidumap", "百度地图"),
     "cursor": ("cursor",),
     "qq": ("qq", "腾讯qq"),
     "腾讯qq": ("qq", "腾讯qq"),

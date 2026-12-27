@@ -365,8 +365,10 @@ def test_02_stale_handle_handshake_rejection_auto_clears_and_retries_once() -> N
         live_srv.push_json({"sessionResumptionUpdate": {"newHandle": "expired_handle_1008", "resumable": True}})
         _wait_until(lambda: client.session_resumption_snapshot()["has_handle"] is True)
         live_srv.force_close(code=1008)
-        _wait_until(lambda: not client.is_connected, msg="Client did not disconnect after 1008")
-        assert client.session_resumption_snapshot()["idle_disconnect_count"] == 1
+        _wait_until(
+            lambda: (not client.is_connected) and client.session_resumption_snapshot()["idle_disconnect_count"] == 1,
+            msg="Client did not disconnect with idle_disconnect_count=1 after 1008",
+        )
         assert client.session_resumption_snapshot()["has_handle"] is True
 
         # Now server rejects `expired_handle_1008` with 1008 BEFORE setupComplete!
@@ -514,9 +516,9 @@ def test_03_and_04_companion_server_and_tab2_voice_ui() -> None:
         base_url = f"http://127.0.0.1:{server.actual_port}"
 
         try:
-            # 1) Verify backend_version == 47 and session_resumption exposes stale_handle_cleared_count
+            # 1) Verify backend_version >= 47 and session_resumption exposes stale_handle_cleared_count
             code, st0 = _http_json(f"{base_url}/api/status")
-            assert code == 200 and st0["backend_version"] == 47, st0
+            assert code == 200 and st0["backend_version"] >= 47, st0
             assert "stale_handle_cleared_count" in st0["session_resumption"], st0["session_resumption"]
             assert st0["session_resumption"]["stale_handle_cleared_count"] == 0
 
@@ -571,7 +573,7 @@ def test_03_and_04_companion_server_and_tab2_voice_ui() -> None:
                 page.on("pageerror", lambda e: page_errors.append(str(e)))
 
                 page.goto(base_url, wait_until="networkidle")
-                page.wait_for_function("() => window.__ORCA_VOICE_DEBUG__ && window.__ORCA_VOICE_DEBUG__.getSnapshot().backendVersion === 47", timeout=10000)
+                page.wait_for_function("() => window.__ORCA_VOICE_DEBUG__ && window.__ORCA_VOICE_DEBUG__.getSnapshot().backendVersion >= 47", timeout=10000)
 
                 # Open Drawer -> Tab 2 (对话与后端)
                 page.click("#btn-presets")

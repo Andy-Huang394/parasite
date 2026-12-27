@@ -200,6 +200,11 @@ from gui_agent import (  # noqa: E402
     GuiAgentManager,
     OPERATE_DESKTOP_TOOL_NAME,
 )
+from speculative_early_act import (  # noqa: E402
+    DEFAULT_SPECULATIVE_DEBOUNCE_MS,
+    SpeculativeEarlyActManager,
+    local_speculative_early_act_config_path,
+)
 from urllib.parse import urlsplit  # noqa: E402
 
 # Binary frame header: >IIBB (generation: uint32, seq: uint32, kind: uint8, flags: uint8)
@@ -1363,6 +1368,8 @@ class VoiceCompanionBridge:
         screen_overlay_backend: Optional[Any] = None,
         gui_vision_caller: Optional[Callable[..., Any]] = None,
         gui_agent_enable_fast_path: bool = True,
+        speculative_early_act_config_path: Optional[Path] = None,
+        speculative_debounce_ms: int = DEFAULT_SPECULATIVE_DEBOUNCE_MS,
         user_habits_config_path: Optional[Path] = None,
         focus_prefs_path: Optional[Path] = None,
         smart_turn_model_path: Optional[Path] = None,
@@ -1546,6 +1553,26 @@ class VoiceCompanionBridge:
             on_act_state_change=self._on_desktop_act_state_change,
             user_habits=self.user_habits,
         )
+        effective_spec_cfg = (
+            Path(speculative_early_act_config_path)
+            if speculative_early_act_config_path is not None
+            else (None if self.fake_mic else local_speculative_early_act_config_path())
+        )
+        self.speculative_early_act = SpeculativeEarlyActManager(
+            desktop_actions=self.desktop_actions,
+            config_path=effective_spec_cfg,
+            debounce_ms=speculative_debounce_ms,
+            is_gemini_live_active=self.is_gemini_live_mode,
+            is_human_takeover=lambda: bool(
+                getattr(self, "gui_agent", None) is not None
+                and self.gui_agent.snapshot().get("last_status") == "paused_by_user"
+            ),
+            is_gui_busy=lambda: bool(
+                (getattr(self, "gui_agent", None) is not None and self.gui_agent.active)
+                or self.desktop_actions.snapshot().get("desktop_act_active")
+            ),
+            on_event=self._on_speculative_early_act_event,
+        )
         self.gui_agent = GuiAgentManager(
             desktop_actions=self.desktop_actions,
             screen_vision=self.screen_vision,
@@ -1558,6 +1585,7 @@ class VoiceCompanionBridge:
             allow_external=not self.fake_mic,
             enable_fast_path=gui_agent_enable_fast_path,
             user_habits=self.user_habits,
+            speculative_early_act=self.speculative_early_act,
         )
         self._watch_lock = threading.RLock()
         self._watch_stop_evt = threading.Event()
@@ -3179,6 +3207,7 @@ class VoiceCompanionBridge:
         self._broadcast_voice_engine_updated()
 
     def _on_live_disconnected(self, reason: str) -> None:
+        self.speculative_early_act.reset_turn()
         self._stop_continuous_watch(reason=f"live_disconnected:{reason}")
         self._abort_live_breeze_stream(reason=f"live_disconnected:{reason}", record_interrupt=False)
         with self._live_lock:
@@ -3306,6 +3335,14 @@ class VoiceCompanionBridge:
             gen = self.epoch.value
         if snapshot_text:
             self._emit_turn(gen, transcript=snapshot_text, route="gemini_live", reason_code="gemini_live")
+            try:
+                self.speculative_early_act.feed_partial(
+                    snapshot_text,
+                    finished=bool(finished),
+                    new_turn=started_new_user_turn,
+                )
+            except Exception:
+                pass
         if should_log:
             self._maybe_apply_verbal_habit(snapshot_text, gen)
             self._append_session_log("语音", snapshot_text, kind="user", generation=gen)
@@ -3524,10 +3561,41 @@ class VoiceCompanionBridge:
     def clear_screen_overlay(self, reason: str = "manual_clear") -> Dict[str, Any]:
         return self.screen_overlay.clear(reason=reason)
 
+    def _on_speculative_early_act_event(self, evt: Dict[str, Any]) -> None:
+        if self._shutdown.is_set():
+            return
+        with self.epoch.lock:
+            gen = self.epoch.value
+        spec_snap = self.speculative_early_act.snapshot()
+        dc_snap = self.get_desktop_control_snapshot()
+        self._record_telemetry(
+            "speculative_early_act_event",
+            gen,
+            status=str(evt.get("status") or ""),
+            action_type=str(evt.get("action_type") or ""),
+            canonical_target=str(evt.get("canonical_target") or ""),
+            summary=str(evt.get("summary") or "")[:160],
+        )
+        if evt.get("status") == "executed" and evt.get("summary"):
+            self._append_session_log("半句抢跑", str(evt["summary"]), kind="route", generation=gen)
+        self._broadcast_json(
+            {
+                "type": "speculative_early_act_event",
+                "generation": gen,
+                "event": dict(evt),
+                "speculative_early_act": spec_snap,
+                "desktop_control": dc_snap,
+                "mono_ms": self._now_ms(),
+            }
+        )
+
     def get_desktop_control_snapshot(self) -> Dict[str, Any]:
         snap = self.desktop_actions.snapshot()
         ga_snap = self.gui_agent.snapshot()
+        spec_snap = self.speculative_early_act.snapshot()
         snap["gui_agent"] = ga_snap
+        snap["speculative_early_act"] = spec_snap
+        snap["speculative_early_act_enabled"] = bool(spec_snap.get("enabled", True))
         snap["desktop_act_active"] = bool(snap.get("desktop_act_active") or ga_snap.get("active"))
         ga_stats = ga_snap.get("stats") if isinstance(ga_snap.get("stats"), dict) else {}
         snap["primary_cooldown"] = {
@@ -3605,6 +3673,7 @@ class VoiceCompanionBridge:
         *,
         desktop_control_enabled: Optional[bool] = None,
         confirm_high_risk: Optional[bool] = None,
+        speculative_early_act_enabled: Optional[bool] = None,
         gui_agent: Optional[Dict[str, Any]] = None,
         gui_provider: Optional[str] = None,
         gui_primary_model: Optional[str] = None,
@@ -3629,7 +3698,12 @@ class VoiceCompanionBridge:
                 confirm_high_risk=confirm_high_risk,
             )
             if desktop_control_enabled is False:
+                self.speculative_early_act.emergency_stop(reason="desktop_control_disabled")
                 self.gui_agent.emergency_stop(reason="desktop_control_disabled")
+            elif desktop_control_enabled is True:
+                self.speculative_early_act.clear_emergency_stop()
+        if speculative_early_act_enabled is not None:
+            self.speculative_early_act.set_enabled(speculative_early_act_enabled)
         ga_dict = gui_agent if isinstance(gui_agent, dict) else {}
         prov = gui_provider if gui_provider is not None else ga_dict.get("provider")
         pm = gui_primary_model if gui_primary_model is not None else ga_dict.get("primary_model")
@@ -3741,6 +3815,7 @@ class VoiceCompanionBridge:
         )
 
     def emergency_stop_desktop(self, reason: str = "manual_emergency_stop") -> Dict[str, Any]:
+        self.speculative_early_act.emergency_stop(reason=reason)
         ga_res = self.gui_agent.emergency_stop(reason=reason)
         res = self.desktop_actions.emergency_stop(reason=reason)
         self._notify_fg_gui_idle()
@@ -3984,6 +4059,7 @@ class VoiceCompanionBridge:
     def _on_live_interrupted(self) -> None:
         if not self.is_gemini_live_mode() or self._shutdown.is_set():
             return
+        self.speculative_early_act.emergency_stop(reason="live_interrupted")
         self.gui_agent.emergency_stop(reason="live_interrupted")
         self.desktop_actions.emergency_stop(reason="live_interrupted")
         self.desktop_actions.reset_turn_click_budget(reason="live_interrupted")
@@ -4057,6 +4133,7 @@ class VoiceCompanionBridge:
             self._live_speaking_gen = None
             self._live_muted_until_turn_complete = False
             self._live_breeze_turn_has_output_tr = False
+        self.speculative_early_act.reset_turn()
         if use_local_breeze:
             if tail_pieces:
                 self._enqueue_live_breeze_pieces(tail_pieces)
@@ -4105,6 +4182,7 @@ class VoiceCompanionBridge:
             if cur_op is not None and not cur_op.done_event.is_set():
                 if not id_set or cur_op.call_id in id_set:
                     cur_op.cancelled = True
+        self.speculative_early_act.emergency_stop(reason="tool_call_cancelled")
         self.gui_agent.emergency_stop(reason="tool_call_cancelled")
         self.desktop_actions.emergency_stop(reason="tool_call_cancelled")
         self._notify_fg_gui_idle()
@@ -5748,12 +5826,13 @@ class VoiceCompanionBridge:
             )
             return {
                 "type": "init",
-                "backend_version": 47,
+                "backend_version": 48,
                 "voice_engine_mode": self.voice_engine.voice_engine_mode,
                 "gemini_live": self.get_gemini_live_snapshot(),
                 "user_habits": self.get_user_habits_snapshot(),
                 "audio_purifier": self.get_audio_purifier_snapshot(),
                 "desktop_control": self.get_desktop_control_snapshot(),
+                "speculative_early_act": self.speculative_early_act.snapshot(),
                 "gui_agent": self.gui_agent.snapshot(),
                 "screen_vision": self.get_screen_vision_snapshot(),
                 "screen_overlay": self.get_screen_overlay_snapshot(),
@@ -7123,6 +7202,7 @@ class VoiceCompanionBridge:
 
     def stop(self, reason: str = "已停止本地录播（不取消已交给 Orca 的任务）", next_state: str = "stopped") -> int:
         """Immediately halt local recording & playback, abort active streams, release continuous mic, bump generation."""
+        self.speculative_early_act.emergency_stop(reason="stop_or_esc")
         self.gui_agent.emergency_stop(reason="stop_or_esc")
         self.desktop_actions.emergency_stop(reason="stop_or_esc")
         self._notify_fg_gui_idle()
@@ -10778,6 +10858,10 @@ class VoiceCompanionBridge:
 
     def shutdown(self) -> None:
         self._shutdown.set()
+        try:
+            self.speculative_early_act.close()
+        except Exception:
+            pass
         try:
             self.gui_agent.emergency_stop(reason="shutdown")
         except Exception:

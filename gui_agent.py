@@ -1601,11 +1601,13 @@ class GuiAgentManager:
         primary_429_cooldown_s: float = DEFAULT_PRIMARY_429_COOLDOWN_S,
         base_url: Optional[str] = None,
         user_habits: Optional[Any] = None,
+        speculative_early_act: Optional[Any] = None,
     ):
         self.desktop_actions = desktop_actions
         self.screen_vision = screen_vision
         self.screen_overlay = screen_overlay
         self.user_habits = user_habits
+        self.speculative_early_act = speculative_early_act
         self.config_path = Path(config_path) if config_path is not None else None
         self._api_key_resolver = api_key_resolver
         self._vision_caller = vision_caller
@@ -3452,6 +3454,7 @@ class GuiAgentManager:
         history: Sequence[Dict[str, Any]],
         user_confirmed: bool = False,
         app_note_section: str = "",
+        speculative_section: str = "",
     ) -> str:
         meta = cap.get("capture_meta") if isinstance(cap.get("capture_meta"), dict) else {}
         bbox = meta.get("bbox") or {}
@@ -3466,11 +3469,13 @@ class GuiAgentManager:
             f"当前截图范围 (单坐标系锁定): scope={scope}, frame_bbox={json.dumps(frame_bbox_list or bbox, ensure_ascii=False)}（分辨率 {cap.get('width', 0)}x{cap.get('height', 0)}，四边已叠加 0-1000 坐标标尺）",
             f"当前前台业务窗口: title={win_title!r}, process={proc_name!r}, bbox={json.dumps(bbox, ensure_ascii=False)}",
         ]
+        if speculative_section and round_idx == 1:
+            lines.append(str(speculative_section).strip())
         if app_note_section:
             lines.append(str(app_note_section).strip())
         if user_confirmed:
             lines.append("用户确认状态: 用户已明确口头确认允许执行此前请求的高风险操作，请继续完成并验证。")
-        if app_hint and round_idx == 1:
+        if app_hint and round_idx == 1 and not speculative_section:
             hint_l = app_hint.lower()
             if hint_l not in win_title.lower() and hint_l not in proc_name.lower():
                 lines.append(
@@ -3554,6 +3559,32 @@ class GuiAgentManager:
 
         if fp_kind == "open_url":
             target_url = str(fp_args.get("url") or "")
+            if self.speculative_early_act is not None and not fp_args.get("unsafe_scheme"):
+                try:
+                    spec_hit = self.speculative_early_act.match_recent_action("open_url", target_url)
+                except Exception:
+                    spec_hit = None
+                if spec_hit is not None:
+                    try:
+                        self.speculative_early_act.record_dedupe_reuse(spec_hit)
+                    except Exception:
+                        pass
+                    return {
+                        "ok": True,
+                        "status": "done",
+                        "blocked": False,
+                        "message": f"前置抢跑已打开网址：{spec_hit.get('display_name') or target_url}，已直接复用无需重复打开。",
+                        "rounds": 0,
+                        "model_used": "fast_path",
+                        "fast_path": True,
+                        "reused_speculative": True,
+                        "speculative_action": spec_hit,
+                        "steps_executed": [],
+                        "evidence": [{"ok": True, "reused_speculative": True, "speculative_action": spec_hit}],
+                        "requires_confirmation": False,
+                        "confirmation_token": "",
+                        "url": str(spec_hit.get("raw_target") or target_url),
+                    }
             res = self.desktop_actions.desktop_open_url(target_url)
             ok = bool(res.get("ok"))
             msg = str(
@@ -3616,6 +3647,31 @@ class GuiAgentManager:
             }
 
         if fp_kind == "open_app":
+            if self.speculative_early_act is not None:
+                try:
+                    spec_hit = self.speculative_early_act.match_recent_action("open_app", fp_args["app_name"])
+                except Exception:
+                    spec_hit = None
+                if spec_hit is not None:
+                    try:
+                        self.speculative_early_act.record_dedupe_reuse(spec_hit)
+                    except Exception:
+                        pass
+                    disp = str(spec_hit.get("display_name") or fp_args["app_name"])
+                    return {
+                        "ok": True,
+                        "status": "done",
+                        "message": f"前置抢跑已打开 {disp}，已直接复用无需重复打开。",
+                        "rounds": 0,
+                        "model_used": "fast_path",
+                        "fast_path": True,
+                        "reused_speculative": True,
+                        "speculative_action": spec_hit,
+                        "steps_executed": [],
+                        "evidence": [{"ok": True, "reused_speculative": True, "speculative_action": spec_hit}],
+                        "requires_confirmation": False,
+                        "confirmation_token": "",
+                    }
             res = self.desktop_actions.desktop_open_app(fp_args["app_name"])
             ok = bool(res.get("ok"))
             msg = str(res.get("message") or res.get("error") or (f"已打开 {res.get('app_name') or fp_args['app_name']}" if ok else "打开应用失败"))
@@ -3636,6 +3692,31 @@ class GuiAgentManager:
             }
 
         if fp_kind == "focus_window":
+            if self.speculative_early_act is not None:
+                try:
+                    spec_hit = self.speculative_early_act.match_recent_action("focus_window", fp_args["query"])
+                except Exception:
+                    spec_hit = None
+                if spec_hit is not None:
+                    try:
+                        self.speculative_early_act.record_dedupe_reuse(spec_hit)
+                    except Exception:
+                        pass
+                    disp = str(spec_hit.get("display_name") or fp_args["query"])
+                    return {
+                        "ok": True,
+                        "status": "done",
+                        "message": f"前置抢跑已切换到窗口：{disp}，已直接复用无需重复切窗。",
+                        "rounds": 0,
+                        "model_used": "fast_path",
+                        "fast_path": True,
+                        "reused_speculative": True,
+                        "speculative_action": spec_hit,
+                        "steps_executed": [],
+                        "evidence": [{"ok": True, "reused_speculative": True, "speculative_action": spec_hit}],
+                        "requires_confirmation": False,
+                        "confirmation_token": "",
+                    }
             res = self.desktop_actions.desktop_focus_window(fp_args["query"])
             if res.get("status") == "disambiguation_required" or res.get("error_code") == "multiple_windows_matched":
                 return {
@@ -3881,6 +3962,12 @@ class GuiAgentManager:
                 resumed_confirm = self._pending_confirmations.pop(clean_tok, None)
 
         with self._run_lock:
+            # Synchronize briefly if a speculative early-act starter is literally mid-execution
+            if self.speculative_early_act is not None:
+                try:
+                    self.speculative_early_act.wait_if_in_flight(timeout_s=0.45)
+                except Exception:
+                    pass
             # Verify abort epochs & master switch IMMEDIATELY after acquiring _run_lock
             # (prevents queued fast_path or visual_loop from running after emergency_stop or falsely clearing _abort_flag!)
             with self._lock:
@@ -4363,6 +4450,17 @@ class GuiAgentManager:
                 frame_bbox = _extract_frame_bbox_list(cap)
 
                 # Build prompt & invoke vision model (with automatic primary -> fallback failover)
+                speculative_section = ""
+                recent_speculative_actions: List[Dict[str, Any]] = []
+                if round_idx == 1 and self.speculative_early_act is not None:
+                    try:
+                        recent_speculative_actions = list(self.speculative_early_act.get_recent_actions() or [])
+                        speculative_section = str(
+                            self.speculative_early_act.build_gui_agent_context_section() or ""
+                        ).strip()
+                    except Exception:
+                        recent_speculative_actions = []
+                        speculative_section = ""
                 app_note_section = ""
                 if self.user_habits is not None:
                     try:
@@ -4386,6 +4484,7 @@ class GuiAgentManager:
                     history=history,
                     user_confirmed=bool(confirmed and resumed_confirm is not None),
                     app_note_section=app_note_section,
+                    speculative_section=speculative_section,
                 )
                 call_meta = {
                     "goal": goal,
@@ -4399,6 +4498,8 @@ class GuiAgentManager:
                     "height": cap.get("height", 0),
                     "grid_overlay": bool(cap.get("grid_overlay", True)),
                     "app_note_injected": bool(app_note_section),
+                    "speculative_context_injected": bool(speculative_section),
+                    "recent_speculative_actions": recent_speculative_actions,
                 }
 
                 # 2b) Real-time per-line streaming executor (dispatched the instant each `\n` arrives!)

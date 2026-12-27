@@ -72,6 +72,8 @@ class CompanionServer:
         screen_overlay_backend: Optional[Any] = None,
         gui_vision_caller: Optional[Callable[..., Any]] = None,
         gui_agent_enable_fast_path: bool = True,
+        speculative_early_act_config_path: Optional[Path] = None,
+        speculative_debounce_ms: int = 220,
         user_habits_config_path: Optional[Path] = None,
         focus_prefs_path: Optional[Path] = None,
         smart_turn_model_path: Optional[Path] = None,
@@ -137,6 +139,8 @@ class CompanionServer:
             screen_overlay_backend=screen_overlay_backend,
             gui_vision_caller=gui_vision_caller,
             gui_agent_enable_fast_path=gui_agent_enable_fast_path,
+            speculative_early_act_config_path=speculative_early_act_config_path,
+            speculative_debounce_ms=speculative_debounce_ms,
             user_habits_config_path=user_habits_config_path,
             focus_prefs_path=focus_prefs_path,
             smart_turn_model_path=smart_turn_model_path,
@@ -783,16 +787,28 @@ class CompanionServer:
                 return web.json_response({"ok": True, **res})
             if action == "clear_emergency_stop" or body.get("clear_emergency_stop") is True:
                 await asyncio.to_thread(self.bridge.desktop_actions.clear_emergency_stop)
+                await asyncio.to_thread(self.bridge.speculative_early_act.clear_emergency_stop)
                 snap = self.bridge.get_desktop_control_snapshot()
                 return web.json_response({"ok": True, **snap})
             if action == "reset_click_budget":
                 prev = await asyncio.to_thread(self.bridge.desktop_actions.reset_turn_click_budget, "manual_api")
                 snap = self.bridge.get_desktop_control_snapshot()
                 return web.json_response({"ok": True, "previous_click_count": prev, **snap})
+            spec_dict = body.get("speculative_early_act") if isinstance(body.get("speculative_early_act"), dict) else {}
+            spec_enabled = (
+                body.get("speculative_early_act_enabled")
+                if "speculative_early_act_enabled" in body
+                else (
+                    spec_dict.get("speculative_early_act_enabled")
+                    if "speculative_early_act_enabled" in spec_dict
+                    else spec_dict.get("enabled")
+                )
+            )
             snap = await asyncio.to_thread(
                 self.bridge.set_desktop_control,
                 desktop_control_enabled=body.get("desktop_control_enabled"),
                 confirm_high_risk=body.get("confirm_high_risk"),
+                speculative_early_act_enabled=spec_enabled,
                 gui_agent=body.get("gui_agent") if isinstance(body.get("gui_agent"), dict) else None,
                 gui_provider=(
                     body.get("gui_provider")
@@ -1317,10 +1333,21 @@ class CompanionServer:
                     await asyncio.to_thread(self.bridge.clear_owner_voiceprint)
                 elif action == "set_desktop_control":
                     try:
+                        spec_cmd = cmd.get("speculative_early_act") if isinstance(cmd.get("speculative_early_act"), dict) else {}
+                        spec_en_cmd = (
+                            cmd.get("speculative_early_act_enabled")
+                            if "speculative_early_act_enabled" in cmd
+                            else (
+                                spec_cmd.get("speculative_early_act_enabled")
+                                if "speculative_early_act_enabled" in spec_cmd
+                                else spec_cmd.get("enabled")
+                            )
+                        )
                         await asyncio.to_thread(
                             self.bridge.set_desktop_control,
                             desktop_control_enabled=cmd.get("desktop_control_enabled"),
                             confirm_high_risk=cmd.get("confirm_high_risk"),
+                            speculative_early_act_enabled=spec_en_cmd,
                             gui_agent=cmd.get("gui_agent") if isinstance(cmd.get("gui_agent"), dict) else None,
                             gui_provider=(
                                 cmd.get("gui_provider")

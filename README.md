@@ -57,6 +57,12 @@
 
 ## 核心亮点
 
+- **v48 本机零模型费用「半句抢跑预执行（Speculative Early-Act）」（`speculative_early_act.py`，`backend_version=48`）**：
+  - **说话中途提前动起来（Skydive 体验最后一块拼图）**：在 Gemini Live 全双工模式下实时监听 `inputTranscription` 增量流，零云端模型费用、零新增第三方依赖；总开关 `speculative_early_act_enabled` 默认开启并独立持久化在 `%LOCALAPPDATA%\Orca Voice Companion\speculative-early-act.json`（绝不覆盖 `desktop-control.json`），同时严格受 `desktop_control_enabled`、`emergency_stop()` 与人类接管状态硬约束；
+  - **100% 可逆、零副作用三类安全起手白名单 + 否定词与防截断双护栏**：
+    - 仅匹配明确可逆的起手动作：① 打开明确已知应用（复用 `desktop_actions.py` L1 运行窗 / L2 应用索引与别名词典，涵盖 Chrome/谷歌浏览器、Edge/浏览器、QQ音乐、微信、记事本、计算器、VS Code、Obsidian、资源管理器、高德地图、百度地图等）；② 切换单目标明确窗口（若命中多窗口消歧或无匹配窗口则静默跳过，交由完整句正常询问）；③ 直开含完整常见顶级域名（`.com`/`.cn`/`.org`/`.io`/`.net`/`.dev`）的 `http`/`https` 安全网址（拒绝危险协议）；
+    - 绝不猜测、绝不对关闭窗口/删除/发送/付款/输入/点击等不可逆或副作用动作抢跑；遇 `别`/`不要`/`取消`/`不是`/`先别` 等否定词立即抑制并计数；需在实体后出现停顿/衔接词（`帮我`/`搜`/`查`/`找`/`放`/`看`/`然后`/`去`/`里`/`，`/`。`）或文本长度稳定 `~220ms` 防抖后再触发，杜绝半截词误触；
+  - **10 秒同轮去重与 `gui_agent` 无缝衔接**：维护 10 秒抢跑记录表确保同一目标绝不重复执行；随后完整 `operate_desktop(goal=...)` 到达时，若首步 `fast_path` 为重复 `open_app`/`focus_window`/`open_url` 则直接复用跳过，进入视觉闭环时自动在首轮上下文注入「前置起手动作已提前完成，无需重复打开，直接执行后续目标」；通过 WebSocket 推送 `speculative_early_act_event` 给前端状态条实时提示，并在抽屉 Tab 2「桌面快手操控（Computer Use）」卡片提供「边说边抢跑」开关与命中次数显示（明暗双主题一致）。
 - **v47 根治失效 `sessionResumption.handle` 握手被拒 + Tab 2 实时联动本地 Breeze 音色下拉框（`backend_version=47`）**：
   - **根治带失效 `sessionResumption.handle` 握手被拒报错（`gemini_live_client.py` + `relay_bridge.py`）**：
     - **配置指纹感知主动清 Handle**：`GeminiLiveClient` 改用不可变配置指纹 `(ws_url, model, voice_name, thinking_level, system_prompt)`，彻底消除就地修改配置对象时未检测到变更的隐蔽缺陷；只要 `voice_name`、`model`、`thinking_level` 或 `system_instruction` 变更，立即调用 `clear_resumption_handle(reason="config_changed")` 清空旧 handle，确保新配置以干净全新会话建连；
