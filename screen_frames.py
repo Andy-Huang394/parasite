@@ -35,9 +35,13 @@ except ImportError:  # pragma: no cover - Pillow checked at runtime
     ImageGrab = None  # type: ignore
 
 
-SCREEN_VISION_VERSION = 33
+SCREEN_VISION_VERSION = 37
 SCREEN_VISION_TOOL_NAME = "look_at_screen"
 SCREEN_VISION_TOOL_NAMES: Tuple[str, ...] = (SCREEN_VISION_TOOL_NAME,)
+DEFAULT_PATCH_RADIUS = 32
+DEFAULT_PATCH_MAD_THRESHOLD = 25.0
+DEFAULT_SETTLE_QUIET_MS = 350
+DEFAULT_SETTLE_MAX_MS = 2000
 
 SUPPORTED_CAPTURE_SCOPES: Tuple[str, ...] = ("window", "screen")
 DEFAULT_CAPTURE_SCOPE = "window"
@@ -579,11 +583,12 @@ def _encode_image_to_jpeg(
     return jpeg_bytes, rgb.width, rgb.height, sig_md5, thumb_bytes
 
 
-# Standalone module-level dedupe & last-capture metadata state (for direct `capture_frame()` API callers)
+# Standalone module-level dedupe, last-capture metadata & RAM-only PIL frame cache
 _standalone_lock = threading.Lock()
 _standalone_last_md5: Optional[str] = None
 _standalone_last_thumb: Optional[bytes] = None
 _standalone_last_capture_meta: Optional[Dict[str, Any]] = None
+_standalone_last_frame_image: Optional["Image.Image"] = None
 
 
 def _build_capture_meta(
@@ -636,11 +641,259 @@ def get_last_capture_meta() -> Optional[Dict[str, Any]]:
         return _copy_capture_meta(_standalone_last_capture_meta)
 
 
+def get_last_frame_image() -> Optional["Image.Image"]:
+    """Return an in-memory copy of the latest captured RGB PIL Image, or None (NEVER written to disk)."""
+    with _standalone_lock:
+        return _standalone_last_frame_image.copy() if _standalone_last_frame_image is not None else None
+
+
 def reset_last_capture_meta() -> None:
-    """Clear the module-level last capture metadata."""
-    global _standalone_last_capture_meta
+    """Clear the module-level last capture metadata and in-memory PIL frame cache."""
+    global _standalone_last_capture_meta, _standalone_last_frame_image
     with _standalone_lock:
         _standalone_last_capture_meta = None
+        _standalone_last_frame_image = None
+
+
+def compare_patch_at(
+    px: int,
+    py: int,
+    radius: int = DEFAULT_PATCH_RADIUS,
+    *,
+    threshold: float = DEFAULT_PATCH_MAD_THRESHOLD,
+    grabber: Optional[Callable[..., Any]] = None,
+    cached_image: Optional["Image.Image"] = None,
+    cached_bbox: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Compare live local pixel patch around physical `(px, py)` against the cached RAM frame.
+
+    Used as a pre-click safety verification to detect unexpected popups or shifted UI targets.
+    Strictly stays in RAM and respects `NullBlockedScreenGrabber` / mock grabbers in tests.
+    """
+    if Image is None:
+        return {"ok": False, "skipped": True, "reason": "pillow_missing", "mad": 0.0, "changed": False}
+    r = max(4, min(160, int(radius)))
+    thr = max(1.0, float(threshold))
+    px_i, py_i = int(px), int(py)
+
+    ref_img = cached_image
+    ref_bbox = cached_bbox
+    if ref_img is None or ref_bbox is None:
+        with _standalone_lock:
+            if ref_img is None and _standalone_last_frame_image is not None:
+                ref_img = _standalone_last_frame_image.copy()
+            if ref_bbox is None and isinstance(_standalone_last_capture_meta, dict):
+                ref_bbox = _standalone_last_capture_meta.get("bbox")
+
+    if ref_img is None:
+        return {"ok": False, "skipped": True, "reason": "no_cached_frame", "mad": 0.0, "changed": False}
+
+    bbox_tuple: Optional[Tuple[int, int, int, int]] = None
+    if isinstance(ref_bbox, dict):
+        try:
+            bbox_tuple = (
+                int(ref_bbox["left"]),
+                int(ref_bbox["top"]),
+                int(ref_bbox["right"]),
+                int(ref_bbox["bottom"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            bbox_tuple = None
+    elif isinstance(ref_bbox, (tuple, list)) and len(ref_bbox) == 4:
+        try:
+            bbox_tuple = (int(ref_bbox[0]), int(ref_bbox[1]), int(ref_bbox[2]), int(ref_bbox[3]))
+        except (TypeError, ValueError):
+            bbox_tuple = None
+
+    if bbox_tuple is None or not _is_valid_bbox(bbox_tuple):
+        return {"ok": False, "skipped": True, "reason": "invalid_cached_bbox", "mad": 0.0, "changed": False}
+
+    eff_grabber = grabber if grabber is not None else _default_pillow_grabber
+    if isinstance(eff_grabber, NullBlockedScreenGrabber):
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "isolated_screen_grab_blocked",
+            "mad": 0.0,
+            "changed": False,
+        }
+
+    patch_bbox = (px_i - r, py_i - r, px_i + r, py_i + r)
+    try:
+        try:
+            live_patch_raw = eff_grabber(patch_bbox, all_screens=True)
+        except TypeError:
+            live_patch_raw = eff_grabber(patch_bbox)
+    except PermissionError:
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "isolated_screen_grab_blocked",
+            "mad": 0.0,
+            "changed": False,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": f"patch_grab_failed:{exc}",
+            "mad": 0.0,
+            "changed": False,
+        }
+
+    if live_patch_raw is None:
+        return {"ok": False, "skipped": True, "reason": "empty_patch", "mad": 0.0, "changed": False}
+    if isinstance(live_patch_raw, (bytes, bytearray)):
+        live_patch_raw = Image.open(io.BytesIO(live_patch_raw))
+
+    bl, bt, br, bb = bbox_tuple
+    bw = max(1, br - bl)
+    bh = max(1, bb - bt)
+    iw, ih = ref_img.size
+    sx = iw / float(bw)
+    sy = ih / float(bh)
+    cx = (px_i - bl) * sx
+    cy = (py_i - bt) * sy
+    rx = max(2.0, r * sx)
+    ry = max(2.0, r * sy)
+    crop_l = max(0, min(iw - 1, int(round(cx - rx))))
+    crop_t = max(0, min(ih - 1, int(round(cy - ry))))
+    crop_r = max(crop_l + 1, min(iw, int(round(cx + rx))))
+    crop_b = max(crop_t + 1, min(ih, int(round(cy + ry))))
+
+    patch_sz = (r * 2, r * 2)
+    resample = getattr(Image, "Resampling", Image).BILINEAR
+    old_gray = ref_img.crop((crop_l, crop_t, crop_r, crop_b)).resize(patch_sz, resample=resample).convert("L").tobytes()
+    new_gray = live_patch_raw.resize(patch_sz, resample=resample).convert("L").tobytes()
+    mad = mean_abs_thumb_diff(old_gray, new_gray)
+    return {
+        "ok": True,
+        "skipped": False,
+        "mad": round(mad, 2),
+        "changed": mad > thr,
+        "threshold": thr,
+        "px": px_i,
+        "py": py_i,
+        "radius": r,
+        "patch_bbox": list(patch_bbox),
+    }
+
+
+def wait_for_screen_settle(
+    quiet_ms: int = DEFAULT_SETTLE_QUIET_MS,
+    max_settle_ms: int = DEFAULT_SETTLE_MAX_MS,
+    *,
+    scope: str = DEFAULT_CAPTURE_SCOPE,
+    poll_interval_ms: int = 75,
+    change_threshold: float = 1.5,
+    grabber: Optional[Callable[..., Any]] = None,
+    window_provider: Optional[Callable[[], Sequence[Dict[str, Any]]]] = None,
+    sensitive_keywords: Sequence[str] = DEFAULT_SENSITIVE_KEYWORDS,
+    self_pid: Optional[int] = None,
+    self_hwnds: Optional[Sequence[int]] = None,
+    baseline_thumb: Optional[bytes] = None,
+    mock_fast: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Wait until screen shows visual change and settles quiet for `quiet_ms` (bounded by `max_settle_ms`).
+
+    In mock mode (`mock_fast=True`, auto-enabled when custom `grabber` is injected), performs zero blocking sleep.
+    """
+    t0 = time.perf_counter()
+    eff_grabber = grabber if grabber is not None else _default_pillow_grabber
+    is_mock_fast = (grabber is not None) if mock_fast is None else bool(mock_fast)
+    if isinstance(eff_grabber, NullBlockedScreenGrabber):
+        return {
+            "ok": True,
+            "settled": True,
+            "skipped": True,
+            "mock_fast": True,
+            "changed_seen": False,
+            "polls": 0,
+            "elapsed_ms": 0.0,
+        }
+
+    q_s = max(0.05, float(quiet_ms) / 1000.0)
+    max_s = max(q_s, float(max_settle_ms) / 1000.0)
+    poll_s = max(0.02, float(poll_interval_ms) / 1000.0)
+    thr = max(0.2, float(change_threshold))
+
+    prev_thumb = baseline_thumb
+    if prev_thumb is None:
+        with _standalone_lock:
+            prev_thumb = _standalone_last_thumb
+
+    polls = 0
+    changed_seen = False
+    quiet_since: Optional[float] = None
+    deadline = time.monotonic() + max_s
+
+    while True:
+        polls += 1
+        tmp_dedupe: Dict[str, Any] = {"last_md5": None, "last_thumb": None}
+        cap = capture_frame_detailed(
+            scope=scope,
+            dedupe=False,
+            grabber=eff_grabber,
+            window_provider=window_provider,
+            sensitive_keywords=sensitive_keywords,
+            self_pid=self_pid,
+            self_hwnds=self_hwnds,
+            dedupe_state=tmp_dedupe,
+        )
+        cur_thumb = tmp_dedupe.get("last_thumb")
+        if not cap.get("ok") or not cur_thumb:
+            return {
+                "ok": False,
+                "settled": False,
+                "mock_fast": is_mock_fast,
+                "changed_seen": changed_seen,
+                "polls": polls,
+                "error_code": str(cap.get("error_code") or "settle_capture_failed"),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            }
+
+        now = time.monotonic()
+        if prev_thumb is not None:
+            mad = mean_abs_thumb_diff(prev_thumb, cur_thumb)
+            if mad > thr:
+                changed_seen = True
+                quiet_since = now
+            elif quiet_since is None:
+                quiet_since = now
+        else:
+            quiet_since = now
+        prev_thumb = cur_thumb
+
+        if is_mock_fast:
+            return {
+                "ok": True,
+                "settled": True,
+                "mock_fast": True,
+                "changed_seen": changed_seen,
+                "polls": polls,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            }
+
+        if quiet_since is not None and (now - quiet_since) >= q_s:
+            return {
+                "ok": True,
+                "settled": True,
+                "mock_fast": False,
+                "changed_seen": changed_seen,
+                "polls": polls,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            }
+        if now >= deadline:
+            return {
+                "ok": True,
+                "settled": False,
+                "timed_out": True,
+                "mock_fast": False,
+                "changed_seen": changed_seen,
+                "polls": polls,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            }
+        time.sleep(min(poll_s, max(0.005, deadline - time.monotonic())))
 
 
 def reset_capture_dedupe() -> None:
@@ -821,7 +1074,9 @@ def capture_frame_detailed(
         height=height,
     )
 
+    cached_rgb = raw_img.convert("RGB")
     if dedupe_state is not None:
+        dedupe_state["last_frame_image"] = cached_rgb
         prev_md5 = dedupe_state.get("last_md5")
         prev_thumb = dedupe_state.get("last_thumb")
         if dedupe and prev_md5 is not None:
@@ -845,9 +1100,10 @@ def capture_frame_detailed(
         dedupe_state["last_md5"] = sig_md5
         dedupe_state["last_thumb"] = thumb_bytes
     else:
-        global _standalone_last_md5, _standalone_last_thumb, _standalone_last_capture_meta
+        global _standalone_last_md5, _standalone_last_thumb, _standalone_last_capture_meta, _standalone_last_frame_image
         with _standalone_lock:
             _standalone_last_capture_meta = _copy_capture_meta(capture_meta)
+            _standalone_last_frame_image = cached_rgb
             if dedupe and _standalone_last_md5 is not None:
                 if (
                     sig_md5 == _standalone_last_md5
@@ -956,7 +1212,8 @@ class ScreenVisionManager:
         self.watch_interval_s: float = DEFAULT_WATCH_INTERVAL_S
         self.sensitive_keywords: List[str] = list(DEFAULT_SENSITIVE_KEYWORDS)
 
-        self._dedupe_state: Dict[str, Any] = {"last_md5": None, "last_thumb": None}
+        self._dedupe_state: Dict[str, Any] = {"last_md5": None, "last_thumb": None, "last_frame_image": None}
+        self._last_frame_image: Optional["Image.Image"] = None
         self._watch_running: bool = False
         self._frames_captured: int = 0
         self._frames_sent: int = 0
@@ -1050,6 +1307,67 @@ class ScreenVisionManager:
         """Return the latest successful capture metadata (scope, physical bbox, window_title, hwnd, timestamp)."""
         with self._lock:
             return _copy_capture_meta(self._last_capture_meta)
+
+    def get_last_frame_image(self) -> Optional["Image.Image"]:
+        """Return a RAM-only copy of the most recently captured PIL RGB Image (never persisted to disk)."""
+        with self._lock:
+            return self._last_frame_image.copy() if self._last_frame_image is not None else None
+
+    def compare_patch_at(
+        self,
+        px: int,
+        py: int,
+        radius: int = DEFAULT_PATCH_RADIUS,
+        *,
+        threshold: float = DEFAULT_PATCH_MAD_THRESHOLD,
+    ) -> Dict[str, Any]:
+        """Compare live local pixel patch around `(px, py)` against the manager's RAM-cached last frame."""
+        with self._lock:
+            ref_img = self._last_frame_image.copy() if self._last_frame_image is not None else None
+            ref_bbox = self._last_capture_meta.get("bbox") if isinstance(self._last_capture_meta, dict) else None
+            grabber = self._grabber
+        return compare_patch_at(
+            px,
+            py,
+            radius=radius,
+            threshold=threshold,
+            grabber=grabber,
+            cached_image=ref_img,
+            cached_bbox=ref_bbox,
+        )
+
+    def wait_for_screen_settle(
+        self,
+        quiet_ms: int = DEFAULT_SETTLE_QUIET_MS,
+        max_settle_ms: int = DEFAULT_SETTLE_MAX_MS,
+        *,
+        scope: Optional[str] = None,
+        poll_interval_ms: int = 75,
+        change_threshold: float = 1.5,
+        mock_fast: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Wait for post-action screen transition to settle quiet (zero-blocking in mock mode)."""
+        with self._lock:
+            eff_scope = normalize_scope(scope, default=self.default_scope)
+            grabber = self._grabber
+            win_provider = self._window_provider
+            kws = list(self.sensitive_keywords)
+            base_thumb = self._dedupe_state.get("last_thumb")
+            self_pid = self._self_pid
+        return wait_for_screen_settle(
+            quiet_ms=quiet_ms,
+            max_settle_ms=max_settle_ms,
+            scope=eff_scope,
+            poll_interval_ms=poll_interval_ms,
+            change_threshold=change_threshold,
+            grabber=grabber,
+            window_provider=win_provider,
+            sensitive_keywords=kws,
+            self_pid=self_pid,
+            self_hwnds=self._current_self_hwnds(),
+            baseline_thumb=base_thumb,
+            mock_fast=mock_fast,
+        )
 
     def update_settings(
         self,
@@ -1233,6 +1551,8 @@ class ScreenVisionManager:
             self._last_capture_at = round(time.time(), 3)
             if isinstance(res.get("capture_meta"), dict):
                 self._last_capture_meta = _copy_capture_meta(res["capture_meta"])
+            if self._dedupe_state.get("last_frame_image") is not None:
+                self._last_frame_image = self._dedupe_state["last_frame_image"]
 
         if focus:
             res["focus"] = str(focus)[:120]

@@ -57,7 +57,17 @@
 
 ## 核心亮点
 
-- **并列双语音引擎一键切换（本地双脑模式 ↔ Gemini Live 全双工）**：默认使用**本地双脑模式**（CPU ASR + Breeze TTS + 三层双脑），可在设置抽屉第 2 页顶部液态墨滴滑块一键切换为 **Gemini Live 全双工**（基于 `aiohttp` WebSocket 直连 `BidiGenerateContent`）：16kHz PCM ~100ms 块实时直推、24kHz PCM 零转码直通播放与电平驱动（不占 Breeze 显存、不占本地 ASR CPU）、实时双语字幕与毫秒级打断清空，并原生集成 **13 项原生工具（按需看屏 `look_at_screen` + 9 项桌面快手工具 + 3 项后台 Orca 慢脑工具）**。
+- **并列双语音引擎一键切换（本地双脑模式 ↔ Gemini Live 全双工）**：默认使用**本地双脑模式**（CPU ASR + Breeze TTS + 三层双脑），可在设置抽屉第 2 页顶部液态墨滴滑块一键切换为 **Gemini Live 全双工**（基于 `aiohttp` WebSocket 直连 `BidiGenerateContent`）：16kHz PCM ~100ms 块实时直推、24kHz PCM 零转码直通播放与电平驱动（不占 Breeze 显存、不占本地 ASR CPU）、实时双语字幕与毫秒级打断清空，并原生集成 **15 项原生工具（按需看屏 `look_at_screen` + 透明屏幕标注 `desktop_annotate` + 10 项桌面快手/连招工具 + 3 项后台 Orca 慢脑工具）**。
+- **v37 圆润方框留白眼镜、问号疑惑深度思考与 sayhand 中层体验（屏幕画框标注 + 批量连招 + 防错点校验 + 不抢鼠标与人类接管即停）**：
+  - **悬浮球与主舞台表情精修**：
+    - **圆润方框留白眼镜（Squircle）**：戴镜时双竖眼平滑微缩至约 58% 高度（宽约 82%）并自动对齐宽松圆润方框镜片中心（上下左右通透留白、精致鼻梁桥、镜腿微露与 45° 反光微扫），暗/浅双主题自动反色，打开「持续盯屏」开关即刻弹簧戴镜（不依赖 Gemini Live 连线状态），关闭即刻摘下，单次 `look_at_screen` 触发 1.3s 轻巧戴一下再摘下。
+    - **深度思考「问号 ? + 朝右上角疑惑凝视」**：处于深度思考、`desktop_act` 连招执行或后台 `bot:parasite` 干活状态时，圆脸轻微歪头、左眼微眯略低右眼略抬望向右上角，并浮现柔和呼吸的清晰圆角问号 `?`；62px 悬浮球在 Win32 `SetWindowRgn` 下通过 `CombineRgn` 动态合并右上角微泡区域，确保问号绝不被窗口裁剪切掉。
+  - **透明点击穿透屏幕标注（`screen_overlay.py` + `desktop_annotate`）**：纯 Win32 `ctypes` 分层穿透窗口（`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`），按 `get_last_capture_meta()` 高 DPI 零偏移映射 0–1000 坐标，绝不抢焦点、绝不拦截点击；支持 `draw_box`、`draw_arrow`、`label`、`clear` 四种动作，默认 12 秒自动清除，按 Esc 急停一键清空。
+  - **批量连招（`desktop_act(steps)`）、不抢鼠标与防错点安全闭环**：
+    - 一次接收多步动作数组（`click`/`double_click`/`right_click`/`drag`/`scroll`/`type_text`/`hotkey`/`open_app`/`focus_window`/`window_action`/`annotate`/`wait`），按序执行并汇总每步 `evidence`。
+    - **不抢鼠标（Pointer Lease）**：点击/拖拽/滚动前记录 `GetCursorPos`，动作完成后几毫秒内立刻 `SetCursorPos` 归还原位。
+    - **点击前防错点校验**：`screen_frames.py` 在内存中缓存最新一帧 PIL Image（绝不落盘），提供 `compare_patch_at(px, py, radius=32)` 与 `wait_for_screen_settle()`；点击前若前台窗口已切走或目标局部像素突变（弹窗遮挡/按钮移位），立刻拒绝并返回 `stale_target=true` 提示重看最新画面。
+    - **人类接管即停**：多步 `desktop_act` 每步前后检测用户键鼠输入或 `emergency_stop()`，一旦检测到立刻中止后续步骤并返回 `paused_by_user=true`。
 - **v36 视觉归一化坐标鼠标点击（`desktop_click`）与安全快捷键/媒体键（`desktop_hotkey`）闭环**：
   - **高 DPI 零偏移视觉点击（`desktop_click`）**：`screen_frames.py` 在每次成功截帧时记录内存元数据 `get_last_capture_meta()`（`scope`、物理像素 `bbox`、`window_title`、`hwnd`、`timestamp`），将模型给出的 `0–1000` 归一化坐标无损映射回 DWM 物理屏幕像素（彻底消除 125%/150% DPI 缩放偏差），通过纯 `ctypes` `SetCursorPos + SendInput` 支持左键/双击/右键点击；打通「打开 QQ 音乐 → `look_at_screen` 看图定位搜索框 → `desktop_click` 点击搜索栏 → `desktop_type_text` 搜歌 → `look_at_screen` 确认结果 → `desktop_click` 点播放」的 1–4 步视觉点击闭环。
   - **四重点击安全护栏**：① 严禁点击落入 `parasite` 自身窗口或敏感隐私黑名单窗口（密码管理器/无痕窗口）；② 单轮语音会话内连续自动点击超过 5 步（`max_click_steps=5`，新一轮用户发言自动调用 `reset_turn_click_budget()` 重置）立即熔断拦截并要求用户确认；③ `high_risk=true` 或 `reason` 命中高风险关键词（付款/支付/转账/删除/卸载/清空/确认发送/提交订单等）强制走 30 秒一次性 `confirmation_token` 口头二次确认；④ 全程受总开关与 `emergency_stop()` 急停约束。
@@ -236,9 +246,10 @@ orca-voice-companion-ui/
 ├── decision_router.py            # Tier 1 独立决策路由（rules / ollama / jev_compat）
 ├── dual_brain.py                 # Tier 2 快脑主备自动故障转移与 SharedContextLedger
 ├── chat_backends.py              # Gemini Native / OpenAI Compat / Ollama 流式客户端 + Keep-Alive
-├── gemini_live_client.py         # Gemini Live (BidiGenerateContent) 全双工 WebSocket 客户端、13 原生工具与长会话续命
-├── screen_frames.py              # v36 屏幕视觉内存截帧（ctypes Win32 高 DPI 物理 bbox 元数据、Z-order 自跳过、敏感黑名单与 64x36 去重）
-├── desktop_actions.py            # v36 桌面快手操控（Computer Use · 9 项标准库工具：视觉点击/媒体快捷键/窗口布局 + 三级安全护栏 + 5 步熔断 + 急停）
+├── gemini_live_client.py         # Gemini Live (BidiGenerateContent) 全双工 WebSocket 客户端、15 原生工具与长会话续命
+├── screen_frames.py              # v37 屏幕视觉内存截帧（高 DPI 物理 bbox、内存 PIL 帧缓存、局部像素比对 compare_patch_at 与稳定等待）
+├── screen_overlay.py             # v37 透明点击穿透 Win32 屏幕标注覆盖层（desktop_annotate：画框/箭头/文字/清空 + 自动过期与 Esc 急停清空）
+├── desktop_actions.py            # v37 桌面快手操控（Computer Use · 10 项标准库工具：desktop_act 批量连招/不抢鼠标/人类接管即停/防错点校验 + 三级安全护栏）
 ├── orca_targets.py               # Orca Bot / Session 只读发现与切窗聚焦计划
 ├── agent_command_policy.py       # 高危命令拦截、交付物识别与口语化清洗提炼
 ├── progress_observer.py          # 后台任务里程碑进度观察器

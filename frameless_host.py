@@ -285,7 +285,12 @@ FRAMELESS_BOOT_SCRIPT = r"""
           overlay_rects: Array.isArray(overlayRects) ? overlayRects : null,
         });
       },
-      setOrbActivity(voiceActive) { return this.post('orb_activity', { voice_active: Boolean(voiceActive) }); },
+      setOrbActivity(voiceActive, thinkingActive = false) {
+        return this.post('orb_activity', {
+          voice_active: Boolean(voiceActive),
+          thinking_active: Boolean(thinkingActive),
+        });
+      },
       saveOrbPos() { return this.post('save_orb_pos'); },
     };
     const applyRootAttrs = (maximized = false, focused = true) => {
@@ -1979,29 +1984,56 @@ def compute_orb_window_region_spec(
     *,
     aa_pad_px: int = 1,
     overlay_rects_px: Optional[list[Tuple[int, int, int, int, int]]] = None,
+    thinking_badge: bool = False,
 ) -> Dict[str, Any]:
-    """Compute exact circular Win32 HRGN geometry (+ optional rounded-rect bubble/menu union).
+    """Compute exact circular Win32 HRGN geometry (+ optional rounded-rect bubble/menu or '?' thinking badge union).
 
     The ellipse tightly hugs the 62px orb silhouette (+aa_pad_px anti-alias margin) so zero
     rectangular pixels or square DWM shadows can ever appear outside the circle.
+    When `thinking_badge=True`, combines a compact top-right micro-bubble ellipse so the floating
+    deep-thinking '?' mark is never clipped by Win32 SetWindowRgn.
     """
     pad = max(0, int(aa_pad_px))
     ox = int(orb_off_x_px)
     oy = int(orb_off_y_px)
     d = max(4, int(orb_diameter_px))
     ellipse = (ox - pad, oy - pad, ox + d + pad, oy + d + pad)
+    extra_ellipses: list[Tuple[int, int, int, int]] = []
+    if thinking_badge:
+        r = d / 2.0
+        cx = ox + r
+        cy = oy + r
+        bx = cx + r * 0.84
+        by = cy - r * 0.84
+        br = max(10.0, r * 0.44) + pad
+        extra_ellipses.append(
+            (
+                max(0, int(math.floor(bx - br))),
+                max(0, int(math.floor(by - br))),
+                int(math.ceil(bx + br)),
+                int(math.ceil(by + br)),
+            )
+        )
     round_rects: list[Tuple[int, int, int, int, int, int]] = []
     if overlay_rects_px:
         for rec in overlay_rects_px:
             if len(rec) < 4:
                 continue
-            l, t, r, b = int(rec[0]), int(rec[1]), int(rec[2]), int(rec[3])
+            l, t, r_x, b = int(rec[0]), int(rec[1]), int(rec[2]), int(rec[3])
             rad = max(2, int(rec[4])) if len(rec) >= 5 else 13
-            if r > l + 2 and b > t + 2:
-                round_rects.append((l, t, r, b, rad * 2, rad * 2))
+            if r_x > l + 2 and b > t + 2:
+                round_rects.append((l, t, r_x, b, rad * 2, rad * 2))
+    if round_rects:
+        mode = "circle_union_overlay"
+    elif extra_ellipses:
+        mode = "circle_union_thinking"
+    else:
+        mode = "circle"
     return {
-        "mode": "circle_union_overlay" if round_rects else "circle",
+        "mode": mode,
         "ellipse": ellipse,
+        "extra_ellipses": extra_ellipses,
+        "thinking_badge": bool(extra_ellipses),
         "round_rects": round_rects,
         "overlay_count": len(round_rects),
     }
@@ -2014,7 +2046,7 @@ def apply_orb_window_region(
     gdi32_api: Any = None,
     user32_api: Any = None,
 ) -> Dict[str, Any]:
-    """Apply circular (or circle OR rounded-rect overlay) Win32 SetWindowRgn to clip away all square background."""
+    """Apply circular (or circle OR thinking badge / rounded-rect overlay) Win32 SetWindowRgn."""
     g32 = gdi32 if gdi32_api is None else gdi32_api
     u32 = user32 if user32_api is None else user32_api
     h = int(hwnd or 0)
@@ -2026,6 +2058,15 @@ def apply_orb_window_region(
     hrgn = g32.CreateEllipticRgn(int(el[0]), int(el[1]), int(el[2]), int(el[3]))
     if not hrgn:
         return {"applied": False, "reason": "create_elliptic_rgn_failed"}
+    extra_count = 0
+    for eel in (region_spec.get("extra_ellipses") or ()):
+        if len(eel) != 4:
+            continue
+        sub = g32.CreateEllipticRgn(int(eel[0]), int(eel[1]), int(eel[2]), int(eel[3]))
+        if sub:
+            g32.CombineRgn(hrgn, hrgn, sub, RGN_OR)
+            g32.DeleteObject(sub)
+            extra_count += 1
     combined_count = 0
     for rr in (region_spec.get("round_rects") or ()):
         if len(rr) != 6:
@@ -2043,10 +2084,18 @@ def apply_orb_window_region(
             pass
         return {"applied": False, "reason": "set_window_rgn_failed"}
     # Ownership of hrgn transferred to Windows upon successful SetWindowRgn; MUST NOT DeleteObject(hrgn).
+    if combined_count > 0:
+        out_mode = "circle_union_overlay"
+    elif extra_count > 0:
+        out_mode = "circle_union_thinking"
+    else:
+        out_mode = "circle"
     return {
         "applied": True,
-        "mode": "circle_union_overlay" if combined_count > 0 else "circle",
+        "mode": out_mode,
         "ellipse": tuple(int(v) for v in el),
+        "thinking_badge": extra_count > 0,
+        "extra_ellipse_count": extra_count,
         "overlay_count": combined_count,
     }
 
@@ -2191,6 +2240,7 @@ class FramelessWebViewWindow:
         }
         self._orb_sm = OrbEdgeDockStateMachine(idle_delay_s=MINI_ORB_PEEK_IDLE_DELAY_S)
         self._orb_expanded: bool = False
+        self._orb_thinking_badge: bool = False
         self._orb_overlay_rects_dip: list[Tuple[int, int, int, int, int]] = []
         self._orb_rgn_mode: str = "none"
         self._orb_dom_hovered: bool = False
@@ -2392,6 +2442,7 @@ class FramelessWebViewWindow:
             lay["orb_diameter_px"],
             aa_pad_px=aa_pad,
             overlay_rects_px=overlay_px,
+            thinking_badge=bool(self._orb_thinking_badge),
         )
         res = apply_orb_window_region(self.hwnd, spec)
         if res.get("applied"):
@@ -2935,12 +2986,16 @@ class FramelessWebViewWindow:
             # Update combined HRGN seamlessly when exact DOM bubble/menu rects arrive post-resize
             self._apply_orb_window_region_ui()
 
-    def _set_orb_activity_ui(self, voice_active: bool) -> None:
+    def _set_orb_activity_ui(self, voice_active: bool, thinking_active: bool = False) -> None:
         if not self.hwnd or not user32.IsWindow(self.hwnd) or self._layout_mode != "mini_orb":
             return
         now = time.monotonic()
         was_peeked = self._orb_sm.is_peeked
         self._orb_sm.set_voice_active(voice_active, now)
+        want_badge = bool(thinking_active)
+        if want_badge != self._orb_thinking_badge:
+            self._orb_thinking_badge = want_badge
+            self._apply_orb_window_region_ui()
         if voice_active and was_peeked and self._orb_dock_info:
             self._start_orb_slide_anim(
                 int(self._orb_dock_info["orb_x"]),
@@ -3513,7 +3568,8 @@ class FramelessWebViewWindow:
             self._schedule_ui(lambda b=bv, m=mo, r=orects: self._set_orb_overlay_ui(b, m, r))
         elif action == "orb_activity":
             va = bool(data.get("voice_active"))
-            self._schedule_ui(lambda v=va: self._set_orb_activity_ui(v))
+            ta = bool(data.get("thinking_active"))
+            self._schedule_ui(lambda v=va, t=ta: self._set_orb_activity_ui(v, t))
         elif action == "save_orb_pos":
             self._schedule_ui(self._save_orb_pos_ui)
         elif action == "set_size":

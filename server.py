@@ -69,6 +69,7 @@ class CompanionServer:
         screen_vision_config_path: Optional[Path] = None,
         screen_grabber: Optional[Any] = None,
         screen_window_provider: Optional[Any] = None,
+        screen_overlay_backend: Optional[Any] = None,
         focus_prefs_path: Optional[Path] = None,
         smart_turn_model_path: Optional[Path] = None,
         skip_smart_turn_warm: bool = False,
@@ -125,6 +126,7 @@ class CompanionServer:
             screen_vision_config_path=screen_vision_config_path,
             screen_grabber=screen_grabber,
             screen_window_provider=screen_window_provider,
+            screen_overlay_backend=screen_overlay_backend,
             focus_prefs_path=focus_prefs_path,
             smart_turn_model_path=smart_turn_model_path,
             skip_smart_turn_warm=skip_smart_turn_warm,
@@ -613,6 +615,26 @@ class CompanionServer:
 
     async def _handle_get_screen_vision(self, request: web.Request) -> web.Response:
         return web.json_response({"ok": True, **self.bridge.get_screen_vision_snapshot()})
+
+    async def _handle_get_screen_overlay(self, request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, **self.bridge.get_screen_overlay_snapshot()})
+
+    async def _handle_set_screen_overlay(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "json object required"}, status=400)
+        action = str(body.get("action") or "").strip().lower()
+        if action == "clear":
+            res = await asyncio.to_thread(self.bridge.clear_screen_overlay, str(body.get("reason") or "api_clear"))
+            return web.json_response({**res, "screen_overlay": self.bridge.get_screen_overlay_snapshot()})
+        res = await asyncio.to_thread(self.bridge.screen_overlay.handle_tool_call, "desktop_annotate", body)
+        return web.json_response(
+            {**res, "screen_overlay": self.bridge.get_screen_overlay_snapshot()},
+            status=200 if res.get("ok") else 400,
+        )
 
     async def _handle_set_screen_vision(self, request: web.Request) -> web.Response:
         try:
@@ -1373,6 +1395,8 @@ class CompanionServer:
         app.router.add_post("/api/desktop_control", self._handle_set_desktop_control)
         app.router.add_get("/api/screen_vision", self._handle_get_screen_vision)
         app.router.add_post("/api/screen_vision", self._handle_set_screen_vision)
+        app.router.add_get("/api/screen_overlay", self._handle_get_screen_overlay)
+        app.router.add_post("/api/screen_overlay", self._handle_set_screen_overlay)
         app.router.add_get("/api/decision_router", self._handle_get_decision_router)
         app.router.add_post("/api/decision_router", self._handle_set_decision_router)
         app.router.add_get("/api/chat_backends", self._handle_get_chat_backends)

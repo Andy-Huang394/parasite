@@ -1130,23 +1130,33 @@ window.addEventListener('orca:window-state', (ev) => {
 });
 
 let lastReportedOrbActivity = null;
+let lastReportedOrbThinking = null;
 function notifyHostOrbActivity() {
-  const bgActive = Boolean(sphere.getDebugMetrics?.().bgTaskActive);
+  const dbg = sphere.getDebugMetrics?.() || {};
+  const bgActive = Boolean(dbg.bgTaskActive);
+  const actActive = Boolean(dbg.desktopActActive);
+  const isSleep = currentState === 'idle' || currentState === 'stopped';
+  const isThink = currentState === 'transcribing' || currentState === 'waiting';
+  const thinkingActive = Boolean(
+    currentState !== 'error'
+    && (isThink || actActive || (bgActive && isSleep))
+  );
   const voiceActive = Boolean(
     currentState === 'recording'
     || currentState === 'speaking'
-    || currentState === 'transcribing'
-    || currentState === 'waiting'
+    || isThink
     || bgActive
+    || actActive
   );
-  if (voiceActive === lastReportedOrbActivity) return;
+  if (voiceActive === lastReportedOrbActivity && thinkingActive === lastReportedOrbThinking) return;
   lastReportedOrbActivity = voiceActive;
+  lastReportedOrbThinking = thinkingActive;
   const wsShell = window.__ORCA_WINDOW_SHELL__;
   if (wsShell && wsShell.frameless) {
     if (typeof wsShell.setOrbActivity === 'function') {
-      wsShell.setOrbActivity(voiceActive);
+      wsShell.setOrbActivity(voiceActive, thinkingActive);
     } else {
-      wsShell.post?.('orb_activity', { voice_active: voiceActive });
+      wsShell.post?.('orb_activity', { voice_active: voiceActive, thinking_active: thinkingActive });
     }
   }
 }
@@ -2640,10 +2650,6 @@ function connectWs() {
             ? Boolean(screenVisionState.continuous_watch_running)
             : false,
         });
-        if (!nextLiveActive || !nextLiveConnected) {
-          lastGlassesWatching = false;
-          sphere.setGlassesState?.('off');
-        }
       }
       if (msg.error) {
         setGeminiLiveMsg(msg.error, true);
@@ -2660,6 +2666,8 @@ function connectWs() {
     if (msg.type === 'desktop_control_updated') {
       if (msg.desktop_control) {
         syncDesktopControlUi(msg.desktop_control);
+        sphere.setDesktopActActive?.(Boolean(msg.desktop_control.desktop_act_active || msg.desktop_control.running_tool === 'desktop_act'));
+        notifyHostOrbActivity();
       }
       if (msg.session_resumption) {
         sessionResumptionState = msg.session_resumption;
@@ -2669,6 +2677,12 @@ function connectWs() {
       if (msg.screen_vision) {
         syncScreenVisionUi(msg.screen_vision);
       }
+      return;
+    }
+
+    if (msg.type === 'desktop_act_status') {
+      sphere.setDesktopActActive?.(Boolean(msg.active));
+      notifyHostOrbActivity();
       return;
     }
 
@@ -4003,19 +4017,13 @@ els.drwBtnDesktopEmergencyStop?.addEventListener('click', () => {
   applyDesktopControlUpdate({ action: 'emergency_stop', reason: 'manual_emergency_stop' });
 });
 
-// ── Screen Vision Privacy, On-Demand / Continuous Watch & v35 Glasses Sync ──
+// ── Screen Vision Privacy, On-Demand / Continuous Watch & v37 Instant Glasses Sync ──
 function isGlassesWatchingState(svState) {
   if (!svState || typeof svState !== 'object') return false;
   const enabled = Boolean(svState.screen_vision_enabled);
   const watchEnabled = Boolean(svState.continuous_watch_enabled);
   const watchRunning = Boolean(svState.continuous_watch_running);
-  const liveModeActive = svState.live_mode_active != null
-    ? Boolean(svState.live_mode_active)
-    : (voiceEngineMode === 'gemini_live');
-  const liveConnected = svState.live_connected != null
-    ? Boolean(svState.live_connected)
-    : Boolean(geminiLiveState?.connected);
-  return enabled && liveModeActive && liveConnected && (watchRunning || watchEnabled);
+  return enabled && (watchRunning || watchEnabled);
 }
 
 function triggerQuickPeekDeduped(durationMs = 1300) {
@@ -4946,6 +4954,14 @@ window.__ORCA_VOICE_DEBUG__ = {
   setGlassesState: (mode) => sphere.setGlassesState?.(mode),
   triggerQuickPeek: (durationMs) => sphere.triggerQuickPeek?.(durationMs),
   getGlassesState: () => sphere.getGlassesState?.() || null,
+  setBgTaskActive: (active) => {
+    sphere.setBgTaskActive?.(Boolean(active));
+    notifyHostOrbActivity();
+  },
+  setDesktopActActive: (active) => {
+    sphere.setDesktopActActive?.(Boolean(active));
+    notifyHostOrbActivity();
+  },
   showMiniOrbBubble,
   hideMiniOrbBubble,
   triggerStop,

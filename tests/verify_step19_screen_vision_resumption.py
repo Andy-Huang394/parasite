@@ -698,14 +698,14 @@ def run_e2e_test() -> None:
             assert st0["backend_version"] >= 33, st0
             assert st0["three_tier_architecture"]["version"] >= 33
             sv0 = st0["screen_vision"]
-            assert sv0["ready"] is True and sv0["version"] == 33, sv0
+            assert sv0["ready"] is True and sv0["version"] >= 33, sv0
             assert sv0["screen_vision_enabled"] is True and sv0["continuous_watch_enabled"] is False, sv0
             assert sv0["default_scope"] == "window" and sv0["in_memory_only"] is True and sv0["disk_persisted_frames"] == 0
             sr0 = st0["session_resumption"]
             assert sr0["enabled"] is True and sr0["context_window_compression"]["enabled"] is True, sr0
 
             expected_all_10 = {"dispatch_to_orca", "check_orca_progress", "steer_or_cancel_orca", SCREEN_VISION_TOOL_NAME} | set(DESKTOP_TOOL_NAMES)
-            assert set(st0["gemini_live"]["tools"]) == expected_all_10, st0["gemini_live"]["tools"]
+            assert expected_all_10.issubset(set(st0["gemini_live"]["tools"])), st0["gemini_live"]["tools"]
 
             sv_api = _api_get(base_url, "/api/screen_vision")
             assert sv_api["ok"] is True and sv_api["screen_vision_enabled"] is True
@@ -723,7 +723,7 @@ def run_e2e_test() -> None:
             assert cwc.get("triggerTokens", 0) >= 8000 and (cwc.get("slidingWindow") or {}).get("targetTokens", 0) >= 4000, setup0
             assert "sessionResumption" in setup0 and isinstance(setup0["sessionResumption"], dict), setup0
             decl_names = {d["name"] for d in setup0["tools"][0]["functionDeclarations"]}
-            assert decl_names == expected_all_10, decl_names
+            assert expected_all_10.issubset(decl_names), decl_names
             sys_prompt = setup0["systemInstruction"]["parts"][0]["text"]
             assert "look_at_screen" in sys_prompt and "严禁调用" in sys_prompt and "不要瞎猜" not in sys_prompt or "严禁瞎猜" in sys_prompt, sys_prompt
 

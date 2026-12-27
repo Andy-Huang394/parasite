@@ -526,19 +526,18 @@ def run_e2e_test() -> None:
                     timeout=5000,
                 )
 
-                # Test Live disconnect -> auto take off glasses; reconnect -> auto put back on; switch local -> auto take off
-                print("[3/4] Verifying Live disconnect / switch-to-local auto-take-off...")
+                # Test v37 instant-glasses rule: glasses stay ON whenever continuous_watch_enabled=True
+                # regardless of Gemini Live connection state or local mode, and lift off immediately when watch is disabled.
+                print("[3/4] Verifying v37 instant continuous-watch glasses persistence across Live disconnect / local mode...")
                 _api_post(base_url, "/api/gemini_live/disconnect", {})
-                page.wait_for_function(
-                    "() => { const g = window.__ORCA_VOICE_DEBUG__.getGlassesState(); return g.mode === 'off' && g.alpha === 0 && document.documentElement.dataset.glassesWatching === 'false'; }",
-                    timeout=4000,
-                )
-                _api_post(base_url, "/api/gemini_live/connect", {})
-                page.wait_for_function(
-                    "() => { const g = window.__ORCA_VOICE_DEBUG__.getGlassesState(); return g.mode === 'watching' && g.alpha >= 0.95; }",
-                    timeout=4000,
-                )
+                page.wait_for_timeout(180)
+                g_disc = page.evaluate("() => window.__ORCA_VOICE_DEBUG__.getGlassesState()")
+                assert g_disc["mode"] == "watching" and g_disc["alpha"] >= 0.95, g_disc
                 _api_post(base_url, "/api/voice_engine", {"voice_engine_mode": "local_dual_brain"})
+                page.wait_for_timeout(180)
+                g_loc = page.evaluate("() => window.__ORCA_VOICE_DEBUG__.getGlassesState()")
+                assert g_loc["mode"] == "watching" and g_loc["alpha"] >= 0.95, g_loc
+                _api_post(base_url, "/api/screen_vision", {"continuous_watch_enabled": False})
                 page.wait_for_function(
                     "() => { const g = window.__ORCA_VOICE_DEBUG__.getGlassesState(); return g.mode === 'off' && g.alpha === 0; }",
                     timeout=4000,

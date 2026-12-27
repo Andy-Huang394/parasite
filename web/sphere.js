@@ -278,6 +278,9 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
   let currentPhase = '';
   let currentTheme = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
   let bgTaskActive = false;
+  let desktopActActive = false;
+  let lastThinkingQuestionVisible = false;
+  let lastThinkingQuestionPos = null;
   let reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || false;
   let motionIntensity = 'strong';
   let orbMode = 'face';
@@ -427,6 +430,11 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
 
   function setBgTaskActive(active) {
     bgTaskActive = Boolean(active);
+    if (!renderPaused) drawFrame(performance.now(), 0, true);
+  }
+
+  function setDesktopActActive(active) {
+    desktopActActive = Boolean(active);
     if (!renderPaused) drawFrame(performance.now(), 0, true);
   }
 
@@ -583,14 +591,18 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
   }
 
   function getGlassesState() {
+    const gClamp = currentState === 'error' ? 0 : clamp(glassesAnim.alpha, 0, 1);
     return {
       mode: glassesAnim.continuousWatch ? 'watching' : (glassesAnim.quickPeekTimer > 0 ? 'peek' : 'off'),
+      frameVariant: 'squircle',
       continuousWatch: glassesAnim.continuousWatch,
       wantVisible: glassesAnim.wantVisible,
       active: glassesAnim.alpha > 0.04,
       alpha: Number(glassesAnim.alpha.toFixed(4)),
       offsetY: Number(glassesAnim.offsetY.toFixed(4)),
       tilt: Number(glassesAnim.tilt.toFixed(4)),
+      eyeHeightScale: Number((1 - gClamp * 0.42).toFixed(4)),
+      eyeWidthScale: Number((1 - gClamp * 0.18).toFixed(4)),
       quickPeekRemainingMs: Math.round(glassesAnim.quickPeekTimer * 1000),
       quickPeekCount: glassesAnim.quickPeekCount,
       focusBlinkCount: glassesAnim.focusBlinkCount,
@@ -671,145 +683,181 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
     }
   }
 
-  function drawMinimalistGlasses(R, isLight, isMiniOrb, env, frozenStill) {
+  function drawQuestionMark(x, y, scale, color, t, isMiniOrb, isLight, frozenStill) {
+    // Crisp, friendly rounded geometric '?' (R2 design) legible at both main stage & 62px Mini Orb
+    const effT = (frozenStill || reducedMotion) ? 0 : t;
+    const bob = Math.sin(effT * 2.8) * (scale * 0.14);
+    const sway = Math.sin(effT * 1.9) * 0.10;
+    const pulse = 0.94 + 0.06 * Math.sin(effT * 3.2);
+
+    ctx.save();
+    ctx.translate(x, y + bob);
+
+    if (isMiniOrb) {
+      // Soft contrasting circular micro-bubble inside the combined Win32 HRGN so '?' stays razor-clear over any wallpaper
+      const badgeR = Math.max(9.5, scale * 1.05);
+      ctx.beginPath();
+      ctx.arc(0, 0, badgeR, 0, Math.PI * 2);
+      ctx.fillStyle = isLight ? 'rgba(20,23,31,0.92)' : 'rgba(244,246,250,0.95)';
+      ctx.fill();
+      ctx.strokeStyle = isLight ? 'rgba(255,255,255,0.28)' : 'rgba(15,23,42,0.18)';
+      ctx.lineWidth = 1.0;
+      ctx.stroke();
+    }
+
+    ctx.rotate(0.12 + sway);
+    ctx.scale(pulse, pulse);
+
+    const markColor = isMiniOrb ? (isLight ? '#f8fafc' : '#11141c') : color;
+    ctx.strokeStyle = markColor;
+    ctx.fillStyle = markColor;
+    ctx.lineWidth = Math.max(isMiniOrb ? 2.0 : 2.4, scale * 0.24);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    if (!isMiniOrb) {
+      ctx.shadowColor = isLight ? 'rgba(255,255,255,0.45)' : 'rgba(0,0,0,0.45)';
+      ctx.shadowBlur = Math.max(3, scale * 0.22);
+    }
+
+    // Top hook of '?'
+    ctx.beginPath();
+    ctx.arc(0, -scale * 0.30, scale * 0.32, Math.PI * 1.05, Math.PI * 0.35, false);
+    ctx.quadraticCurveTo(scale * 0.02, scale * 0.04, 0, scale * 0.20);
+    ctx.stroke();
+
+    // Dot of '?'
+    ctx.beginPath();
+    ctx.arc(0, scale * 0.50, Math.max(1.3, scale * 0.135), 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawMinimalistGlasses(R, isLight, isMiniOrb, env, frozenStill, gClamp) {
     if (glassesAnim.alpha <= 0.01) return;
 
     const jitX = env.active ? Math.sin(simTime * 76) * 1.2 * env.flash : 0;
     const jitY = env.active ? Math.cos(simTime * 68) * 0.85 * env.flash : 0;
-    const gx = glassesAnim.followX * R * 0.80 + jitX;
-    const gy = -R * 0.03 + glassesAnim.followY * R * 0.72 + glassesAnim.offsetY * R + jitY;
+    const gazeDamp = 1 - gClamp * 0.45;
+    const gx = glassesAnim.followX * R * 0.80 * gazeDamp + jitX;
+    const gy = -R * 0.03 + glassesAnim.followY * R * 0.72 * gazeDamp + glassesAnim.offsetY * R + jitY;
 
-    const lensGap = R * (isMiniOrb ? 0.264 : 0.258);
-    const lensW = R * (isMiniOrb ? 0.422 : 0.412);
-    const lensH = R * (isMiniOrb ? 0.510 : 0.492);
-    const cornerR = lensW * 0.36;
-    const frameW = isMiniOrb ? Math.max(1.5, R * 0.050) : Math.max(2.5, R * 0.034);
-    const innerEdgeX = lensGap - lensW * 0.5;
-    const outerEdgeX = lensGap + lensW * 0.5;
-    const templeLen = R * (isMiniOrb ? 0.068 : 0.076);
+    // R2 Generous Squircle Frames: ample breathing room around shrunken centered vertical eyes
+    const bridgeGap = R * 0.10;
+    const lensW = R * 0.64;
+    const lensH = R * 0.58;
+    const lensR = R * 0.21;
+    const leftX = -bridgeGap * 0.5 - lensW;
+    const rightX = bridgeGap * 0.5;
+    const topY = -lensH * 0.5;
+    const strokeW = Math.max(1.75, R * 0.068);
+    const frameStroke = isLight ? '#f5f7fb' : '#11141c';
+    const glintColor = isLight ? 'rgba(255,255,255,0.55)' : 'rgba(255,255,255,0.85)';
 
-    // Restrained 45-degree specular sheen sweep (burst on land/peek, subtle periodic glide during watch)
+    // Restrained 45-degree specular sheen sweep (burst on land/peek, smooth periodic glide during watch)
     let sweepT = -1;
     if (!frozenStill && !reducedMotion) {
       if (glassesAnim.sheenBurst > 0) {
         sweepT = glassesAnim.sheenBurst;
-      } else if (glassesAnim.wantVisible && glassesAnim.sheenClock < 0.92) {
-        sweepT = glassesAnim.sheenClock / 0.92;
+      } else if (glassesAnim.wantVisible && glassesAnim.sheenClock < 1.15) {
+        sweepT = glassesAnim.sheenClock / 1.15;
       }
     }
 
     ctx.save();
-    ctx.globalAlpha *= clamp(glassesAnim.alpha, 0, 1);
+    const alpha = clamp(glassesAnim.alpha, 0, 1);
+    ctx.globalAlpha *= alpha;
     ctx.translate(gx, gy);
     ctx.rotate(glassesAnim.tilt);
     ctx.scale(glassesAnim.scale, glassesAnim.scale);
 
-    // 1. Translucent lens tint + 45-degree fine diagonal specular reflections
-    for (const side of [-1, 1]) {
-      const lx = side * lensGap - lensW * 0.5;
-      const ly = -lensH * 0.5;
-
+    // 1. Translucent lens tint + 45-degree diagonal specular reflections
+    for (const lx of [leftX, rightX]) {
       ctx.save();
-      traceRoundedLens(lx, ly, lensW, lensH, cornerR);
-      const tintGrad = ctx.createLinearGradient(lx, ly, lx + lensW, ly + lensH);
+      traceRoundedLens(lx, topY, lensW, lensH, lensR);
+      const tintGrad = ctx.createLinearGradient(lx, topY, lx + lensW, topY + lensH);
       if (isLight) {
-        // Light theme: black face + pure white frame -> subtle frosted glass lens tint
-        tintGrad.addColorStop(0, 'rgba(255,255,255,0.12)');
-        tintGrad.addColorStop(0.55, 'rgba(218,232,255,0.065)');
+        tintGrad.addColorStop(0, 'rgba(255,255,255,0.11)');
+        tintGrad.addColorStop(0.55, 'rgba(225,236,255,0.065)');
         tintGrad.addColorStop(1, 'rgba(255,255,255,0.03)');
       } else {
-        // Dark theme: white face + pure black frame -> crisp subtle cool glass tint
-        tintGrad.addColorStop(0, 'rgba(24,36,56,0.075)');
-        tintGrad.addColorStop(0.55, 'rgba(72,112,168,0.048)');
-        tintGrad.addColorStop(1, 'rgba(15,23,42,0.028)');
+        tintGrad.addColorStop(0, 'rgba(15,23,42,0.075)');
+        tintGrad.addColorStop(0.55, 'rgba(48,74,116,0.048)');
+        tintGrad.addColorStop(1, 'rgba(15,23,42,0.025)');
       }
       ctx.fillStyle = tintGrad;
       ctx.fill();
 
-      // Clip specular lines strictly inside the lens silhouette
+      // Clip specular highlights strictly inside each squircle lens
       ctx.clip();
       ctx.lineCap = 'round';
 
-      // Static restrained 45-degree specular highlight streak tucked gracefully in upper-left corner
-      const sx0 = lx + lensW * 0.12;
-      const sy0 = ly + lensH * 0.36;
-      const sx1 = lx + lensW * 0.12 + lensH * 0.26;
-      const sy1 = ly + lensH * 0.10;
+      // Subtle upper-left 45-degree reflection streak
+      const sx0 = lx + lensW * 0.14;
+      const sy0 = topY + lensH * 0.34;
+      const sx1 = lx + lensW * 0.14 + lensH * 0.24;
+      const sy1 = topY + lensH * 0.10;
       ctx.beginPath();
       ctx.moveTo(sx0, sy0);
       ctx.lineTo(sx1, sy1);
-      ctx.strokeStyle = isLight ? 'rgba(255,255,255,0.28)' : 'rgba(255,255,255,0.52)';
-      ctx.lineWidth = isMiniOrb ? 0.95 : Math.max(1.6, R * 0.019);
+      ctx.strokeStyle = isLight ? 'rgba(255,255,255,0.28)' : 'rgba(255,255,255,0.58)';
+      ctx.lineWidth = isMiniOrb ? 0.95 : Math.max(1.5, R * 0.018);
       ctx.stroke();
 
-      if (!isMiniOrb) {
-        // Companion hair-thin 45-degree reflection accent on full-size stage
-        const sx2 = lx + lensW * 0.18;
-        const sy2 = ly + lensH * 0.44;
-        ctx.beginPath();
-        ctx.moveTo(sx2, sy2);
-        ctx.lineTo(sx2 + lensH * 0.18, sy2 - lensH * 0.18);
-        ctx.strokeStyle = isLight ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.34)';
-        ctx.lineWidth = Math.max(0.95, R * 0.010);
-        ctx.stroke();
-      }
-
-      // Dynamic restrained 45-degree sheen sweep
+      // Dynamic 45-degree diagonal sheen band sweep (matching R2 geometry)
       if (sweepT >= 0 && sweepT <= 1) {
         const swFade = Math.sin(sweepT * Math.PI);
-        const travel = lerp(-lensW * 0.55, lensW * 1.45, sweepT);
+        const sweep = lerp(-0.45, 1.45, sweepT);
+        const gx0 = lx + lensW * sweep;
         ctx.beginPath();
-        ctx.moveTo(lx + travel - lensH * 0.52, ly + lensH * 1.05);
-        ctx.lineTo(lx + travel + lensH * 0.52, ly - lensH * 0.05);
-        ctx.strokeStyle = isLight
-          ? `rgba(255,255,255,${(0.24 * swFade).toFixed(3)})`
-          : `rgba(255,255,255,${(0.46 * swFade).toFixed(3)})`;
-        ctx.lineWidth = isMiniOrb ? 1.8 : Math.max(3.0, R * 0.040);
-        ctx.stroke();
+        ctx.moveTo(gx0, topY - 4);
+        ctx.lineTo(gx0 + lensW * 0.22, topY - 4);
+        ctx.lineTo(gx0 - lensW * 0.08, topY + lensH + 4);
+        ctx.lineTo(gx0 - lensW * 0.30, topY + lensH + 4);
+        ctx.closePath();
+        ctx.fillStyle = glintColor;
+        ctx.globalAlpha = alpha * 0.42 * swFade;
+        ctx.fill();
       }
       ctx.restore();
     }
 
-    // 2. Minimalist rounded thin frames + arched nose bridge + short crisp temple lugs
+    // 2. Generous Squircle Frames + Curved Nose Bridge + Subtle Outer Temple Stubs
     ctx.save();
+    ctx.strokeStyle = frameStroke;
     if (isLight) {
-      ctx.strokeStyle = 'rgba(255,255,255,0.96)';
-      ctx.shadowColor = 'rgba(255,255,255,0.22)';
-      ctx.shadowBlur = isMiniOrb ? 1.5 : 3.2;
+      ctx.shadowColor = 'rgba(255,255,255,0.20)';
+      ctx.shadowBlur = isMiniOrb ? 1.4 : 2.8;
       ctx.shadowOffsetY = 0;
     } else {
-      ctx.strokeStyle = 'rgba(10,12,16,0.96)';
       ctx.shadowColor = 'rgba(0,0,0,0.16)';
-      ctx.shadowBlur = isMiniOrb ? 1.4 : 3.4;
-      ctx.shadowOffsetY = isMiniOrb ? 0.5 : 1.3;
+      ctx.shadowBlur = isMiniOrb ? 1.2 : 2.8;
+      ctx.shadowOffsetY = isMiniOrb ? 0.4 : 1.0;
     }
-    ctx.lineWidth = frameW;
+    ctx.lineWidth = strokeW;
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
 
-    for (const side of [-1, 1]) {
-      const lx = side * lensGap - lensW * 0.5;
-      const ly = -lensH * 0.5;
-      traceRoundedLens(lx, ly, lensW, lensH, cornerR);
+    for (const lx of [leftX, rightX]) {
+      traceRoundedLens(lx, topY, lensW, lensH, lensR);
       ctx.stroke();
     }
 
-    // Delicate arched nose bridge
-    const bridgeY = -lensH * 0.08;
-    ctx.lineWidth = frameW * 0.92;
+    // Curved nose bridge
     ctx.beginPath();
-    ctx.moveTo(-innerEdgeX, bridgeY);
-    ctx.quadraticCurveTo(0, bridgeY - lensH * 0.15, innerEdgeX, bridgeY);
+    ctx.moveTo(-bridgeGap * 0.5, -R * 0.03);
+    ctx.quadraticCurveTo(0, -R * 0.11, bridgeGap * 0.5, -R * 0.03);
+    ctx.lineWidth = strokeW * 0.92;
     ctx.stroke();
 
-    // Subtle crisp outer temple lugs (strictly inside face circle R)
-    const lugY = -lensH * 0.12;
-    for (const side of [-1, 1]) {
-      ctx.beginPath();
-      ctx.moveTo(side * outerEdgeX, lugY);
-      ctx.lineTo(side * (outerEdgeX + templeLen), lugY - lensH * 0.05);
-      ctx.stroke();
-    }
+    // Outer temple stubs (cleanly inset inside orb face circle R)
+    ctx.beginPath();
+    ctx.moveTo(leftX, -R * 0.04);
+    ctx.lineTo(leftX - R * 0.11, -R * 0.07);
+    ctx.moveTo(rightX + lensW, -R * 0.04);
+    ctx.lineTo(rightX + lensW + R * 0.11, -R * 0.07);
+    ctx.lineWidth = strokeW * 0.85;
+    ctx.stroke();
     ctx.restore();
 
     ctx.restore();
@@ -832,6 +880,8 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
     const isThink = isSilentVortex(currentState);
     const isSpeak = currentState === 'speaking';
     const isErr = currentState === 'error';
+    const isDeepThinking = !isErr && !env.active && (isThink || desktopActActive || (bgTaskActive && isSleep));
+    lastThinkingQuestionVisible = isDeepThinking;
 
     if (!frozenStill) {
       const spinSpd = env.active ? 0.05
@@ -1317,6 +1367,8 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
     const isThink = isSilentVortex(currentState);
     const isSpeak = currentState === 'speaking';
     const isErr = currentState === 'error';
+    const isDeepThinking = !isErr && !env.active && (isThink || desktopActActive || (bgTaskActive && isSleep));
+    lastThinkingQuestionVisible = isDeepThinking;
 
     if (!frozenStill && isThink) {
       rotY += dt * 0.42 * motionMul;
@@ -1406,6 +1458,18 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
       tEyeHR = 0.720;
       tEyeW = 0.165;
       tEyeAlpha = 1.0;
+    } else if (isDeepThinking) {
+      // Curious slight head tilt & puzzled top-right gaze toward floating '?' (R2 design)
+      tScaleX = 0.996;
+      tScaleY = 1.006;
+      tTilt = reducedMotion ? -0.105 : (-0.105 + Math.sin(simTime * 1.7) * 0.032);
+      tBobY = reducedMotion ? 0 : (Math.sin(simTime * 1.7) * 2.5);
+      tLookX = reducedMotion ? 0.20 : (0.21 + Math.sin(simTime * 1.4) * 0.025);
+      tLookY = reducedMotion ? -0.16 : (-0.17 + Math.cos(simTime * 1.6) * 0.02);
+      tEyeHL = 0.465;
+      tEyeHR = 0.465;
+      tEyeW = 0.146;
+      tEyeAlpha = 0.98;
     } else if (isSleep) {
       const br = Math.sin(simTime * 1.05 * motionMul);
       tScaleX = 1 + br * 0.016;
@@ -1740,15 +1804,20 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
       }
     }
 
-    // 5. EYES: Dual crisp bold pure-black straight vertical bars (| |) OR Disconnected dark dizzy spirals + 3 glowing stars
-    const eyeGap = R * 0.246;
+    // 5. EYES: Dual crisp bold vertical bars (| |) with R2 glasses breathing-room shrink + puzzled thinking gaze
+    const gClamp = (isErr && !env.active) ? 0 : clamp(glassesAnim.alpha, 0, 1);
+    const lensCenterOffset = R * (0.10 * 0.5 + 0.64 * 0.5); // 0.37R = exact squircle lens center
+    const eyeGap = lerp(R * 0.246, lensCenterOffset, gClamp);
+    const eyeHeightScale = 1 - gClamp * 0.42; // smoothly shrinks to ~58% height inside generous squircle lenses
+    const eyeWidthScale = 1 - gClamp * 0.18;  // smoothly shrinks to ~82% width
+    const gazeDamp = 1 - gClamp * 0.45;
     const jitX = env.active ? Math.sin(simTime * 76) * 1.4 * env.flash : 0;
     const jitY = env.active ? Math.cos(simTime * 68) * 1.0 * env.flash : 0;
-    const exBase = faceAnim.eyeLookX * R * 0.86 + jitX;
-    const eyBase = -R * 0.03 + faceAnim.eyeLookY * R * 0.80 + jitY;
+    const exBase = faceAnim.eyeLookX * R * 0.86 * gazeDamp + jitX;
+    const eyBase = -R * 0.03 + faceAnim.eyeLookY * R * 0.80 * gazeDamp + jitY;
 
     const eAlpha = clamp(faceAnim.eyeAlpha, 0.25, 1.0);
-    const eW = Math.max(isMiniOrb ? 4.6 : 5.2, R * faceAnim.eyeW);
+    const eW = Math.max(isMiniOrb ? 3.8 : 4.4, R * faceAnim.eyeW * eyeWidthScale);
     const blinkScale = env.active ? 1 : (1 - faceAnim.blinkAmt * 0.91);
 
     if (isErr && !env.active) {
@@ -1830,14 +1899,25 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
 
       for (const side of [-1, 1]) {
         const ex = side * eyeGap + exBase;
-        const rawH = R * (side === -1 ? faceAnim.eyeHeightL : faceAnim.eyeHeightR);
-        const h = Math.max(3.0, Math.min(R * 0.76, rawH * blinkScale));
-        const radius = Math.min(eW / 2, h / 2);
+        const rawH = R * (side === -1 ? faceAnim.eyeHeightL : faceAnim.eyeHeightR) * eyeHeightScale;
+        let localH = Math.max(2.8, Math.min(R * 0.76, rawH * blinkScale));
+        let localYOffset = 0;
+        if (isDeepThinking) {
+          // R2 puzzled expression: left eye slightly squinting lower, right eye wider & slightly raised
+          if (side === -1) {
+            localH = Math.max(2.6, localH * 0.74);
+            localYOffset = R * 0.045 * gazeDamp;
+          } else {
+            localH = Math.max(2.8, localH * 0.96);
+            localYOffset = -R * 0.035 * gazeDamp;
+          }
+        }
+        const radius = Math.min(eW / 2, localH / 2);
         ctx.beginPath();
         if (typeof ctx.roundRect === 'function') {
-          ctx.roundRect(ex - eW / 2, eyBase - h / 2, eW, h, radius);
+          ctx.roundRect(ex - eW / 2, eyBase + localYOffset - localH / 2, eW, localH, radius);
         } else {
-          ctx.rect(ex - eW / 2, eyBase - h / 2, eW, h);
+          ctx.rect(ex - eW / 2, eyBase + localYOffset - localH / 2, eW, localH);
         }
         ctx.fill();
       }
@@ -1852,10 +1932,26 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
       ctx.stroke();
     }
 
-    // 6. v35 Minimalist Glasses Layer (auto-inverted for Dark/Light themes, crisp on 62px Mini Orb & full stage)
-    drawMinimalistGlasses(R, isLight, isMiniOrb, env, frozenStill);
+    // 6. v37 Generous Squircle Glasses Layer (auto-inverted for Dark/Light themes, crisp on 62px Mini Orb & full stage)
+    drawMinimalistGlasses(R, isLight, isMiniOrb, env, frozenStill, gClamp);
 
     ctx.restore();
+
+    // 7. v37 Top-Right Floating '?' for Deep Thinking / desktop_act / Background Orca Work
+    if (isDeepThinking) {
+      const qColor = isLight ? '#14171f' : '#f8fafc';
+      const qx = fx + R * (isMiniOrb ? 0.84 : 0.92);
+      const qy = fy - R * (isMiniOrb ? 0.84 : 0.88);
+      const qScale = R * (isMiniOrb ? 0.34 : 0.36);
+      lastThinkingQuestionPos = {
+        x: Number(qx.toFixed(2)),
+        y: Number(qy.toFixed(2)),
+        radius: Number(Math.max(9.5, qScale * 1.05).toFixed(2)),
+      };
+      drawQuestionMark(qx, qy, qScale, qColor, simTime, isMiniOrb, isLight, frozenStill);
+    } else {
+      lastThinkingQuestionPos = null;
+    }
   }
 
   function drawFrame(ts, dt = 0, singleShot = false) {
@@ -2008,7 +2104,7 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
       || glassesAnim.sheenBurst > 0
       || Math.abs(glassesAnim.vOffsetY) > 0.01
       || Math.abs(glassesAnim.alpha - (glassesAnim.wantVisible ? 1 : 0)) > 0.01;
-    const calm = (currentState === 'idle' || currentState === 'stopped') && !bgTaskActive && !glassesTransitioning;
+    const calm = (currentState === 'idle' || currentState === 'stopped') && !bgTaskActive && !desktopActActive && !glassesTransitioning;
     const fpsLimit = reducedMotion ? 15 : (calm ? 30 : 60);
     if (!lastDrawTs || ts - lastDrawTs >= (1000 / fpsLimit) - 1) {
       const dt = lastDrawTs ? clamp((ts - lastDrawTs) / 1000, 0.001, 0.05) : 0.016;
@@ -2054,6 +2150,7 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
     setState,
     setPhase,
     setBgTaskActive,
+    setDesktopActActive,
     snapZero,
     triggerInterrupt,
     setOrbMode,
@@ -2081,6 +2178,12 @@ export function createDualLayerSphere(canvas, { getAudioMetrics, onModeChange } 
       effectiveOrbMode: document.documentElement.dataset.layout === 'mini_orb' ? 'face' : orbMode,
       isMiniOrb: document.documentElement.dataset.layout === 'mini_orb',
       bgTaskActive,
+      desktopActActive,
+      thinkingQuestionVisible: lastThinkingQuestionVisible,
+      thinkingQuestionPos: lastThinkingQuestionPos,
+      glassesFrameVariant: 'squircle',
+      glassesEyeHeightScale: Number((1 - (currentState === 'error' ? 0 : clamp(glassesAnim.alpha, 0, 1)) * 0.42).toFixed(4)),
+      glassesEyeWidthScale: Number((1 - (currentState === 'error' ? 0 : clamp(glassesAnim.alpha, 0, 1)) * 0.18).toFixed(4)),
       particleCount: PARTICLE_COUNT,
       interruptActive: interruptTimer > 0,
       reducedMotion,

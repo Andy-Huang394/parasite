@@ -176,6 +176,11 @@ from screen_frames import (  # noqa: E402
     ScreenVisionManager,
     local_screen_vision_config_path,
 )
+from screen_overlay import (  # noqa: E402
+    NullBlockedOverlayBackend,
+    SCREEN_OVERLAY_TOOL_NAME,
+    ScreenOverlayManager,
+)
 from urllib.parse import urlsplit  # noqa: E402
 
 # Binary frame header: >IIBB (generation: uint32, seq: uint32, kind: uint8, flags: uint8)
@@ -1309,6 +1314,7 @@ class VoiceCompanionBridge:
         screen_vision_config_path: Optional[Path] = None,
         screen_grabber: Optional[Any] = None,
         screen_window_provider: Optional[Any] = None,
+        screen_overlay_backend: Optional[Any] = None,
         focus_prefs_path: Optional[Path] = None,
         smart_turn_model_path: Optional[Path] = None,
         skip_smart_turn_warm: bool = False,
@@ -1434,13 +1440,6 @@ class VoiceCompanionBridge:
             if desktop_executor is not None
             else (NullBlockedDesktopExecutor() if self.fake_mic else None)
         )
-        self.desktop_actions = DesktopActionManager(
-            config_path=effective_dc_cfg,
-            executor=effective_dc_exec,
-            on_event=self._on_desktop_action_event,
-            get_last_capture_meta=lambda: self.screen_vision.get_last_capture_meta(),
-            sensitive_keywords_provider=lambda: list(self.screen_vision.sensitive_keywords),
-        )
         effective_sv_cfg = (
             Path(screen_vision_config_path)
             if screen_vision_config_path is not None
@@ -1456,6 +1455,31 @@ class VoiceCompanionBridge:
             grabber=effective_sv_grabber,
             window_provider=screen_window_provider,
             on_event=self._on_screen_vision_event,
+        )
+        effective_ov_backend = (
+            screen_overlay_backend
+            if screen_overlay_backend is not None
+            else (NullBlockedOverlayBackend() if self.fake_mic else None)
+        )
+        self.screen_overlay = ScreenOverlayManager(
+            backend=effective_ov_backend,
+            get_last_capture_meta=lambda: self.screen_vision.get_last_capture_meta(),
+            on_event=self._on_screen_overlay_event,
+        )
+        self.desktop_actions = DesktopActionManager(
+            config_path=effective_dc_cfg,
+            executor=effective_dc_exec,
+            on_event=self._on_desktop_action_event,
+            get_last_capture_meta=lambda: self.screen_vision.get_last_capture_meta(),
+            sensitive_keywords_provider=lambda: list(self.screen_vision.sensitive_keywords),
+            compare_patch_at=lambda px, py, radius=32, threshold=25.0: self.screen_vision.compare_patch_at(
+                px, py, radius=radius, threshold=threshold
+            ),
+            wait_for_screen_settle=lambda quiet_ms=350, max_settle_ms=2000: self.screen_vision.wait_for_screen_settle(
+                quiet_ms=quiet_ms, max_settle_ms=max_settle_ms
+            ),
+            overlay_manager=self.screen_overlay,
+            on_act_state_change=self._on_desktop_act_state_change,
         )
         self._watch_lock = threading.RLock()
         self._watch_stop_evt = threading.Event()
@@ -2855,6 +2879,49 @@ class VoiceCompanionBridge:
             }
         )
 
+    def _on_desktop_act_state_change(self, active: bool) -> None:
+        if self._shutdown.is_set():
+            return
+        with self.epoch.lock:
+            gen = self.epoch.value
+        self._broadcast_json(
+            {
+                "type": "desktop_act_status",
+                "generation": gen,
+                "active": bool(active),
+                "mono_ms": self._now_ms(),
+            }
+        )
+
+    def _on_screen_overlay_event(self, evt: Dict[str, Any]) -> None:
+        if self._shutdown.is_set():
+            return
+        with self.epoch.lock:
+            gen = self.epoch.value
+        snap = self.screen_overlay.snapshot()
+        self._record_telemetry(
+            "screen_overlay_event",
+            gen,
+            action=str(evt.get("action") or ""),
+            active_count=int(evt.get("active_count") or 0),
+            summary=str(evt.get("summary") or "")[:140],
+        )
+        self._broadcast_json(
+            {
+                "type": "screen_overlay_event",
+                "generation": gen,
+                "event": dict(evt),
+                "screen_overlay": snap,
+                "mono_ms": self._now_ms(),
+            }
+        )
+
+    def get_screen_overlay_snapshot(self) -> Dict[str, Any]:
+        return self.screen_overlay.snapshot()
+
+    def clear_screen_overlay(self, reason: str = "manual_clear") -> Dict[str, Any]:
+        return self.screen_overlay.clear(reason=reason)
+
     def get_desktop_control_snapshot(self) -> Dict[str, Any]:
         return self.desktop_actions.snapshot()
 
@@ -3436,6 +3503,28 @@ class VoiceCompanionBridge:
             if req_focus:
                 tool_resp["focus"] = req_focus[:120]
             self._live_client.send_tool_response(call_id, name, tool_resp)
+            return
+
+        if name == SCREEN_OVERLAY_TOOL_NAME:
+            res = self.screen_overlay.handle_tool_call(name, args)
+            self._record_telemetry(
+                "gemini_live_overlay_tool",
+                gen,
+                call_id=call_id,
+                name=name,
+                action=str(args.get("action") or ""),
+                ok=bool(res.get("ok")),
+                active_count=int(res.get("active_count") or 0),
+            )
+            if res.get("ok"):
+                ov_evt = self.screen_overlay.snapshot().get("last_event") or {}
+                self._append_session_log(
+                    "屏幕标注",
+                    str(ov_evt.get("summary") or f"已执行 {name}"),
+                    kind="route",
+                    generation=gen,
+                )
+            self._live_client.send_tool_response(call_id, name, res)
             return
 
         if name in DESKTOP_TOOL_NAMES:
@@ -4608,11 +4697,12 @@ class VoiceCompanionBridge:
             )
             return {
                 "type": "init",
-                "backend_version": 36,
+                "backend_version": 37,
                 "voice_engine_mode": self.voice_engine.voice_engine_mode,
                 "gemini_live": self.get_gemini_live_snapshot(),
                 "desktop_control": self.get_desktop_control_snapshot(),
                 "screen_vision": self.get_screen_vision_snapshot(),
+                "screen_overlay": self.get_screen_overlay_snapshot(),
                 "session_resumption": self._live_client.session_resumption_snapshot(),
                 "do_not_disturb": bool(self.do_not_disturb),
                 "dedicated_chat_id": self.orca.chat_id,
@@ -4624,7 +4714,7 @@ class VoiceCompanionBridge:
                 "dual_brain": dual_snap,
                 "decision_router": dr_snap,
                 "three_tier_architecture": {
-                    "version": 36,
+                    "version": 37,
                     "ready": True,
                     "decision_router_backend": dr_snap["backend"],
                     "decision_router_labels": dr_snap["labels"],
@@ -9208,6 +9298,7 @@ class VoiceCompanionBridge:
             "gemini_live": self.get_gemini_live_snapshot(),
             "desktop_control": self.get_desktop_control_snapshot(),
             "screen_vision": self.get_screen_vision_snapshot(),
+            "screen_overlay": self.get_screen_overlay_snapshot(),
             "session_resumption": self._live_client.session_resumption_snapshot(),
             "window_handoff": self._window_handoff_snapshot(),
             "do_not_disturb": bool(self.do_not_disturb),
@@ -9235,6 +9326,10 @@ class VoiceCompanionBridge:
             self.epoch.next()
             self._clear_audio_queue_locked()
         self._cancel_aborts(reason="shutdown")
+        try:
+            self.screen_overlay.shutdown()
+        except Exception:
+            pass
         try:
             self._live_client.shutdown()
         except Exception:

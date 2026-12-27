@@ -56,10 +56,12 @@ from screen_frames import (
 )
 
 
-DESKTOP_CONTROL_VERSION = 36
+DESKTOP_CONTROL_VERSION = 37
 CONFIRMATION_TOKEN_TTL_S = 30.0
 DEFAULT_MAX_CLICK_STEPS = 5
+DEFAULT_MAX_ACT_STEPS = 12
 DEFAULT_CAPTURE_META_MAX_AGE_S = 30.0
+DEFAULT_PATCH_MAD_THRESHOLD = 25.0
 MAX_AUDIT_LOG = 30
 MAX_LIST_WINDOWS = 40
 MAX_TYPE_TEXT_CHARS = 4000
@@ -74,6 +76,22 @@ DESKTOP_TOOL_NAMES: Tuple[str, ...] = (
     "desktop_close_window",
     "desktop_click",
     "desktop_hotkey",
+    "desktop_act",
+)
+
+ACT_SUPPORTED_ACTIONS: Tuple[str, ...] = (
+    "click",
+    "double_click",
+    "right_click",
+    "drag",
+    "scroll",
+    "type_text",
+    "hotkey",
+    "open_app",
+    "focus_window",
+    "window_action",
+    "annotate",
+    "wait",
 )
 
 CLICK_SCOPES: Tuple[str, ...] = ("window", "screen")
@@ -967,6 +985,78 @@ def build_desktop_tool_declarations() -> List[Dict[str, Any]]:
                 "required": ["keys"],
             },
         },
+        {
+            "name": "desktop_act",
+            "description": (
+                "【批量连招加速执行】一次接收多步桌面动作数组（最多 12 步），按序执行并汇总每步证据 evidence。"
+                "支持的步骤 action 类型：click / double_click / right_click / drag / scroll / type_text / hotkey / "
+                "open_app / focus_window / window_action / annotate / wait。"
+                "内置四大安全与体验保障：① 不抢鼠标（点击/滚动后几毫秒内立刻归还光标原位）；"
+                "② 点击前自动核验前台窗口与目标局部像素块，若弹窗遮挡或按钮移位立刻拒绝并返回 stale_target=true 提示先 look_at_screen 重看画面；"
+                "③ 人类接管即停：每步前后检测用户键鼠输入或急停，一旦检测到立刻中止后续步骤并返回 paused_by_user=true；"
+                "④ 高风险步仍走 30 秒一次性 confirmation_token 二次确认，单轮 5 步连点上限与敏感窗口黑名单全程生效。"
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "steps": {
+                        "type": "ARRAY",
+                        "description": "按序执行的动作步骤数组，每个元素为包含 action 字段的对象。",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "action": {
+                                    "type": "STRING",
+                                    "enum": [
+                                        "click",
+                                        "double_click",
+                                        "right_click",
+                                        "drag",
+                                        "scroll",
+                                        "type_text",
+                                        "hotkey",
+                                        "open_app",
+                                        "focus_window",
+                                        "window_action",
+                                        "annotate",
+                                        "wait",
+                                    ],
+                                    "description": "本步动作类型。",
+                                },
+                                "x_norm": {"type": "NUMBER", "description": "0-1000 水平坐标（click/double_click/right_click/scroll）。"},
+                                "y_norm": {"type": "NUMBER", "description": "0-1000 垂直坐标（click/double_click/right_click/scroll）。"},
+                                "x1_norm": {"type": "NUMBER", "description": "drag/annotate 起点 0-1000 水平坐标。"},
+                                "y1_norm": {"type": "NUMBER", "description": "drag/annotate 起点 0-1000 垂直坐标。"},
+                                "x2_norm": {"type": "NUMBER", "description": "drag/annotate 终点 0-1000 水平坐标。"},
+                                "y2_norm": {"type": "NUMBER", "description": "drag/annotate 终点 0-1000 垂直坐标。"},
+                                "scope": {"type": "STRING", "enum": ["window", "screen"], "description": "坐标参考范围，默认 window。"},
+                                "delta": {"type": "NUMBER", "description": "scroll 滚轮增量（正数向上滚，负数向下滚，单位为滚轮格数或 120 像素增量）。"},
+                                "direction": {"type": "STRING", "enum": ["up", "down"], "description": "scroll 方向（可选，配合 amount 使用）。"},
+                                "amount": {"type": "NUMBER", "description": "scroll 滚动格数，默认 3。"},
+                                "text": {"type": "STRING", "description": "type_text 输入内容或 annotate 标注文字。"},
+                                "target_window": {"type": "STRING", "description": "type_text 可选目标窗口。"},
+                                "press_enter": {"type": "BOOLEAN", "description": "type_text 是否回车（true 属高风险）。"},
+                                "keys": {"type": "STRING", "description": "hotkey 白名单按键或组合键。"},
+                                "app_name": {"type": "STRING", "description": "open_app 应用名称。"},
+                                "query": {"type": "STRING", "description": "focus_window / window_action 窗口关键词。"},
+                                "window_action": {"type": "STRING", "description": "window_action 具体动作名（minimize/maximize/restore/snap_left/snap_right/center/show_desktop）。"},
+                                "annotate_action": {"type": "STRING", "description": "annotate 具体动作（draw_box/draw_arrow/label/clear）。"},
+                                "color": {"type": "STRING", "description": "annotate 颜色。"},
+                                "duration_s": {"type": "NUMBER", "description": "annotate 自动消失秒数。"},
+                                "ms": {"type": "NUMBER", "description": "wait 等待毫秒数（上限 3000ms）。"},
+                                "duration_ms": {"type": "NUMBER", "description": "drag 拖动耗时或 wait 等待毫秒数。"},
+                                "reason": {"type": "STRING", "description": "本步意图说明。"},
+                                "high_risk": {"type": "BOOLEAN", "description": "高风险标记。"},
+                                "confirmed": {"type": "BOOLEAN", "description": "高风险口头确认标记。"},
+                                "confirmation_token": {"type": "STRING", "description": "30 秒一次性高风险确认令牌。"},
+                            },
+                            "required": ["action"],
+                        },
+                    },
+                },
+                "required": ["steps"],
+            },
+        },
     ]
 
 
@@ -1456,6 +1546,28 @@ class NullBlockedDesktopExecutor:
     ) -> Dict[str, Any]:
         return {"ok": False, "error_code": "isolated_executor_blocked", "error": "隔离测试模式禁止发送真实系统快捷键。"}
 
+    def drag_to(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        *,
+        duration_ms: int = 220,
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]:
+        return {"ok": False, "error_code": "isolated_executor_blocked", "error": "隔离测试模式禁止真实鼠标拖拽。"}
+
+    def scroll_at(
+        self,
+        x: Optional[int],
+        y: Optional[int],
+        delta: int,
+        *,
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]:
+        return {"ok": False, "error_code": "isolated_executor_blocked", "error": "隔离测试模式禁止真实鼠标滚轮。"}
+
     def get_screen_rect(self) -> Optional[Tuple[int, int, int, int]]:
         return (0, 0, 1920, 1080)
 
@@ -1490,10 +1602,17 @@ if os.name == "nt":
     _MOUSEEVENTF_LEFTUP = 0x0004
     _MOUSEEVENTF_RIGHTDOWN = 0x0008
     _MOUSEEVENTF_RIGHTUP = 0x0010
+    _MOUSEEVENTF_WHEEL = 0x0800
     _GA_ROOT = 2
+    _VK_LBUTTON = 0x01
+    _VK_RBUTTON = 0x02
+    _VK_ESCAPE = 0x1B
     _VK_CONTROL = 0x11
     _VK_V = 0x56
     _VK_RETURN = 0x0D
+
+    class _LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
 
     _ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 
@@ -1602,6 +1721,14 @@ if os.name == "nt":
     _user32.SetWindowPos.restype = wintypes.BOOL
     _user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
     _user32.SetCursorPos.restype = wintypes.BOOL
+    _user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    _user32.GetCursorPos.restype = wintypes.BOOL
+    _user32.GetLastInputInfo.argtypes = [ctypes.POINTER(_LASTINPUTINFO)]
+    _user32.GetLastInputInfo.restype = wintypes.BOOL
+    _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    _user32.GetAsyncKeyState.restype = ctypes.c_short
+    _user32.GetForegroundWindow.argtypes = []
+    _user32.GetForegroundWindow.restype = wintypes.HWND
     _user32.WindowFromPoint.argtypes = [wintypes.POINT]
     _user32.WindowFromPoint.restype = wintypes.HWND
     _user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
@@ -2211,12 +2338,69 @@ class Win32DesktopExecutor:
         except Exception:
             return None
 
+    def get_cursor_pos(self) -> Optional[Tuple[int, int]]:
+        if os.name != "nt":
+            return None
+        ensure_dpi_awareness()
+        pt = wintypes.POINT()
+        if _user32.GetCursorPos(ctypes.byref(pt)):
+            return (int(pt.x), int(pt.y))
+        return None
+
+    def set_cursor_pos(self, x: int, y: int) -> bool:
+        if os.name != "nt":
+            return False
+        ensure_dpi_awareness()
+        return bool(_user32.SetCursorPos(int(x), int(y)))
+
+    def get_foreground_window(self, *, self_pid: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """Inspect current foreground business window (skipping parasite itself when topmost/floating)."""
+        if os.name != "nt":
+            return None
+        ensure_dpi_awareness()
+        try:
+            fg = int(_user32.GetForegroundWindow() or 0)
+            if fg:
+                info = _win32_inspect_hwnd(fg)
+                if info is not None and not is_self_parasite_window(info, self_pid=self_pid):
+                    return info
+        except Exception:
+            pass
+        return self.get_top_business_window(self_pid=self_pid)
+
+    def get_last_input_tick(self) -> Optional[int]:
+        if os.name != "nt":
+            return None
+        lii = _LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+        if _user32.GetLastInputInfo(ctypes.byref(lii)):
+            return int(lii.dwTime)
+        return None
+
+    def is_user_input_active(self) -> Tuple[bool, str]:
+        if os.name != "nt":
+            return False, ""
+        if _user32.GetAsyncKeyState(_VK_ESCAPE) & 0x8000:
+            return True, "user_escape_pressed"
+        if _user32.GetAsyncKeyState(_VK_LBUTTON) & 0x8000:
+            return True, "user_left_mouse_pressed"
+        if _user32.GetAsyncKeyState(_VK_RBUTTON) & 0x8000:
+            return True, "user_right_mouse_pressed"
+        return False, ""
+
     @staticmethod
-    def _send_mouse_flags(flags_seq: Sequence[int]) -> int:
+    def _send_mouse_flags(flags_seq: Sequence[int], mouse_data: int = 0) -> int:
         arr = (_INPUT * len(flags_seq))()
         for idx, fl in enumerate(flags_seq):
             arr[idx].type = _INPUT_MOUSE
-            arr[idx].union.mi = _MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=fl, time=0, dwExtraInfo=0)
+            arr[idx].union.mi = _MOUSEINPUT(
+                dx=0,
+                dy=0,
+                mouseData=wintypes.DWORD(mouse_data & 0xFFFFFFFF),
+                dwFlags=fl,
+                time=0,
+                dwExtraInfo=0,
+            )
         return int(_user32.SendInput(len(flags_seq), arr, ctypes.sizeof(_INPUT)))
 
     def click_at(
@@ -2233,6 +2417,8 @@ class Win32DesktopExecutor:
             return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
         ensure_dpi_awareness()
         px, py = int(x), int(y)
+        orig_cursor = self.get_cursor_pos()
+        cursor_restored = False
         try:
             if not _user32.SetCursorPos(px, py):
                 return {"ok": False, "error_code": "set_cursor_failed", "error": "移动鼠标光标到目标位置失败。"}
@@ -2251,16 +2437,140 @@ class Win32DesktopExecutor:
                 sent = self._send_mouse_flags([_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP])
             if sent <= 0:
                 return {"ok": False, "error_code": "send_input_failed", "error": "发送鼠标点击事件失败。"}
+            # Pointer Lease: brief settle then restore original cursor position immediately
+            if orig_cursor is not None:
+                time.sleep(0.005)
+                cursor_restored = self.set_cursor_pos(orig_cursor[0], orig_cursor[1])
             return {
                 "ok": True,
                 "x": px,
                 "y": py,
                 "button": button,
                 "events_sent": sent,
-                "method": "SetCursorPos+SendInput",
+                "cursor_restored": cursor_restored,
+                "original_cursor": list(orig_cursor) if orig_cursor is not None else None,
+                "method": "SetCursorPos+SendInput+PointerLease",
             }
         except Exception as exc:
             return {"ok": False, "error_code": "click_failed", "error": f"鼠标点击执行失败：{exc}"}
+        finally:
+            if orig_cursor is not None and not cursor_restored:
+                try:
+                    self.set_cursor_pos(orig_cursor[0], orig_cursor[1])
+                except Exception:
+                    pass
+
+    def drag_to(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        *,
+        duration_ms: int = 220,
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]:
+        if os.name != "nt":
+            return {"ok": False, "error_code": "unsupported_os", "error": "仅支持 Windows 桌面。"}
+        if is_aborted():
+            return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+        ensure_dpi_awareness()
+        sx, sy, ex, ey = int(x1), int(y1), int(x2), int(y2)
+        dur_s = max(0.04, min(1.5, float(duration_ms) / 1000.0))
+        steps = max(4, min(24, int(round(dur_s / 0.016))))
+        orig_cursor = self.get_cursor_pos()
+        down_sent = False
+        cursor_restored = False
+        try:
+            if not _user32.SetCursorPos(sx, sy):
+                return {"ok": False, "error_code": "set_cursor_failed", "error": "移动鼠标到拖拽起点失败。"}
+            time.sleep(0.01)
+            if self._send_mouse_flags([_MOUSEEVENTF_LEFTDOWN]) <= 0:
+                return {"ok": False, "error_code": "send_input_failed", "error": "发送鼠标按下事件失败。"}
+            down_sent = True
+            for i in range(1, steps + 1):
+                if is_aborted():
+                    return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "拖拽已急停中止。"}
+                frac = i / float(steps)
+                cx = int(round(sx + (ex - sx) * frac))
+                cy = int(round(sy + (ey - sy) * frac))
+                _user32.SetCursorPos(cx, cy)
+                time.sleep(dur_s / float(steps))
+            self._send_mouse_flags([_MOUSEEVENTF_LEFTUP])
+            down_sent = False
+            if orig_cursor is not None:
+                time.sleep(0.005)
+                cursor_restored = self.set_cursor_pos(orig_cursor[0], orig_cursor[1])
+            return {
+                "ok": True,
+                "x1": sx,
+                "y1": sy,
+                "x2": ex,
+                "y2": ey,
+                "cursor_restored": cursor_restored,
+                "original_cursor": list(orig_cursor) if orig_cursor is not None else None,
+                "method": "SetCursorPos+SendInput+Drag",
+            }
+        except Exception as exc:
+            return {"ok": False, "error_code": "drag_failed", "error": f"鼠标拖拽执行失败：{exc}"}
+        finally:
+            if down_sent:
+                try:
+                    self._send_mouse_flags([_MOUSEEVENTF_LEFTUP])
+                except Exception:
+                    pass
+            if orig_cursor is not None and not cursor_restored:
+                try:
+                    self.set_cursor_pos(orig_cursor[0], orig_cursor[1])
+                except Exception:
+                    pass
+
+    def scroll_at(
+        self,
+        x: Optional[int],
+        y: Optional[int],
+        delta: int,
+        *,
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]:
+        if os.name != "nt":
+            return {"ok": False, "error_code": "unsupported_os", "error": "仅支持 Windows 桌面。"}
+        if is_aborted():
+            return {"ok": False, "aborted": True, "error_code": "emergency_stopped", "error": "动作已被急停中止。"}
+        ensure_dpi_awareness()
+        wheel_delta = int(delta)
+        orig_cursor = self.get_cursor_pos()
+        moved = False
+        cursor_restored = False
+        try:
+            if x is not None and y is not None:
+                if _user32.SetCursorPos(int(x), int(y)):
+                    moved = True
+                    time.sleep(0.005)
+            sent = self._send_mouse_flags([_MOUSEEVENTF_WHEEL], mouse_data=wheel_delta)
+            if sent <= 0:
+                return {"ok": False, "error_code": "send_input_failed", "error": "发送鼠标滚轮事件失败。"}
+            if moved and orig_cursor is not None:
+                time.sleep(0.005)
+                cursor_restored = self.set_cursor_pos(orig_cursor[0], orig_cursor[1])
+            return {
+                "ok": True,
+                "x": int(x) if x is not None else None,
+                "y": int(y) if y is not None else None,
+                "delta": wheel_delta,
+                "events_sent": sent,
+                "cursor_restored": cursor_restored if moved else True,
+                "original_cursor": list(orig_cursor) if orig_cursor is not None else None,
+                "method": "SendInput+MOUSEEVENTF_WHEEL",
+            }
+        except Exception as exc:
+            return {"ok": False, "error_code": "scroll_failed", "error": f"鼠标滚轮执行失败：{exc}"}
+        finally:
+            if moved and orig_cursor is not None and not cursor_restored:
+                try:
+                    self.set_cursor_pos(orig_cursor[0], orig_cursor[1])
+                except Exception:
+                    pass
 
     def send_hotkey(
         self,
@@ -2340,6 +2650,12 @@ class DesktopActionManager:
         sensitive_keywords_provider: Optional[Callable[[], Sequence[str]]] = None,
         max_click_steps: int = DEFAULT_MAX_CLICK_STEPS,
         capture_meta_max_age_s: float = DEFAULT_CAPTURE_META_MAX_AGE_S,
+        compare_patch_at: Optional[Callable[..., Dict[str, Any]]] = None,
+        wait_for_screen_settle: Optional[Callable[..., Dict[str, Any]]] = None,
+        overlay_manager: Optional[Any] = None,
+        human_takeover_detector: Optional[Callable[[], Tuple[bool, str]]] = None,
+        patch_mad_threshold: float = DEFAULT_PATCH_MAD_THRESHOLD,
+        on_act_state_change: Optional[Callable[[bool], None]] = None,
     ):
         self.config_path = Path(config_path) if config_path is not None else None
         self._executor: DesktopExecutor = executor if executor is not None else Win32DesktopExecutor()
@@ -2350,10 +2666,19 @@ class DesktopActionManager:
         self._sensitive_keywords_provider = sensitive_keywords_provider
         self._max_click_steps = max(1, int(max_click_steps))
         self._capture_meta_max_age_s = max(0.5, float(capture_meta_max_age_s))
+        self._compare_patch_at = compare_patch_at
+        self._wait_for_screen_settle = wait_for_screen_settle
+        self._overlay_manager = overlay_manager
+        self._human_takeover_detector = human_takeover_detector
+        self._patch_mad_threshold = max(1.0, float(patch_mad_threshold))
+        self._on_act_state_change = on_act_state_change
         self._turn_click_count: int = 0
+        self._desktop_act_active: bool = False
 
         self._state_lock = threading.RLock()
         self._exec_lock = threading.Lock()
+        self._guarded_tid: int = 0
+        self._guarded_is_aborted: Optional[Callable[[], bool]] = None
 
         self.desktop_control_enabled: bool = True
         self.confirm_high_risk: bool = True
@@ -2572,9 +2897,19 @@ class DesktopActionManager:
             self._last_emergency_stop_reason = str(reason or "manual_emergency_stop")
             self._last_emergency_stop_at = round(time.time(), 3)
 
+        overlay_cleared = 0
+        if self._overlay_manager is not None:
+            try:
+                ov_res = self._overlay_manager.clear(reason=f"emergency_stop:{reason}")
+                if isinstance(ov_res, dict):
+                    overlay_cleared = int(ov_res.get("cleared_count") or 0)
+            except Exception:
+                pass
+
         summary = (
             f"桌面快手急停触发（{reason}）：已清空 {cleared_tokens} 个待确认令牌"
             + (f"，中止排队动作 {queued_snapshot} 项" if queued_snapshot else "")
+            + (f"，清空标注 {overlay_cleared} 项" if overlay_cleared else "")
         )
         self._record_event(
             tool=running_tool or "emergency_stop",
@@ -2586,6 +2921,7 @@ class DesktopActionManager:
                 "abort_epoch": epoch_now,
                 "cleared_tokens": cleared_tokens,
                 "aborted_queued_actions": queued_snapshot,
+                "overlay_cleared": overlay_cleared,
             },
         )
         return {
@@ -2595,6 +2931,7 @@ class DesktopActionManager:
             "abort_epoch": epoch_now,
             "cleared_tokens": cleared_tokens,
             "aborted_queued_actions": queued_snapshot,
+            "overlay_cleared": overlay_cleared,
             "desktop_control": self.snapshot(),
         }
 
@@ -2615,6 +2952,7 @@ class DesktopActionManager:
                 "last_emergency_stop_at": self._last_emergency_stop_at,
                 "queued_actions": self._queued_actions,
                 "running_tool": self._running_tool,
+                "desktop_act_active": bool(self._desktop_act_active),
                 "pending_confirmations": pending,
                 "pending_confirmation_count": len(pending),
                 "turn_click_count": self._turn_click_count,
@@ -2738,6 +3076,8 @@ class DesktopActionManager:
         risk_level: str,
         fn: Callable[[Callable[[], bool]], Dict[str, Any]],
     ) -> Dict[str, Any]:
+        cur_tid = threading.get_ident()
+        nested_is_aborted: Optional[Callable[[], bool]] = None
         with self._state_lock:
             if not self.desktop_control_enabled:
                 self._record_event(
@@ -2753,8 +3093,21 @@ class DesktopActionManager:
                     "error_code": "desktop_control_disabled",
                     "error": "桌面快手操控总开关已关闭（desktop_control_disabled），已拦截本次桌面操作。",
                 }
-            my_epoch = self._abort_epoch
-            self._queued_actions += 1
+            if self._guarded_tid == cur_tid and self._guarded_is_aborted is not None:
+                nested_is_aborted = self._guarded_is_aborted
+            else:
+                my_epoch = self._abort_epoch
+                self._queued_actions += 1
+
+        if nested_is_aborted is not None:
+            if nested_is_aborted():
+                return {
+                    "ok": False,
+                    "aborted": True,
+                    "error_code": "emergency_stopped",
+                    "error": "动作已被急停中止。",
+                }
+            return fn(nested_is_aborted)
 
         try:
             with self._exec_lock:
@@ -2795,10 +3148,16 @@ class DesktopActionManager:
                     with self._state_lock:
                         return (my_epoch != self._abort_epoch) or (not self.desktop_control_enabled)
 
+                with self._state_lock:
+                    self._guarded_tid = cur_tid
+                    self._guarded_is_aborted = _is_aborted
+
                 try:
                     return fn(_is_aborted)
                 finally:
                     with self._state_lock:
+                        self._guarded_tid = 0
+                        self._guarded_is_aborted = None
                         if self._running_tool == tool_name:
                             self._running_tool = ""
         finally:
@@ -3629,6 +3988,89 @@ class DesktopActionManager:
                         "error": f"点击坐标落入敏感隐私窗口（{hit_kw}），已禁止点击。",
                     }
 
+            # 4b. Pre-click foreground window & local pixel-patch verification (v37 anti-misclick)
+            if clean_scope == "window" and bbox_source == "last_capture_meta" and meta is not None:
+                expected_hwnd = int(meta.get("hwnd") or 0)
+                if expected_hwnd:
+                    fg_fn = getattr(self._executor, "get_foreground_window", None)
+                    if callable(fg_fn):
+                        try:
+                            try:
+                                fg_win = fg_fn(self_pid=self._self_pid)
+                            except TypeError:
+                                fg_win = fg_fn()
+                        except Exception:
+                            fg_win = None
+                        if (
+                            isinstance(fg_win, dict)
+                            and int(fg_win.get("hwnd") or 0) != 0
+                            and not is_self_parasite_window(fg_win, self_pid=self._self_pid)
+                            and int(fg_win["hwnd"]) != expected_hwnd
+                        ):
+                            self._record_event(
+                                tool="desktop_click",
+                                status="blocked",
+                                risk_level=risk_level,
+                                summary=f"前台窗口已切走（现为 {fg_win.get('title') or fg_win.get('hwnd')}），已拒绝点击",
+                                detail={
+                                    "error_code": "stale_target",
+                                    "stale_reason": "foreground_window_changed",
+                                    "expected_hwnd": expected_hwnd,
+                                    "actual_hwnd": int(fg_win["hwnd"]),
+                                    "x": px,
+                                    "y": py,
+                                },
+                            )
+                            return {
+                                "ok": False,
+                                "blocked": True,
+                                "stale_target": True,
+                                "stale_reason": "foreground_window_changed",
+                                "error_code": "stale_target",
+                                "expected_hwnd": expected_hwnd,
+                                "actual_hwnd": int(fg_win["hwnd"]),
+                                "actual_title": str(fg_win.get("title") or ""),
+                                "error": "目标前台窗口已切走，为防止误点已拒绝本次点击；请先调用 look_at_screen 重看最新画面。",
+                            }
+
+            if self._compare_patch_at is not None and bbox_source == "last_capture_meta":
+                try:
+                    patch_res = self._compare_patch_at(px, py, radius=32, threshold=self._patch_mad_threshold)
+                except TypeError:
+                    patch_res = self._compare_patch_at(px, py, 32)
+                except Exception:
+                    patch_res = None
+                if isinstance(patch_res, dict) and patch_res.get("ok") and patch_res.get("changed"):
+                    self._record_event(
+                        tool="desktop_click",
+                        status="blocked",
+                        risk_level=risk_level,
+                        summary=f"点击前目标区域像素突变（差异 {patch_res.get('mad')}），已防误点拦截",
+                        detail={
+                            "error_code": "stale_target",
+                            "stale_reason": "patch_pixels_changed",
+                            "patch_mad": patch_res.get("mad"),
+                            "threshold": patch_res.get("threshold"),
+                            "x": px,
+                            "y": py,
+                        },
+                    )
+                    return {
+                        "ok": False,
+                        "blocked": True,
+                        "stale_target": True,
+                        "stale_reason": "patch_pixels_changed",
+                        "error_code": "stale_target",
+                        "patch_mad": patch_res.get("mad"),
+                        "threshold": patch_res.get("threshold"),
+                        "x": px,
+                        "y": py,
+                        "error": (
+                            f"点击前检测到目标点周围局部像素发生突变（差异 {patch_res.get('mad')}），"
+                            "可能出现弹窗遮挡或按钮移位；已拒绝点击，请先调用 look_at_screen 重看最新画面。"
+                        ),
+                    }
+
             # 5. Anti-infinite-loop circuit breaker (max 5 consecutive clicks per voice turn)
             with self._state_lock:
                 cur_steps = self._turn_click_count
@@ -3692,8 +4134,33 @@ class DesktopActionManager:
                 if gate is not None:
                     return gate
 
-            # 7. Execute click via injected executor
-            res = self._executor.click_at(px, py, button=clean_button, is_aborted=is_aborted)
+            # 7. Execute click via injected executor with Pointer Lease cursor restore
+            get_cur_fn = getattr(self._executor, "get_cursor_pos", None)
+            set_cur_fn = getattr(self._executor, "set_cursor_pos", None)
+            manage_lease = (
+                not isinstance(self._executor, Win32DesktopExecutor)
+                and callable(get_cur_fn)
+                and callable(set_cur_fn)
+            )
+            orig_cursor: Optional[Tuple[int, int]] = None
+            if manage_lease:
+                try:
+                    cpos = get_cur_fn()
+                    if isinstance(cpos, (tuple, list)) and len(cpos) == 2:
+                        orig_cursor = (int(cpos[0]), int(cpos[1]))
+                except Exception:
+                    orig_cursor = None
+            try:
+                res = self._executor.click_at(px, py, button=clean_button, is_aborted=is_aborted)
+            finally:
+                if manage_lease and orig_cursor is not None:
+                    try:
+                        set_cur_fn(orig_cursor[0], orig_cursor[1])
+                    except Exception:
+                        pass
+            if manage_lease and orig_cursor is not None and isinstance(res, dict) and res.get("ok"):
+                res.setdefault("cursor_restored", True)
+                res.setdefault("original_cursor", [orig_cursor[0], orig_cursor[1]])
             if res.get("ok"):
                 with self._state_lock:
                     self._turn_click_count += 1
@@ -3820,6 +4287,635 @@ class DesktopActionManager:
 
         return self._run_guarded("desktop_hotkey", "low", _exec)
 
+    # ── v37 Drag, Scroll & Batch Combo (`desktop_act`) with Human Takeover Stop ──
+
+    def _resolve_scope_bbox_for_act(
+        self,
+        clean_scope: str,
+        meta: Optional[Dict[str, Any]],
+        all_wins: List[Dict[str, Any]],
+    ) -> Tuple[Optional[Tuple[int, int, int, int]], str, Optional[Dict[str, Any]]]:
+        bbox: Optional[Tuple[int, int, int, int]] = None
+        bbox_source = ""
+        target_win: Optional[Dict[str, Any]] = None
+        if clean_scope == "window":
+            if meta is not None and meta.get("scope") == "window":
+                bbox = _extract_bbox_tuple(meta.get("bbox"))
+                if bbox is not None:
+                    bbox_source = "last_capture_meta"
+                    target_win = {
+                        "hwnd": int(meta.get("hwnd") or 0),
+                        "title": str(meta.get("window_title") or ""),
+                        "process_name": str(meta.get("process_name") or ""),
+                        "rect": bbox,
+                    }
+            if bbox is None:
+                top_fn = getattr(self._executor, "get_top_business_window", None)
+                if callable(top_fn):
+                    try:
+                        target_win = top_fn(self_pid=self._self_pid)
+                    except TypeError:
+                        target_win = top_fn()
+                else:
+                    for w in all_wins:
+                        if not isinstance(w, dict) or w.get("minimized") is True or w.get("visible") is False:
+                            continue
+                        if is_self_parasite_window(w, self_pid=self._self_pid) or is_protected_shell_window(w):
+                            continue
+                        if _extract_bbox_tuple(w.get("rect")) is not None:
+                            target_win = dict(w)
+                            break
+                if isinstance(target_win, dict):
+                    bbox = _extract_bbox_tuple(target_win.get("rect"))
+                    if bbox is not None:
+                        bbox_source = "fallback_top_window"
+        else:
+            if meta is not None and meta.get("scope") == "screen":
+                bbox = _extract_bbox_tuple(meta.get("bbox"))
+                if bbox is not None:
+                    bbox_source = "last_capture_meta"
+            if bbox is None:
+                scr_fn = getattr(self._executor, "get_screen_rect", None)
+                if callable(scr_fn):
+                    bbox = _extract_bbox_tuple(scr_fn())
+                    if bbox is not None:
+                        bbox_source = "fallback_virtual_screen"
+            if bbox is None:
+                bbox = (0, 0, 1920, 1080)
+                bbox_source = "fallback_default_screen"
+        return bbox, bbox_source, target_win
+
+    def _desktop_drag_step(
+        self,
+        step: Dict[str, Any],
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]:
+        clean_scope = str(step.get("scope") or "window").strip().lower()
+        clean_reason = str(step.get("reason") or "").strip()
+        is_high_risk, risk_trigger = detect_high_risk_click(clean_reason, high_risk=bool(step.get("high_risk", False)))
+        risk_level = "high" if is_high_risk else "low"
+        if clean_scope not in CLICK_SCOPES:
+            return {"ok": False, "error_code": "invalid_scope", "error": f"不支持的范围：{clean_scope}"}
+
+        x1_raw = step.get("x1_norm") if "x1_norm" in step else step.get("x1")
+        y1_raw = step.get("y1_norm") if "y1_norm" in step else step.get("y1")
+        x2_raw = step.get("x2_norm") if "x2_norm" in step else step.get("x2")
+        y2_raw = step.get("y2_norm") if "y2_norm" in step else step.get("y2")
+        try:
+            if any(isinstance(v, bool) or v is None for v in (x1_raw, y1_raw, x2_raw, y2_raw)):
+                raise ValueError("drag 必须提供 0 到 1000 之间的 x1/y1/x2/y2 坐标。")
+            x1n, y1n, x2n, y2n = float(x1_raw), float(y1_raw), float(x2_raw), float(y2_raw)
+        except (TypeError, ValueError) as exc:
+            return {"ok": False, "error_code": "invalid_coordinates", "error": str(exc)}
+
+        sensitive_kws = self._current_sensitive_keywords()
+        meta = self._resolve_fresh_capture_meta()
+        all_wins = list(self._executor.list_windows("") or [])
+        bbox, bbox_source, target_win = self._resolve_scope_bbox_for_act(clean_scope, meta, all_wins)
+        if bbox is None:
+            return {"ok": False, "error_code": "window_bbox_unavailable", "error": "未能获取活动业务窗口范围。"}
+
+        try:
+            px1, py1 = map_normalized_to_physical(x1n, y1n, bbox)
+            px2, py2 = map_normalized_to_physical(x2n, y2n, bbox)
+        except ValueError as exc:
+            return {"ok": False, "error_code": "invalid_coordinates", "error": str(exc)}
+
+        for pt_x, pt_y in ((px1, py1), (px2, py2)):
+            hw = self._inspect_window_at_point(pt_x, pt_y, cached_windows=all_wins)
+            if isinstance(hw, dict):
+                if is_self_parasite_window(hw, self_pid=self._self_pid):
+                    return {"ok": False, "blocked": True, "error_code": "protected_window", "error": "禁止拖拽 parasite 自身窗口。"}
+                mkw = match_sensitive_window(hw, sensitive_kws)
+                if mkw is not None:
+                    return {
+                        "ok": False,
+                        "blocked": True,
+                        "error_code": "blocked_sensitive_window",
+                        "matched_keyword": mkw,
+                        "error": f"拖拽坐标落入敏感窗口（{mkw}），已拦截。",
+                    }
+
+        with self._state_lock:
+            cur_steps = self._turn_click_count
+            max_steps = self._max_click_steps
+        if cur_steps >= max_steps:
+            return {
+                "ok": False,
+                "blocked": True,
+                "circuit_broken": True,
+                "error_code": "click_step_limit_reached",
+                "turn_click_count": cur_steps,
+                "max_click_steps": max_steps,
+                "error": f"本轮语音会话连续鼠标操作已达上限（{max_steps} 次），已自动熔断。",
+            }
+
+        if is_high_risk:
+            fp = json.dumps(
+                {"action": "drag", "x1": round(x1n, 2), "y1": round(y1n, 2), "x2": round(x2n, 2), "y2": round(y2n, 2), "reason": clean_reason.lower()},
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            gate = self._check_or_issue_confirmation(
+                tool_name="desktop_act",
+                fingerprint=fp,
+                summary=f"执行高风险拖拽：{clean_reason or f'({int(x1n)},{int(y1n)})->({int(x2n)},{int(y2n)})'}",
+                confirmed=bool(step.get("confirmed", False)),
+                confirmation_token=str(step.get("confirmation_token") or ""),
+                meta={"action": "drag", "risk_trigger": risk_trigger},
+            )
+            if gate is not None:
+                return gate
+
+        drag_fn = getattr(self._executor, "drag_to", None)
+        if not callable(drag_fn):
+            return {"ok": False, "error_code": "drag_unsupported", "error": "当前执行器不支持 drag_to。"}
+
+        dur_ms = int(step.get("duration_ms") or 220)
+        get_cur_fn = getattr(self._executor, "get_cursor_pos", None)
+        set_cur_fn = getattr(self._executor, "set_cursor_pos", None)
+        manage_lease = (
+            not isinstance(self._executor, Win32DesktopExecutor)
+            and callable(get_cur_fn)
+            and callable(set_cur_fn)
+        )
+        orig_cursor: Optional[Tuple[int, int]] = None
+        if manage_lease:
+            try:
+                cp = get_cur_fn()
+                if isinstance(cp, (tuple, list)) and len(cp) == 2:
+                    orig_cursor = (int(cp[0]), int(cp[1]))
+            except Exception:
+                orig_cursor = None
+        try:
+            res = drag_fn(px1, py1, px2, py2, duration_ms=dur_ms, is_aborted=is_aborted)
+        finally:
+            if manage_lease and orig_cursor is not None:
+                try:
+                    set_cur_fn(orig_cursor[0], orig_cursor[1])
+                except Exception:
+                    pass
+        if isinstance(res, dict) and res.get("ok"):
+            with self._state_lock:
+                self._turn_click_count += 1
+                new_count = self._turn_click_count
+            if manage_lease and orig_cursor is not None:
+                res.setdefault("cursor_restored", True)
+                res.setdefault("original_cursor", [orig_cursor[0], orig_cursor[1]])
+            res.update(
+                {
+                    "ok": True,
+                    "x1": px1,
+                    "y1": py1,
+                    "x2": px2,
+                    "y2": py2,
+                    "scope": clean_scope,
+                    "bbox_source": bbox_source,
+                    "turn_click_count": new_count,
+                }
+            )
+            self._record_event(
+                tool="desktop_act",
+                status="executed",
+                risk_level=risk_level,
+                summary=f"已拖拽 ({px1},{py1}) -> ({px2},{py2})",
+                detail={"action": "drag", "x1": px1, "y1": py1, "x2": px2, "y2": py2},
+            )
+        return res
+
+    def _desktop_scroll_step(
+        self,
+        step: Dict[str, Any],
+        is_aborted: Callable[[], bool],
+    ) -> Dict[str, Any]:
+        clean_scope = str(step.get("scope") or "window").strip().lower()
+        if clean_scope not in CLICK_SCOPES:
+            return {"ok": False, "error_code": "invalid_scope", "error": f"不支持的范围：{clean_scope}"}
+
+        # Resolve wheel delta (supports delta directly, or direction + amount)
+        raw_delta = step.get("delta")
+        if raw_delta is None:
+            clicks = step.get("clicks")
+            if clicks is not None:
+                raw_delta = float(clicks) * 120.0
+            else:
+                direction = str(step.get("direction") or "down").strip().lower()
+                amt = float(step.get("amount") or 3)
+                raw_delta = (amt if direction == "up" else -amt) * 120.0
+        try:
+            delta_val = float(raw_delta)
+        except (TypeError, ValueError):
+            return {"ok": False, "error_code": "invalid_scroll_delta", "error": "滚轮增量 delta 无效。"}
+        # If model passed small click count like -3 or 5, convert to Win32 WHEEL_DELTA (120 per notch)
+        if 0 < abs(delta_val) <= 20:
+            wheel_delta = int(round(delta_val * 120.0))
+        else:
+            wheel_delta = int(round(delta_val))
+        if wheel_delta == 0:
+            wheel_delta = -360
+
+        px: Optional[int] = None
+        py: Optional[int] = None
+        x_raw = step.get("x_norm") if "x_norm" in step else step.get("x")
+        y_raw = step.get("y_norm") if "y_norm" in step else step.get("y")
+        sensitive_kws = self._current_sensitive_keywords()
+        all_wins = list(self._executor.list_windows("") or [])
+        if x_raw is not None and y_raw is not None:
+            meta = self._resolve_fresh_capture_meta()
+            bbox, _, _ = self._resolve_scope_bbox_for_act(clean_scope, meta, all_wins)
+            if bbox is None:
+                return {"ok": False, "error_code": "window_bbox_unavailable", "error": "未能获取滚动目标窗口范围。"}
+            try:
+                px, py = map_normalized_to_physical(float(x_raw), float(y_raw), bbox)
+            except (TypeError, ValueError) as exc:
+                return {"ok": False, "error_code": "invalid_coordinates", "error": str(exc)}
+            hw = self._inspect_window_at_point(px, py, cached_windows=all_wins)
+            if isinstance(hw, dict):
+                if is_self_parasite_window(hw, self_pid=self._self_pid):
+                    return {"ok": False, "blocked": True, "error_code": "protected_window", "error": "禁止滚动 parasite 自身窗口。"}
+                mkw = match_sensitive_window(hw, sensitive_kws)
+                if mkw is not None:
+                    return {
+                        "ok": False,
+                        "blocked": True,
+                        "error_code": "blocked_sensitive_window",
+                        "matched_keyword": mkw,
+                        "error": f"滚动坐标落入敏感窗口（{mkw}），已拦截。",
+                    }
+
+        scroll_fn = getattr(self._executor, "scroll_at", None)
+        if not callable(scroll_fn):
+            return {"ok": False, "error_code": "scroll_unsupported", "error": "当前执行器不支持 scroll_at。"}
+
+        get_cur_fn = getattr(self._executor, "get_cursor_pos", None)
+        set_cur_fn = getattr(self._executor, "set_cursor_pos", None)
+        manage_lease = (
+            px is not None
+            and py is not None
+            and not isinstance(self._executor, Win32DesktopExecutor)
+            and callable(get_cur_fn)
+            and callable(set_cur_fn)
+        )
+        orig_cursor: Optional[Tuple[int, int]] = None
+        if manage_lease:
+            try:
+                cp = get_cur_fn()
+                if isinstance(cp, (tuple, list)) and len(cp) == 2:
+                    orig_cursor = (int(cp[0]), int(cp[1]))
+            except Exception:
+                orig_cursor = None
+        try:
+            res = scroll_fn(px, py, wheel_delta, is_aborted=is_aborted)
+        finally:
+            if manage_lease and orig_cursor is not None:
+                try:
+                    set_cur_fn(orig_cursor[0], orig_cursor[1])
+                except Exception:
+                    pass
+        if isinstance(res, dict) and res.get("ok"):
+            if manage_lease and orig_cursor is not None:
+                res.setdefault("cursor_restored", True)
+                res.setdefault("original_cursor", [orig_cursor[0], orig_cursor[1]])
+            res.update({"ok": True, "x": px, "y": py, "delta": wheel_delta})
+            self._record_event(
+                tool="desktop_act",
+                status="executed",
+                risk_level="low",
+                summary=f"已滚轮滚动（delta={wheel_delta}）",
+                detail={"action": "scroll", "x": px, "y": py, "delta": wheel_delta},
+            )
+        return res
+
+    def _check_human_takeover(
+        self,
+        is_aborted: Callable[[], bool],
+        *,
+        baseline_input_tick: Optional[int] = None,
+        baseline_cursor: Optional[Tuple[int, int]] = None,
+    ) -> Tuple[bool, str]:
+        if is_aborted():
+            return True, "emergency_stop"
+        if self._human_takeover_detector is not None:
+            try:
+                hit = self._human_takeover_detector()
+                if isinstance(hit, tuple) and len(hit) >= 2:
+                    if bool(hit[0]):
+                        return True, str(hit[1] or "human_takeover")
+                elif bool(hit):
+                    return True, "human_takeover"
+            except Exception:
+                pass
+        exec_chk = getattr(self._executor, "check_human_takeover", None)
+        if callable(exec_chk):
+            try:
+                hit = exec_chk()
+                if isinstance(hit, tuple) and len(hit) >= 2:
+                    if bool(hit[0]):
+                        return True, str(hit[1] or "human_takeover")
+                elif bool(hit):
+                    return True, "human_takeover"
+            except Exception:
+                pass
+        if isinstance(self._executor, Win32DesktopExecutor):
+            active_now, active_reason = self._executor.is_user_input_active()
+            if active_now:
+                return True, active_reason
+            if baseline_input_tick is not None:
+                cur_tick = self._executor.get_last_input_tick()
+                if cur_tick is not None and cur_tick != baseline_input_tick:
+                    return True, "user_input_detected"
+            if baseline_cursor is not None:
+                cur_pos = self._executor.get_cursor_pos()
+                if cur_pos is not None:
+                    dist = math.hypot(cur_pos[0] - baseline_cursor[0], cur_pos[1] - baseline_cursor[1])
+                    if dist > 22.0:
+                        return True, "user_cursor_moved"
+        return False, ""
+
+    def desktop_act(self, steps: Any) -> Dict[str, Any]:
+        """Execute a batch sequence of desktop actions with pointer lease, pre-click patch checks,
+        and instant human-takeover abort (`paused_by_user=True`).
+        """
+        if not isinstance(steps, list) or not steps:
+            return {
+                "ok": False,
+                "error_code": "invalid_steps",
+                "error": "desktop_act 必须提供非空的 steps 动作数组。",
+            }
+        if len(steps) > DEFAULT_MAX_ACT_STEPS:
+            return {
+                "ok": False,
+                "blocked": True,
+                "error_code": "too_many_steps",
+                "error": f"单次 desktop_act 最多支持 {DEFAULT_MAX_ACT_STEPS} 步，当前传入 {len(steps)} 步。",
+            }
+
+        def _exec(is_aborted: Callable[[], bool]) -> Dict[str, Any]:
+            with self._state_lock:
+                self._desktop_act_active = True
+            if self._on_act_state_change is not None:
+                try:
+                    self._on_act_state_change(True)
+                except Exception:
+                    pass
+
+            evidence: List[Dict[str, Any]] = []
+            had_visual_action = False
+            baseline_tick: Optional[int] = None
+            baseline_cursor: Optional[Tuple[int, int]] = None
+            if isinstance(self._executor, Win32DesktopExecutor):
+                baseline_tick = self._executor.get_last_input_tick()
+                baseline_cursor = self._executor.get_cursor_pos()
+
+            try:
+                for idx, raw_step in enumerate(steps):
+                    taken, reason = self._check_human_takeover(
+                        is_aborted,
+                        baseline_input_tick=baseline_tick,
+                        baseline_cursor=baseline_cursor,
+                    )
+                    if taken:
+                        self._record_event(
+                            tool="desktop_act",
+                            status="emergency_stopped",
+                            risk_level="high",
+                            summary=f"人类接管即停（第 {idx + 1}/{len(steps)} 步前，原因：{reason}）",
+                            detail={"paused_by_user": True, "reason": reason, "stopped_at_step": idx},
+                        )
+                        return {
+                            "ok": False,
+                            "paused_by_user": True,
+                            "aborted": True,
+                            "takeover_reason": reason,
+                            "error_code": "paused_by_user",
+                            "stopped_at_step": idx,
+                            "completed_steps": len(evidence),
+                            "total_steps": len(steps),
+                            "evidence": evidence,
+                            "error": f"检测到人类接管或急停（{reason}），已立即中止后续连招步骤。",
+                        }
+
+                    if not isinstance(raw_step, dict):
+                        return {
+                            "ok": False,
+                            "paused_by_user": False,
+                            "error_code": "invalid_step_item",
+                            "stopped_at_step": idx,
+                            "completed_steps": len(evidence),
+                            "total_steps": len(steps),
+                            "evidence": evidence,
+                            "error": f"第 {idx + 1} 步格式无效（必须为对象）。",
+                        }
+
+                    act = str(raw_step.get("action") or raw_step.get("type") or "").strip().lower()
+                    if act not in ACT_SUPPORTED_ACTIONS:
+                        return {
+                            "ok": False,
+                            "paused_by_user": False,
+                            "error_code": "unsupported_act_step",
+                            "stopped_at_step": idx,
+                            "completed_steps": len(evidence),
+                            "total_steps": len(steps),
+                            "evidence": evidence,
+                            "error": f"第 {idx + 1} 步不支持的动作类型：{act}",
+                        }
+
+                    if act in ("click", "double_click", "right_click"):
+                        btn = "left" if act == "click" else ("double" if act == "double_click" else "right")
+                        if act == "click" and raw_step.get("button"):
+                            btn = str(raw_step.get("button"))
+                        x_val = raw_step.get("x_norm") if "x_norm" in raw_step else raw_step.get("x")
+                        y_val = raw_step.get("y_norm") if "y_norm" in raw_step else raw_step.get("y")
+                        step_res = self.desktop_click(
+                            x_val,
+                            y_val,
+                            scope=str(raw_step.get("scope") or "window"),
+                            button=btn,
+                            reason=str(raw_step.get("reason") or ""),
+                            high_risk=bool(raw_step.get("high_risk", False)),
+                            confirmed=bool(raw_step.get("confirmed", False)),
+                            confirmation_token=str(raw_step.get("confirmation_token") or ""),
+                        )
+                        had_visual_action = True
+                    elif act == "drag":
+                        step_res = self._desktop_drag_step(raw_step, is_aborted)
+                        had_visual_action = True
+                    elif act == "scroll":
+                        step_res = self._desktop_scroll_step(raw_step, is_aborted)
+                        had_visual_action = True
+                    elif act == "type_text":
+                        step_res = self.desktop_type_text(
+                            str(raw_step.get("text") or ""),
+                            target_window=str(raw_step.get("target_window") or ""),
+                            press_enter=bool(raw_step.get("press_enter", False)),
+                            confirmed=bool(raw_step.get("confirmed", False)),
+                            confirmation_token=str(raw_step.get("confirmation_token") or ""),
+                        )
+                    elif act == "hotkey":
+                        step_res = self.desktop_hotkey(raw_step.get("keys"))
+                    elif act == "open_app":
+                        step_res = self.desktop_open_app(str(raw_step.get("app_name") or ""))
+                        had_visual_action = True
+                    elif act == "focus_window":
+                        step_res = self.desktop_focus_window(str(raw_step.get("query") or ""))
+                        had_visual_action = True
+                    elif act == "window_action":
+                        wa_op = str(
+                            raw_step.get("window_action")
+                            or raw_step.get("op")
+                            or raw_step.get("sub_action")
+                            or ""
+                        )
+                        step_res = self.desktop_window_action(wa_op, str(raw_step.get("query") or ""))
+                        had_visual_action = True
+                    elif act == "annotate":
+                        if self._overlay_manager is None:
+                            step_res = {"ok": False, "error_code": "overlay_unavailable", "error": "屏幕标注覆盖层未初始化。"}
+                        else:
+                            ann_act = str(
+                                raw_step.get("annotate_action")
+                                or raw_step.get("sub_action")
+                                or raw_step.get("op")
+                                or "draw_box"
+                            )
+                            step_res = self._overlay_manager.annotate(
+                                action=ann_act,
+                                x1=raw_step.get("x1") if "x1" in raw_step else raw_step.get("x1_norm"),
+                                y1=raw_step.get("y1") if "y1" in raw_step else raw_step.get("y1_norm"),
+                                x2=raw_step.get("x2") if "x2" in raw_step else raw_step.get("x2_norm"),
+                                y2=raw_step.get("y2") if "y2" in raw_step else raw_step.get("y2_norm"),
+                                text=str(raw_step.get("text") or ""),
+                                color=str(raw_step.get("color") or "cyan"),
+                                scope=str(raw_step.get("scope") or "window"),
+                                duration_s=raw_step.get("duration_s", 12.0),
+                            )
+                    elif act == "wait":
+                        raw_ms = raw_step.get("ms") if "ms" in raw_step else raw_step.get("duration_ms")
+                        if raw_ms is None and "seconds" in raw_step:
+                            raw_ms = float(raw_step.get("seconds") or 0) * 1000.0
+                        wait_ms = max(0, min(3000, int(round(float(raw_ms or 200)))))
+                        end_t = time.monotonic() + (wait_ms / 1000.0)
+                        wait_aborted_reason = ""
+                        while time.monotonic() < end_t:
+                            t_hit, t_reason = self._check_human_takeover(
+                                is_aborted,
+                                baseline_input_tick=baseline_tick,
+                                baseline_cursor=baseline_cursor,
+                            )
+                            if t_hit:
+                                wait_aborted_reason = t_reason
+                                break
+                            time.sleep(min(0.02, max(0.002, end_t - time.monotonic())))
+                        if wait_aborted_reason:
+                            return {
+                                "ok": False,
+                                "paused_by_user": True,
+                                "aborted": True,
+                                "takeover_reason": wait_aborted_reason,
+                                "error_code": "paused_by_user",
+                                "stopped_at_step": idx,
+                                "completed_steps": len(evidence),
+                                "total_steps": len(steps),
+                                "evidence": evidence,
+                                "error": f"等待期间检测到人类接管或急停（{wait_aborted_reason}），已中止后续步骤。",
+                            }
+                        step_res = {"ok": True, "waited_ms": wait_ms}
+                    else:
+                        step_res = {"ok": False, "error_code": "unsupported_act_step", "error": f"不支持的动作：{act}"}
+
+                    # Refresh post-step baseline immediately after our own synthetic input completes
+                    if isinstance(self._executor, Win32DesktopExecutor) and act != "wait":
+                        baseline_tick = self._executor.get_last_input_tick()
+                        baseline_cursor = self._executor.get_cursor_pos()
+
+                    step_record = {"step": idx, "action": act, **step_res}
+                    evidence.append(step_record)
+
+                    if not step_res.get("ok"):
+                        out: Dict[str, Any] = {
+                            "ok": False,
+                            "paused_by_user": bool(step_res.get("paused_by_user", False)),
+                            "stale_target": bool(step_res.get("stale_target", False)),
+                            "blocked": bool(step_res.get("blocked", False)),
+                            "requires_confirmation": bool(step_res.get("requires_confirmation", False)),
+                            "circuit_broken": bool(step_res.get("circuit_broken", False)),
+                            "error_code": str(step_res.get("error_code") or "step_failed"),
+                            "error": str(step_res.get("error") or step_res.get("message") or f"第 {idx + 1} 步执行失败"),
+                            "stopped_at_step": idx,
+                            "completed_steps": idx,
+                            "total_steps": len(steps),
+                            "evidence": evidence,
+                        }
+                        if step_res.get("confirmation_token"):
+                            out["confirmation_token"] = step_res["confirmation_token"]
+                            out["expires_in_s"] = step_res.get("expires_in_s", int(self._confirmation_ttl_s))
+                            out["action_summary"] = step_res.get("action_summary", "")
+                        if step_res.get("stale_reason"):
+                            out["stale_reason"] = step_res["stale_reason"]
+                        return out
+
+                    # Post-step human takeover check before proceeding to next step
+                    if idx + 1 < len(steps):
+                        taken_post, reason_post = self._check_human_takeover(
+                            is_aborted,
+                            baseline_input_tick=baseline_tick,
+                            baseline_cursor=baseline_cursor,
+                        )
+                        if taken_post:
+                            self._record_event(
+                                tool="desktop_act",
+                                status="emergency_stopped",
+                                risk_level="high",
+                                summary=f"人类接管即停（第 {idx + 1}/{len(steps)} 步后，原因：{reason_post}）",
+                                detail={"paused_by_user": True, "reason": reason_post, "stopped_at_step": idx + 1},
+                            )
+                            return {
+                                "ok": False,
+                                "paused_by_user": True,
+                                "aborted": True,
+                                "takeover_reason": reason_post,
+                                "error_code": "paused_by_user",
+                                "stopped_at_step": idx + 1,
+                                "completed_steps": len(evidence),
+                                "total_steps": len(steps),
+                                "evidence": evidence,
+                                "error": f"检测到人类接管或急停（{reason_post}），已立即中止后续连招步骤。",
+                            }
+
+                settle_info: Optional[Dict[str, Any]] = None
+                if had_visual_action and self._wait_for_screen_settle is not None:
+                    try:
+                        settle_info = self._wait_for_screen_settle(quiet_ms=350, max_settle_ms=2000)
+                    except Exception:
+                        settle_info = None
+
+                self._record_event(
+                    tool="desktop_act",
+                    status="executed",
+                    risk_level="low",
+                    summary=f"批量连招已完成（{len(evidence)}/{len(steps)} 步）",
+                    detail={"completed_steps": len(evidence), "total_steps": len(steps)},
+                )
+                return {
+                    "ok": True,
+                    "completed_steps": len(evidence),
+                    "total_steps": len(steps),
+                    "paused_by_user": False,
+                    "stale_target": False,
+                    "evidence": evidence,
+                    "settle": settle_info,
+                }
+            finally:
+                with self._state_lock:
+                    self._desktop_act_active = False
+                if self._on_act_state_change is not None:
+                    try:
+                        self._on_act_state_change(False)
+                    except Exception:
+                        pass
+
+        return self._run_guarded("desktop_act", "low", _exec)
+
     # ── Unified Tool Dispatcher for Gemini Live ──────────────────────────────────
 
     def handle_tool_call(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -3867,4 +4963,6 @@ class DesktopActionManager:
             )
         if name == "desktop_hotkey":
             return self.desktop_hotkey(params.get("keys"))
+        if name == "desktop_act":
+            return self.desktop_act(params.get("steps"))
         return {"ok": False, "error_code": "unknown_desktop_tool", "error": f"未知桌面工具：{name}"}

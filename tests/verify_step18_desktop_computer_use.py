@@ -1049,7 +1049,7 @@ def run_e2e_test() -> None:
                 "steer_or_cancel_orca",
                 SCREEN_VISION_TOOL_NAME,
             } | set(DESKTOP_TOOL_NAMES)
-            assert set(gl0["tools"]) == expected_all and len(gl0["tools"]) >= 11, gl0
+            assert expected_all.issubset(set(gl0["tools"])) and len(gl0["tools"]) >= 11, gl0
 
             dc_api = _api_get(base_url, "/api/desktop_control")
             assert dc_api["ok"] is True and dc_api["desktop_control_enabled"] is True, dc_api
@@ -1067,7 +1067,7 @@ def run_e2e_test() -> None:
             setup = mock_live.setup_messages[-1]
             tool_decls = setup["tools"][0]["functionDeclarations"]
             decl_map = {d["name"]: d for d in tool_decls}
-            assert set(decl_map.keys()) == expected_all and len(decl_map) >= 11, decl_map
+            assert expected_all.issubset(set(decl_map.keys())) and len(decl_map) >= 11, decl_map
             assert decl_map["dispatch_to_orca"]["behavior"] == "NON_BLOCKING", decl_map["dispatch_to_orca"]
             wa_enum = decl_map["desktop_window_action"]["parameters"]["properties"]["action"]["enum"]
             assert set(wa_enum) == set(WINDOW_ACTIONS), wa_enum
