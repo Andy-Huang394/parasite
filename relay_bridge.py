@@ -1309,6 +1309,20 @@ class ActiveCommandTask:
     sub_intent: str = ""
 
 
+@dataclass
+class _ActiveLiveOperateTask:
+    """Tracks an in-flight NON_BLOCKING Gemini Live `operate_desktop` task."""
+
+    run_id: str
+    call_id: str
+    goal: str
+    app_hint: str
+    started_at: float
+    done_event: threading.Event = field(default_factory=threading.Event)
+    superseded: bool = False
+    cancelled: bool = False
+
+
 class VoiceCompanionBridge:
     """Thread-safe voice state machine with strict generation/epoch isolation."""
 
@@ -1536,6 +1550,8 @@ class VoiceCompanionBridge:
         self._live_muted_until_turn_complete: bool = False
         self._live_cancelled_tool_ids: set[str] = set()
         self._live_dispatch_call_ids: Dict[str, str] = {}
+        self._live_operate_lock = threading.Lock()
+        self._active_live_operate: Optional[_ActiveLiveOperateTask] = None
         self._live_client = GeminiLiveClient(
             self.voice_engine.gemini_live,
             allow_external=not self.fake_mic,
@@ -3765,15 +3781,223 @@ class VoiceCompanionBridge:
             self._emit_state(gen, "idle", next_detail, phase=next_phase, energy_reset=True, source="none")
 
     def _on_live_tool_call_cancellation(self, ids: List[str]) -> None:
+        id_set = {str(cid) for cid in ids if cid}
         with self._live_lock:
-            for cid in ids:
-                self._live_cancelled_tool_ids.add(str(cid))
+            for cid in id_set:
+                self._live_cancelled_tool_ids.add(cid)
+        with self._live_operate_lock:
+            cur_op = self._active_live_operate
+            if cur_op is not None and not cur_op.done_event.is_set():
+                if not id_set or cur_op.call_id in id_set:
+                    cur_op.cancelled = True
         self.gui_agent.emergency_stop(reason="tool_call_cancelled")
         self.desktop_actions.emergency_stop(reason="tool_call_cancelled")
         self._notify_fg_gui_idle()
         with self.epoch.lock:
             gen = self.epoch.value
         self._record_telemetry("gemini_live_tool_cancelled", gen, ids=list(ids))
+
+    def _launch_gemini_live_operate_desktop(
+        self,
+        *,
+        call_id: str,
+        args: Dict[str, Any],
+        gen: int,
+    ) -> Dict[str, Any]:
+        """Launch NON_BLOCKING foreground `operate_desktop` execution and report via WHEN_IDLE toolResponse.
+
+        If a previous `operate_desktop` run is still active, cleanly cancels/supersedes it first
+        (respecting v42 `_run_lock` + `abort_epoch` serialization) before starting the new goal.
+        """
+        params = dict(args) if isinstance(args, dict) else {}
+        goal = str(params.get("goal") or "").strip()
+        app_hint = str(params.get("app_hint") or "").strip()
+        run_id = f"op-{gen}-{uuid.uuid4().hex[:6]}"
+        run_ctx = _ActiveLiveOperateTask(
+            run_id=run_id,
+            call_id=str(call_id or ""),
+            goal=goal,
+            app_hint=app_hint,
+            started_at=time.monotonic(),
+        )
+
+        prev_op: Optional[_ActiveLiveOperateTask] = None
+        with self._live_operate_lock:
+            if self._active_live_operate is not None and not self._active_live_operate.done_event.is_set():
+                prev_op = self._active_live_operate
+                prev_op.superseded = True
+            self._active_live_operate = run_ctx
+
+        superseded_prev = prev_op is not None
+        if superseded_prev:
+            self.gui_agent.emergency_stop(reason="superseded_by_new_operate_desktop")
+            self.desktop_actions.emergency_stop(reason="superseded_by_new_operate_desktop")
+
+        ack_hint = "好，我马上在屏幕上帮你处理。"
+        ack_payload: Dict[str, Any] = {
+            "ok": True,
+            "accepted": True,
+            "async_mode": True,
+            "status": "accepted",
+            "behavior": "NON_BLOCKING",
+            "call_id": run_ctx.call_id,
+            "run_id": run_id,
+            "goal": goal[:120],
+            "app_hint": app_hint[:60],
+            "ack_hint": ack_hint,
+            "superseded_previous": superseded_prev,
+        }
+        self._record_telemetry(
+            "gemini_live_operate_desktop_accepted",
+            gen,
+            call_id=run_ctx.call_id,
+            run_id=run_id,
+            async_mode=True,
+            superseded_previous=superseded_prev,
+            goal=goal[:80],
+        )
+        self._broadcast_json(
+            {
+                "type": "operate_desktop_accepted",
+                "generation": gen,
+                "mono_ms": self._now_ms(),
+                **ack_payload,
+            }
+        )
+
+        def _worker() -> None:
+            try:
+                if prev_op is not None:
+                    prev_op.done_event.wait(timeout=2.5)
+                with self._live_lock:
+                    was_cancelled_id = bool(run_ctx.call_id and run_ctx.call_id in self._live_cancelled_tool_ids)
+                if self._shutdown.is_set() or run_ctx.cancelled or was_cancelled_id:
+                    return
+                if run_ctx.superseded:
+                    if run_ctx.call_id and self._live_client.is_connected:
+                        self._live_client.send_tool_response(
+                            run_ctx.call_id,
+                            OPERATE_DESKTOP_TOOL_NAME,
+                            {
+                                "ok": False,
+                                "status": "superseded",
+                                "superseded": True,
+                                "async_mode": True,
+                                "message": "前一次桌面操控已被新的指令替代。",
+                            },
+                            scheduling="SILENT",
+                        )
+                    return
+
+                res = self.gui_agent.handle_tool_call(OPERATE_DESKTOP_TOOL_NAME, params)
+                with self.epoch.lock:
+                    cur_gen = self.epoch.value
+                self._record_telemetry(
+                    "gemini_live_operate_desktop",
+                    cur_gen,
+                    call_id=run_ctx.call_id,
+                    run_id=run_id,
+                    async_mode=True,
+                    ok=bool(res.get("ok")),
+                    status=str(res.get("status") or ""),
+                    rounds=int(res.get("rounds") or 0),
+                    model_used=str(res.get("model_used") or ""),
+                    requires_confirmation=bool(res.get("requires_confirmation")),
+                    paused_by_user=bool(res.get("paused_by_user")),
+                    failover_used=bool(res.get("failover_used")),
+                    superseded=bool(run_ctx.superseded),
+                )
+                if res.get("requires_confirmation"):
+                    self._append_session_log(
+                        "待确认",
+                        f"GUI 操控：{res.get('action_summary') or res.get('message') or '需要用户口头确认'}",
+                        kind="route",
+                        generation=cur_gen,
+                    )
+                elif res.get("status") == "disambiguation_required":
+                    self._append_session_log(
+                        "窗口消歧",
+                        str(res.get("message") or "匹配到多个同名窗口，请确认目标窗口"),
+                        kind="route",
+                        generation=cur_gen,
+                    )
+                elif res.get("paused_by_user"):
+                    self._append_session_log(
+                        "已停手",
+                        str(res.get("message") or "检测到人类接管，已停手"),
+                        kind="route",
+                        generation=cur_gen,
+                    )
+                elif res.get("ok"):
+                    self._append_session_log(
+                        "GUI 视觉操控",
+                        f"{res.get('message') or '已完成'}（{res.get('rounds', 0)} 轮 · {res.get('model_used') or 'fast_path'}）",
+                        kind="route",
+                        generation=cur_gen,
+                    )
+                else:
+                    self._append_session_log(
+                        "GUI 操控未完成",
+                        str(res.get("message") or res.get("error_code") or "未能完成"),
+                        kind="route",
+                        generation=cur_gen,
+                    )
+
+                with self._live_lock:
+                    was_cancelled_after = bool(run_ctx.call_id and run_ctx.call_id in self._live_cancelled_tool_ids)
+                if self._shutdown.is_set() or was_cancelled_after:
+                    return
+                if not run_ctx.call_id or not self._live_client.is_connected:
+                    return
+
+                if run_ctx.superseded:
+                    self._live_client.send_tool_response(
+                        run_ctx.call_id,
+                        OPERATE_DESKTOP_TOOL_NAME,
+                        {
+                            "ok": False,
+                            "status": "superseded",
+                            "superseded": True,
+                            "async_mode": True,
+                            "message": "前一次桌面操控已被新的指令替代。",
+                        },
+                        scheduling="SILENT",
+                    )
+                    return
+
+                res_out = dict(res)
+                res_out["async_mode"] = True
+                res_out["run_id"] = run_id
+                with self._live_lock:
+                    self._live_muted_until_turn_complete = False
+                self._live_client.send_tool_response(
+                    run_ctx.call_id,
+                    OPERATE_DESKTOP_TOOL_NAME,
+                    res_out,
+                    scheduling="WHEN_IDLE",
+                )
+            finally:
+                run_ctx.done_event.set()
+                is_still_current = False
+                with self._live_operate_lock:
+                    if self._active_live_operate is run_ctx:
+                        self._active_live_operate = None
+                        is_still_current = True
+                if is_still_current:
+                    hide_fn = getattr(self.screen_overlay, "hide_cursor", None)
+                    if callable(hide_fn):
+                        try:
+                            hide_fn(reason="operate_desktop_finished")
+                        except Exception:
+                            pass
+                self._notify_fg_gui_idle()
+
+        threading.Thread(
+            target=_worker,
+            name=f"gemini-live-operate-{run_id}",
+            daemon=True,
+        ).start()
+        return ack_payload
 
     def _on_live_tool_call(self, call_id: str, name: str, args: Dict[str, Any]) -> None:
         if self._shutdown.is_set():
@@ -3790,48 +4014,11 @@ class VoiceCompanionBridge:
             args_keys=sorted(list(args.keys())),
         )
         if name == OPERATE_DESKTOP_TOOL_NAME:
-            res = self.gui_agent.handle_tool_call(name, args)
-            self._record_telemetry(
-                "gemini_live_operate_desktop",
-                gen,
+            self._launch_gemini_live_operate_desktop(
                 call_id=call_id,
-                ok=bool(res.get("ok")),
-                status=str(res.get("status") or ""),
-                rounds=int(res.get("rounds") or 0),
-                model_used=str(res.get("model_used") or ""),
-                requires_confirmation=bool(res.get("requires_confirmation")),
-                paused_by_user=bool(res.get("paused_by_user")),
-                failover_used=bool(res.get("failover_used")),
+                args=args,
+                gen=gen,
             )
-            if res.get("requires_confirmation"):
-                self._append_session_log(
-                    "待确认",
-                    f"GUI 操控：{res.get('action_summary') or res.get('message') or '需要用户口头确认'}",
-                    kind="route",
-                    generation=gen,
-                )
-            elif res.get("paused_by_user"):
-                self._append_session_log(
-                    "已停手",
-                    str(res.get("message") or "检测到人类接管，已停手"),
-                    kind="route",
-                    generation=gen,
-                )
-            elif res.get("ok"):
-                self._append_session_log(
-                    "GUI 视觉操控",
-                    f"{res.get('message') or '已完成'}（{res.get('rounds', 0)} 轮 · {res.get('model_used') or 'fast_path'}）",
-                    kind="route",
-                    generation=gen,
-                )
-            else:
-                self._append_session_log(
-                    "GUI 操控未完成",
-                    str(res.get("message") or res.get("error_code") or "未能完成"),
-                    kind="route",
-                    generation=gen,
-                )
-            self._live_client.send_tool_response(call_id, name, res)
             return
 
         if name == "dispatch_to_orca":
@@ -5246,7 +5433,7 @@ class VoiceCompanionBridge:
             )
             return {
                 "type": "init",
-                "backend_version": 43,
+                "backend_version": 44,
                 "voice_engine_mode": self.voice_engine.voice_engine_mode,
                 "gemini_live": self.get_gemini_live_snapshot(),
                 "audio_purifier": self.get_audio_purifier_snapshot(),

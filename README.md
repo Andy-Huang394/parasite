@@ -57,6 +57,18 @@
 
 ## 核心亮点
 
+- **v44 Skydive 完整手感升级：Act-First 行动优先、前台浏览器边界、`operate_desktop` 非阻塞边说边做与独立透明穿透虚拟 AI 光标（`backend_version=44`）**：
+  - **Act-First 行动优先与前后台清晰边界（`gemini_live_client.py` + `gui_agent.py`）**：
+    - 重塑 Gemini Live 系统提示词与 5 项工具声明，明确桌面副驾（Act-First Copilot）身份铁律：凡涉及实时信息查询与页面浏览（查天气、搜附近好吃的餐厅/点评、看开源大模型排行榜、查新闻/股价/攻略、打开网页、搜歌播歌、操作任意桌面软件、屏幕画框指路），**严禁凭训练记忆瞎答、严禁口头教用户自己去搜或去点、严禁误派给后台 `dispatch_to_orca`**，一律立刻调用前台 `operate_desktop` 打开浏览器/软件把关键结果页点开展示在用户眼前并汇报亲眼看到的真实结论；
+    - 严厉收紧 `dispatch_to_orca` 边界：严格仅限真正耗时的后台工程产出任务（写代码/改项目、生成完整 HTML/网页游戏/长文档报告/PPT、批量处理本地文件、跑命令行测试构建、设 Orca 定时自动化）；
+    - `gui_agent.py` 将 `web_search` 与 `open_url` 纳入首轮优先起手规范：查实时信息且当前不在目标网页时，首轮即通过默认浏览器直接打开搜索页/目标页并等待稳定，下一轮看图点开高价值结果页滚动展示核心内容并在 `message` 中汇报真实结论。
+  - **`operate_desktop` 非阻塞边说边做（`behavior=NON_BLOCKING` + `WHEN_IDLE` 回传）**：
+    - `operate_desktop` 声明升级为 `behavior="NON_BLOCKING"`（与 `dispatch_to_orca` 对齐），`_on_live_tool_call` 收到调用后毫秒级返回异步受理并广播 `operate_desktop_accepted`（允许 Live 立刻口头应答一句如「好，我马上在屏幕上帮你查」同时保持全双工倾听），后台线程同步驱动 `gui_agent.run_goal(...)`；
+    - 视觉引擎完成、需确认（`need_confirm`）、多窗消歧（`disambiguation_required`）或被人类打断时，通过 `toolResponse(scheduling="WHEN_IDLE")` 自然回传真实结果不粗暴打断用户；若旧 `operate_desktop` 仍在运行而收到新指令，先有序取消旧任务（沿用 v42 `_run_lock` + `abort_epoch` 保护，旧任务静默 `SILENT` 收尾）再启动新任务，绝不并发踩踏。
+  - **Skydive 同款独立透明穿透虚拟 AI 光标（`screen_overlay.py` + `desktop_actions.py`）**：
+    - 新增独立 `128×128` 纯 Win32 透明点击穿透分层虚拟光标窗（`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`，支持 `MockVirtualCursorBackend` / `NullBlockedVirtualCursorBackend` 隔离注入，测试期零真实窗口），2× 超采样绘制高 DPI 锐利极简白色主体 + 深色描边 + 淡青/白微光尾迹 AI 指针；
+    - 提供 `animate_cursor_to(target_x, target_y, duration_ms=240, click_ripple=True)`（60fps 三次缓动 + 轻弧线平滑滑行与点击涟漪）与 `hide_cursor()`（任务结束、人类接管暂停或 Esc 急停立刻隐藏）；
+    - 接入 `desktop_click` / `desktop_act`：每次点击前虚拟 AI 光标先丝滑滑行至落点（滑行期间检测到人类点击/滚轮/按键或 `emergency_stop()` 立刻中止滑行并隐藏虚拟光标绝不点击），到达瞬间再执行 Pointer Lease（~15ms 借用真实指针完成点击并立刻归还主人鼠标原位）并触发点击涟漪，同时完整保留 v43 的 parasite 挡路自动避让（`SW_HIDE → click → SW_SHOWNOACTIVATE`）。
 - **v43 实测三项工程缺陷精修、1067px 极速截帧与可插拔 OpenAI / CPA 视觉引擎（`backend_version=43`）**：
   - **过滤挂件小窗与「框/窗/界面」快速缩放（`desktop_actions.py` + `screen_frames.py` + `gui_agent.py`）**：
     - 枚举与自动选定默认前台业务窗口时，显式跳过 `WS_EX_TOOLWINDOW` 扩展样式工具窗、宽高 `< 220×140` 的非最小化迷你挂件，以及 `StatusBarWnd` / `TrayNotifyWnd` / `Shell_TrayWnd` / `Progman` / `WorkerW` / `CEF-OSC-WIDGET` / `Qt51514WxTrayIconMessageWindowClass` 等已知托盘与状态栏小窗，确保无目标词缩放/分屏始终精准落到主业务软件窗口；
@@ -283,11 +295,11 @@ orca-voice-companion-ui/
 ├── decision_router.py            # Tier 1 独立决策路由（rules / ollama / jev_compat）
 ├── dual_brain.py                 # Tier 2 快脑主备自动故障转移与 SharedContextLedger
 ├── chat_backends.py              # Gemini Native / OpenAI Compat / Ollama 流式客户端 + Keep-Alive
-├── gemini_live_client.py         # v39 Gemini Live (BidiGenerateContent) 全双工 WebSocket 客户端、5 项瘦身高层工具与长会话续命
-├── gui_agent.py                  # v39 独立通用视觉 GUI 操控引擎（嘴脑分离 · gemini-3-flash-preview + 自动兜底 gemini-3.5-flash-lite · 看图->连招->视觉验收闭环）
-├── screen_frames.py              # v38 屏幕视觉内存截帧（0–1000 坐标网格标尺、高 DPI 物理 bbox、无污染内存 PIL 原图缓存、compare_patch_at 与稳定等待）
-├── screen_overlay.py             # v38 透明点击穿透 Win32 屏幕标注与 0.45s 点击定位红圈（desktop_annotate + flash_click_marker + 自动过期与 Esc 急停清空）
-├── desktop_actions.py            # v39 桌面快手底层执行器（精细化高风险词判定 / 智能分级 press_enter / clear_first / desktop_act 批量连招 / 不抢鼠标 / 防错点校验）
+├── gemini_live_client.py         # v44 Gemini Live (BidiGenerateContent) 全双工 WebSocket 客户端、Act-First 桌面副驾提示词与 5 项清晰边界工具
+├── gui_agent.py                  # v44 独立通用视觉 GUI 操控引擎（NON_BLOCKING 边说边做 · web_search/open_url 浏览器优先起手 · Gemini / OpenAI·CPA 双协议）
+├── screen_frames.py              # v43 屏幕视觉内存截帧（0–1000 坐标网格标尺、高 DPI 物理 bbox、无污染内存 PIL 原图缓存、compare_patch_at 与稳定等待）
+├── screen_overlay.py             # v44 透明点击穿透 Win32 屏幕标注 + 独立 60fps 虚拟 AI 光标滑行与点击涟漪（animate_cursor_to + hide_cursor + flash_click_marker）
+├── desktop_actions.py            # v44 桌面快手底层执行器（虚拟 AI 光标滑行接入 + Pointer Lease 不抢鼠标 + parasite 自动避让 + open_url / web_search / desktop_act 批量连招）
 ├── orca_targets.py               # Orca Bot / Session 只读发现与切窗聚焦计划
 ├── agent_command_policy.py       # 高危命令拦截、交付物识别与口语化清洗提炼
 ├── progress_observer.py          # 后台任务里程碑进度观察器
@@ -305,7 +317,7 @@ orca-voice-companion-ui/
 ├── web/                          # 前端静态资源（index.html / styles.css / app.js / sphere.js / audio-player.js / window-shell.js / assets/）
 ├── scripts/
 │   └── download_models.py        # 本地 CPU 语音模型一键下载脚本（支持 --hf-mirror）
-├── tests/                        # 32 套隔离自动化回归测试（0 WinMM / 0 真实外发 / 0 真实截屏与桌面操控 / 0 控制台报错）
+├── tests/                        # 33 套隔离自动化回归测试（0 WinMM / 0 真实外发 / 0 真实截屏与桌面操控 / 0 控制台报错）
 ├── docs/images/                  # 脱敏界面预览图
 ├── presets.example.json          # 脱敏通用音色预设模板
 ├── requirements.txt              # Python 运行依赖
@@ -316,7 +328,7 @@ orca-voice-companion-ui/
 
 ## 自动化回归测试
 
-全部 32 套隔离回归脚本位于 [`tests/`](tests/) 目录，全程使用内存假麦桩（`--fake-mic`）、Mock 抓帧器、Mock 桌面执行器、Mock 视觉模型调用器与本地模拟服务（`--offline-breeze`），保证 **0 WinMM 硬件调用、0 真实截屏与桌面操控、0 真实外部发送、0 控制台错误、0 污染本机配置**：
+全部 33 套隔离回归脚本位于 [`tests/`](tests/) 目录，全程使用内存假麦桩（`--fake-mic`）、Mock 抓帧器、Mock 桌面执行器、Mock 视觉模型调用器与本地模拟服务（`--offline-breeze`），保证 **0 WinMM 硬件调用、0 真实截屏与桌面操控、0 真实外部发送、0 控制台错误、0 污染本机配置**：
 
 ```powershell
 # 运行单个端到端验收示例（需安装 playwright 与 Microsoft Edge）

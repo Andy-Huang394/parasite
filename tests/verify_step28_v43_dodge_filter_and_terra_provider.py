@@ -737,7 +737,7 @@ def test_server_and_playwright_ui_dark_light() -> None:
 
         try:
             code, st = _http_json(f"{base_url}/api/status")
-            assert code == 200 and st["backend_version"] == 43, (code, st.get("backend_version"))
+            assert code == 200 and st["backend_version"] >= 43, (code, st.get("backend_version"))
             assert st["gui_agent"]["provider"] == "gemini_native"
             assert st["gui_agent"]["capture_max_width"] == 1067
             assert st["gui_agent"]["capture_quality"] == 70
@@ -770,7 +770,7 @@ def test_server_and_playwright_ui_dark_light() -> None:
                 page.on("pageerror", lambda e: page_errors.append(str(e)))
 
                 page.goto(base_url, wait_until="networkidle")
-                page.wait_for_function("() => (window.__ORCA_VOICE_DEBUG__?.getSnapshot().backendVersion || 0) === 43")
+                page.wait_for_function("() => (window.__ORCA_VOICE_DEBUG__?.getSnapshot().backendVersion || 0) >= 43")
 
                 # Open Drawer -> Tab 2
                 page.click("#btn-presets")

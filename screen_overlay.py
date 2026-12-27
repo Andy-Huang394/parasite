@@ -43,9 +43,16 @@ from screen_frames import (
 )
 
 
-SCREEN_OVERLAY_VERSION = 40
+SCREEN_OVERLAY_VERSION = 44
 SCREEN_OVERLAY_TOOL_NAME = "desktop_annotate"
 SCREEN_OVERLAY_TOOL_NAMES: Tuple[str, ...] = (SCREEN_OVERLAY_TOOL_NAME,)
+
+# Independent transparent click-through virtual AI cursor constants (v44)
+VIRTUAL_CURSOR_CANVAS_SIZE = 128
+VIRTUAL_CURSOR_HOTSPOT: Tuple[int, int] = (44, 44)
+DEFAULT_VIRTUAL_CURSOR_GLIDE_MS = 240
+DEFAULT_VIRTUAL_CURSOR_FPS = 60
+DEFAULT_VIRTUAL_CURSOR_RIPPLE_MS = 180
 
 ANNOTATE_ACTIONS: Tuple[str, ...] = ("draw_box", "draw_arrow", "label", "clear")
 ANNOTATE_SCOPES: Tuple[str, ...] = ("window", "screen")
@@ -438,6 +445,284 @@ def render_annotations_rgba(
             draw.line([(lx1, ly1 + tick_in), (lx1, ly1 + tick_out)], fill=(r, g, b, 210), width=2)
 
     return img
+
+
+# ── Skydive-Style Independent Virtual AI Cursor Rendering & Trajectory (v44) ───
+
+
+def compute_virtual_cursor_trajectory(
+    start_x: int,
+    start_y: int,
+    target_x: int,
+    target_y: int,
+    *,
+    duration_ms: int = DEFAULT_VIRTUAL_CURSOR_GLIDE_MS,
+    fps: int = DEFAULT_VIRTUAL_CURSOR_FPS,
+) -> List[Tuple[int, int]]:
+    """Compute a 60fps cubic-eased gentle-arc trajectory from `(start_x, start_y)` to `(target_x, target_y)`."""
+    sx, sy = int(start_x), int(start_y)
+    tx, ty = int(target_x), int(target_y)
+    eff_fps = max(15, min(120, int(fps or DEFAULT_VIRTUAL_CURSOR_FPS)))
+    eff_dur = max(40, min(1200, int(duration_ms or DEFAULT_VIRTUAL_CURSOR_GLIDE_MS)))
+    steps = max(4, min(60, int(round((eff_dur / 1000.0) * eff_fps))))
+
+    dx = float(tx - sx)
+    dy = float(ty - sy)
+    dist = math.hypot(dx, dy)
+    if dist >= 12.0:
+        arc_h = min(36.0, dist * 0.10)
+        nx, ny = -dy / dist, dx / dist
+        # Prefer gentle upward bow for mostly horizontal travel
+        if ny > 0.35:
+            nx, ny = -nx, -ny
+    else:
+        arc_h = 0.0
+        nx, ny = 0.0, 0.0
+
+    pts: List[Tuple[int, int]] = []
+    for i in range(steps + 1):
+        t = float(i) / float(steps)
+        # Cubic ease-in-out
+        if t < 0.5:
+            e = 4.0 * t * t * t
+        else:
+            e = 1.0 - ((-2.0 * t + 2.0) ** 3) / 2.0
+        if i == 0:
+            pts.append((sx, sy))
+        elif i == steps:
+            pts.append((tx, ty))
+        else:
+            arc = math.sin(math.pi * e) * arc_h
+            px = int(round(sx + dx * e + nx * arc))
+            py = int(round(sy + dy * e + ny * arc))
+            pts.append((px, py))
+    return pts
+
+
+def render_virtual_cursor_rgba(
+    *,
+    trail_offsets: Sequence[Tuple[float, float]] = (),
+    ripple_progress: float = 0.0,
+    alpha: float = 1.0,
+) -> Optional["Image.Image"]:
+    """Render a crisp high-DPI 2x-supersampled minimalist vector AI pointer + optional trail & click ripple.
+
+    Hotspot tip sits exactly at `VIRTUAL_CURSOR_HOTSPOT` `(44, 44)` on the `128x128` RGBA canvas.
+    """
+    if Image is None or ImageDraw is None:
+        return None
+    size = VIRTUAL_CURSOR_CANVAS_SIZE
+    scale = 2
+    hi = size * scale
+    hx = VIRTUAL_CURSOR_HOTSPOT[0] * scale
+    hy = VIRTUAL_CURSOR_HOTSPOT[1] * scale
+    eff_alpha = max(0.0, min(1.0, float(alpha)))
+
+    canvas = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+    if eff_alpha <= 0.01:
+        return canvas.resize((size, size), Image.LANCZOS)
+    draw = ImageDraw.Draw(canvas, "RGBA")
+
+    # 1. Click ripple ring centered at tip hotspot (hx, hy)
+    rp = max(0.0, min(1.0, float(ripple_progress)))
+    if rp > 0.0:
+        fade = max(0.0, (1.0 - rp) ** 1.35) * eff_alpha
+        outer_r = int(round((7.0 + 26.0 * rp) * scale))
+        inner_r = int(round((4.0 + 20.0 * rp) * scale))
+        a_halo = int(round(125 * fade))
+        a_ring = int(round(235 * fade))
+        if a_halo > 2:
+            draw.ellipse(
+                [hx - outer_r, hy - outer_r, hx + outer_r, hy + outer_r],
+                fill=None,
+                outline=(56, 217, 192, a_halo),
+                width=5 * scale,
+            )
+        if a_ring > 2:
+            draw.ellipse(
+                [hx - inner_r, hy - inner_r, hx + inner_r, hy + inner_r],
+                fill=(56, 217, 192, int(round(36 * fade))),
+                outline=(226, 252, 248, a_ring),
+                width=2 * scale,
+            )
+
+    # 2. Subtle luminous motion trail behind the pointer during glide
+    if trail_offsets:
+        total = max(1, len(trail_offsets))
+        for idx, (ox, oy) in enumerate(trail_offsets):
+            weight = float(idx + 1) / float(total + 1)
+            tx_hi = hx + int(round(max(-38.0, min(68.0, float(ox))) * scale))
+            ty_hi = hy + int(round(max(-38.0, min(68.0, float(oy))) * scale))
+            rad = max(2, int(round((2.2 + 3.0 * weight) * scale)))
+            a_dot = int(round(88 * weight * eff_alpha))
+            if a_dot > 3:
+                draw.ellipse(
+                    [tx_hi - rad, ty_hi - rad, tx_hi + rad, ty_hi + rad],
+                    fill=(110, 236, 218, a_dot),
+                )
+
+    # 3. Minimalist cyan/white micro-glow aura at bottom-right of pointer
+    glow_cx = hx + 14 * scale
+    glow_cy = hy + 19 * scale
+    for r_g, a_g in ((14, 24), (10, 44), (6, 78)):
+        a_val = int(round(a_g * eff_alpha))
+        if a_val > 1:
+            rr = r_g * scale
+            draw.ellipse(
+                [glow_cx - rr, glow_cy - rr, glow_cx + rr, glow_cy + rr],
+                fill=(78, 228, 206, a_val),
+            )
+
+    # 4. Crisp vector AI arrow pointer anchored at exact tip (hx, hy)
+    poly_base: Tuple[Tuple[float, float], ...] = (
+        (0.0, 0.0),
+        (0.0, 25.0),
+        (6.4, 19.6),
+        (11.2, 29.4),
+        (14.8, 27.8),
+        (10.0, 18.2),
+        (18.4, 17.5),
+    )
+    shadow_poly = [(hx + int(round((x + 1.2) * scale)), hy + int(round((y + 2.0) * scale))) for x, y in poly_base]
+    main_poly = [(hx + int(round(x * scale)), hy + int(round(y * scale))) for x, y in poly_base]
+
+    draw.polygon(shadow_poly, fill=(10, 16, 28, int(round(105 * eff_alpha))))
+    draw.polygon(
+        main_poly,
+        fill=(252, 253, 255, int(round(255 * eff_alpha))),
+        outline=(15, 23, 42, int(round(248 * eff_alpha))),
+    )
+    # Crisp dark outline stroke for razor-sharp edges on both light & dark wallpapers
+    outline_pts = list(main_poly) + [main_poly[0]]
+    draw.line(outline_pts, fill=(15, 23, 42, int(round(248 * eff_alpha))), width=2 * scale, joint="curve")
+
+    # Tiny signature cyan/white spark gem at bottom-right
+    gem_x = hx + int(round(16.5 * scale))
+    gem_y = hy + int(round(21.5 * scale))
+    draw.ellipse(
+        [gem_x - 3 * scale, gem_y - 3 * scale, gem_x + 3 * scale, gem_y + 3 * scale],
+        fill=(56, 217, 192, int(round(220 * eff_alpha))),
+    )
+    draw.ellipse(
+        [gem_x - 1 * scale, gem_y - 1 * scale, gem_x + 1 * scale, gem_y + 1 * scale],
+        fill=(255, 255, 255, int(round(245 * eff_alpha))),
+    )
+
+    return canvas.resize((size, size), Image.LANCZOS)
+
+
+class VirtualCursorBackend(Protocol):
+    instant_animation: bool
+
+    def show_frame(
+        self,
+        x: int,
+        y: int,
+        *,
+        trail_offsets: Sequence[Tuple[float, float]] = (),
+        ripple_progress: float = 0.0,
+        alpha: float = 1.0,
+    ) -> Dict[str, Any]: ...
+
+    def hide(self) -> Dict[str, Any]: ...
+    def close(self) -> None: ...
+
+
+class MockVirtualCursorBackend:
+    """In-memory mock virtual cursor backend for isolated tests (NEVER creates a Win32 window)."""
+
+    instant_animation: bool = True
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.frames: List[Dict[str, Any]] = []
+        self.ripple_frames: List[Dict[str, Any]] = []
+        self.hide_calls: int = 0
+        self.visible: bool = False
+        self.closed: bool = False
+        self.last_pos: Optional[Tuple[int, int]] = None
+        self.ex_style: int = OVERLAY_REQUIRED_EX_STYLE
+
+    def show_frame(
+        self,
+        x: int,
+        y: int,
+        *,
+        trail_offsets: Sequence[Tuple[float, float]] = (),
+        ripple_progress: float = 0.0,
+        alpha: float = 1.0,
+    ) -> Dict[str, Any]:
+        px, py = int(x), int(y)
+        rp = round(max(0.0, min(1.0, float(ripple_progress))), 3)
+        al = round(max(0.0, min(1.0, float(alpha))), 3)
+        rec = {
+            "x": px,
+            "y": py,
+            "trail_len": len(trail_offsets),
+            "ripple_progress": rp,
+            "alpha": al,
+            "ts": round(time.time(), 3),
+        }
+        with self.lock:
+            self.visible = True
+            self.last_pos = (px, py)
+            self.frames.append(rec)
+            if rp > 0.0:
+                self.ripple_frames.append(rec)
+        return {
+            "ok": True,
+            "backend": "mock_virtual_cursor",
+            "visible": True,
+            "x": px,
+            "y": py,
+            "ex_style": self.ex_style,
+            "click_through": True,
+            "no_activate": True,
+        }
+
+    def hide(self) -> Dict[str, Any]:
+        with self.lock:
+            self.hide_calls += 1
+            self.visible = False
+        return {
+            "ok": True,
+            "backend": "mock_virtual_cursor",
+            "visible": False,
+            "hidden": True,
+        }
+
+    def close(self) -> None:
+        with self.lock:
+            self.closed = True
+            self.visible = False
+
+
+class NullBlockedVirtualCursorBackend(MockVirtualCursorBackend):
+    """Default safe in-memory virtual cursor backend for `--fake-mic` isolated runs (ZERO Win32 windows)."""
+
+    def show_frame(
+        self,
+        x: int,
+        y: int,
+        *,
+        trail_offsets: Sequence[Tuple[float, float]] = (),
+        ripple_progress: float = 0.0,
+        alpha: float = 1.0,
+    ) -> Dict[str, Any]:
+        res = super().show_frame(
+            x,
+            y,
+            trail_offsets=trail_offsets,
+            ripple_progress=ripple_progress,
+            alpha=alpha,
+        )
+        res["backend"] = "isolated_null_virtual_cursor"
+        return res
+
+    def hide(self) -> Dict[str, Any]:
+        res = super().hide()
+        res["backend"] = "isolated_null_virtual_cursor"
+        return res
 
 
 # ── Backend Protocol: Mock / NullBlocked / Pure ctypes Win32 Layered Overlay ────
@@ -928,6 +1213,234 @@ class Win32OverlayBackend:
             thr.join(timeout=2.0)
 
 
+class Win32VirtualCursorBackend:
+    """Independent 128x128 pure-ctypes Win32 click-through topmost layered virtual AI cursor window.
+
+    Lazy-initialized ONLY on first real `show_frame()` call.
+    Uses `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`
+    so it NEVER steals focus, NEVER intercepts mouse clicks, and animates smoothly at 60fps.
+    """
+
+    instant_animation: bool = False
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._ready_evt = threading.Event()
+        self._hwnd: int = 0
+        self._wndproc_ref: Optional[Any] = None
+        self._pending_frame: Optional[Tuple[int, int, Tuple[Tuple[float, float], ...], float, float]] = None
+        self._closed: bool = False
+        self._class_name = f"ParasiteVirtualCursorHost_{os.getpid()}_{uuid.uuid4().hex[:6]}"
+
+    def _ensure_window(self) -> bool:
+        if os.name != "nt":
+            return False
+        with self._lock:
+            if self._closed:
+                return False
+            if self._hwnd and _ov_user32.IsWindow(self._hwnd):
+                return True
+            if self._thread is None or not self._thread.is_alive():
+                self._ready_evt.clear()
+                self._thread = threading.Thread(
+                    target=self._ui_thread_main,
+                    name="parasite-virtual-cursor-ui",
+                    daemon=True,
+                )
+                self._thread.start()
+        self._ready_evt.wait(timeout=3.0)
+        with self._lock:
+            return bool(self._hwnd and _ov_user32.IsWindow(self._hwnd))
+
+    def _ui_thread_main(self) -> None:
+        ensure_dpi_awareness()
+        hinst = _ov_kernel32.GetModuleHandleW(None)
+
+        def _wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+            if msg == _WM_MOUSEACTIVATE:
+                return _MA_NOACTIVATE
+            if msg == _WM_NCHITTEST:
+                return _HTTRANSPARENT
+            if msg == _WM_APP_RENDER:
+                self._paint_cursor_ui(hwnd)
+                return 0
+            if msg == _WM_APP_CLEAR:
+                _ov_user32.ShowWindow(hwnd, _SW_HIDE)
+                return 0
+            if msg == _WM_APP_CLOSE:
+                _ov_user32.DestroyWindow(hwnd)
+                return 0
+            if msg == _WM_DESTROY:
+                _ov_user32.PostQuitMessage(0)
+                return 0
+            return int(_ov_user32.DefWindowProcW(hwnd, msg, wparam, lparam))
+
+        self._wndproc_ref = _OV_WNDPROC(_wndproc)
+        wc = _OV_WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(_OV_WNDCLASSEXW)
+        wc.lpfnWndProc = self._wndproc_ref
+        wc.hInstance = hinst
+        wc.lpszClassName = self._class_name
+        _ov_user32.RegisterClassExW(ctypes.byref(wc))
+
+        sz = VIRTUAL_CURSOR_CANVAS_SIZE
+        hwnd = int(
+            _ov_user32.CreateWindowExW(
+                OVERLAY_REQUIRED_EX_STYLE,
+                self._class_name,
+                "parasite-virtual-cursor",
+                WS_POPUP,
+                0,
+                0,
+                sz,
+                sz,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            or 0
+        )
+        with self._lock:
+            self._hwnd = hwnd
+        self._ready_evt.set()
+        if not hwnd:
+            return
+
+        msg = _OV_MSG()
+        while _ov_user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            _ov_user32.TranslateMessage(ctypes.byref(msg))
+            _ov_user32.DispatchMessageW(ctypes.byref(msg))
+        with self._lock:
+            self._hwnd = 0
+
+    def _paint_cursor_ui(self, hwnd: int) -> None:
+        with self._lock:
+            frame = self._pending_frame
+        if frame is None:
+            _ov_user32.ShowWindow(hwnd, _SW_HIDE)
+            return
+        px, py, trail_offsets, ripple_progress, alpha = frame
+        img = render_virtual_cursor_rgba(
+            trail_offsets=trail_offsets,
+            ripple_progress=ripple_progress,
+            alpha=alpha,
+        )
+        if img is None:
+            return
+        w = VIRTUAL_CURSOR_CANVAS_SIZE
+        h = VIRTUAL_CURSOR_CANVAS_SIZE
+        dst_x = int(px) - VIRTUAL_CURSOR_HOTSPOT[0]
+        dst_y = int(py) - VIRTUAL_CURSOR_HOTSPOT[1]
+        bgra = _rgba_image_to_premultiplied_bgra(img)
+
+        hdc_screen = _ov_user32.GetDC(None)
+        hdc_mem = _ov_gdi32.CreateCompatibleDC(hdc_screen)
+        bmi = _OV_BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(_OV_BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = w
+        bmi.bmiHeader.biHeight = -h
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = _BI_RGB
+        bits_ptr = ctypes.c_void_p()
+        hbmp = _ov_gdi32.CreateDIBSection(
+            hdc_mem, ctypes.byref(bmi), _DIB_RGB_COLORS, ctypes.byref(bits_ptr), None, 0
+        )
+        if not hbmp or not bits_ptr.value:
+            _ov_gdi32.DeleteDC(hdc_mem)
+            _ov_user32.ReleaseDC(None, hdc_screen)
+            return
+        try:
+            ctypes.memmove(bits_ptr.value, bgra, len(bgra))
+            old_bmp = _ov_gdi32.SelectObject(hdc_mem, hbmp)
+            try:
+                pt_dst = _OV_POINT(dst_x, dst_y)
+                pt_src = _OV_POINT(0, 0)
+                sz_obj = _OV_SIZE(w, h)
+                blend = _OV_BLENDFUNCTION(_AC_SRC_OVER, 0, 255, _AC_SRC_ALPHA)
+                _ov_user32.ShowWindow(hwnd, _SW_SHOWNOACTIVATE)
+                _ov_user32.SetWindowPos(
+                    hwnd,
+                    _HWND_TOPMOST,
+                    dst_x,
+                    dst_y,
+                    w,
+                    h,
+                    _SWP_NOACTIVATE | _SWP_SHOWWINDOW,
+                )
+                _ov_user32.UpdateLayeredWindow(
+                    hwnd,
+                    hdc_screen,
+                    ctypes.byref(pt_dst),
+                    ctypes.byref(sz_obj),
+                    hdc_mem,
+                    ctypes.byref(pt_src),
+                    0,
+                    ctypes.byref(blend),
+                    _ULW_ALPHA,
+                )
+            finally:
+                _ov_gdi32.SelectObject(hdc_mem, old_bmp)
+        finally:
+            _ov_gdi32.DeleteObject(hbmp)
+            _ov_gdi32.DeleteDC(hdc_mem)
+            _ov_user32.ReleaseDC(None, hdc_screen)
+
+    def show_frame(
+        self,
+        x: int,
+        y: int,
+        *,
+        trail_offsets: Sequence[Tuple[float, float]] = (),
+        ripple_progress: float = 0.0,
+        alpha: float = 1.0,
+    ) -> Dict[str, Any]:
+        if not self._ensure_window():
+            return {
+                "ok": False,
+                "backend": "win32_virtual_cursor",
+                "error_code": "virtual_cursor_unavailable",
+                "error": "无法创建透明虚拟光标层窗口。",
+            }
+        trail_tuple = tuple((float(ox), float(oy)) for ox, oy in trail_offsets)
+        with self._lock:
+            self._pending_frame = (int(x), int(y), trail_tuple, float(ripple_progress), float(alpha))
+            hwnd = self._hwnd
+        if hwnd:
+            _ov_user32.PostMessageW(hwnd, _WM_APP_RENDER, 0, 0)
+        return {
+            "ok": True,
+            "backend": "win32_virtual_cursor",
+            "visible": True,
+            "x": int(x),
+            "y": int(y),
+            "ex_style": OVERLAY_REQUIRED_EX_STYLE,
+            "click_through": True,
+            "no_activate": True,
+        }
+
+    def hide(self) -> Dict[str, Any]:
+        with self._lock:
+            self._pending_frame = None
+            hwnd = self._hwnd
+        if hwnd and _ov_user32.IsWindow(hwnd):
+            _ov_user32.PostMessageW(hwnd, _WM_APP_CLEAR, 0, 0)
+        return {"ok": True, "backend": "win32_virtual_cursor", "visible": False, "hidden": True}
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._pending_frame = None
+            hwnd = self._hwnd
+            thr = self._thread
+        if hwnd and _ov_user32.IsWindow(hwnd):
+            _ov_user32.PostMessageW(hwnd, _WM_APP_CLOSE, 0, 0)
+        if thr is not None and thr.is_alive() and threading.current_thread() is not thr:
+            thr.join(timeout=2.0)
+
+
 # ── ScreenOverlayManager (Coordinate Resolution, Auto-Expiry & Esc Clear) ───────
 
 
@@ -938,6 +1451,7 @@ class ScreenOverlayManager:
         self,
         *,
         backend: Optional[OverlayBackend] = None,
+        cursor_backend: Optional[VirtualCursorBackend] = None,
         get_last_capture_meta: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
         get_screen_rect: Optional[Callable[[], Optional[Tuple[int, int, int, int]]]] = None,
         get_top_business_window: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
@@ -946,6 +1460,14 @@ class ScreenOverlayManager:
         enable_expiry_timer: bool = True,
     ) -> None:
         self._backend: OverlayBackend = backend if backend is not None else Win32OverlayBackend()
+        if cursor_backend is not None:
+            self._cursor_backend: VirtualCursorBackend = cursor_backend
+        elif isinstance(self._backend, Win32OverlayBackend):
+            self._cursor_backend = Win32VirtualCursorBackend()
+        elif isinstance(self._backend, NullBlockedOverlayBackend):
+            self._cursor_backend = NullBlockedVirtualCursorBackend()
+        else:
+            self._cursor_backend = MockVirtualCursorBackend()
         self._get_last_capture_meta = get_last_capture_meta
         self._get_screen_rect = get_screen_rect
         self._get_top_business_window = get_top_business_window
@@ -964,6 +1486,14 @@ class ScreenOverlayManager:
         self._total_drawn: int = 0
         self._total_cleared: int = 0
         self._click_marker_count: int = 0
+        # Virtual AI cursor state (v44)
+        self._cursor_pos: Optional[Tuple[int, int]] = None
+        self._cursor_visible: bool = False
+        self._cursor_anim_epoch: int = 0
+        self._cursor_glide_count: int = 0
+        self._cursor_ripple_count: int = 0
+        self._cursor_hide_count: int = 0
+        self._cursor_aborted_count: int = 0
         self._closed: bool = False
 
     def _emit_event(self, evt: Dict[str, Any]) -> None:
@@ -1099,6 +1629,7 @@ class ScreenOverlayManager:
             self._cancel_timer_locked()
             self._total_cleared += cleared
         b_res = self._backend.clear()
+        self.hide_cursor(reason=f"clear:{reason}")
         self._emit_event(
             {
                 "action": "clear",
@@ -1117,6 +1648,249 @@ class ScreenOverlayManager:
             "cleared_click_markers": cleared_markers,
             "active_count": 0,
             "backend": b_res.get("backend", ""),
+        }
+
+    # ── Independent Virtual AI Cursor Controls (v44) ──────────────────────────
+
+    @staticmethod
+    def _eval_cursor_abort(abort_check: Optional[Callable[[], Any]]) -> Tuple[bool, str]:
+        if abort_check is None:
+            return False, ""
+        try:
+            res = abort_check()
+        except Exception:
+            return False, ""
+        if isinstance(res, tuple) and len(res) >= 2:
+            return bool(res[0]), str(res[1] or "aborted")
+        return bool(res), ("aborted" if res else "")
+
+    def hide_cursor(self, reason: str = "hide") -> Dict[str, Any]:
+        """Immediately hide & fade out the transparent click-through virtual AI cursor."""
+        with self._lock:
+            self._cursor_anim_epoch += 1
+            was_visible = self._cursor_visible
+            self._cursor_visible = False
+            self._cursor_hide_count += 1
+        res = self._cursor_backend.hide()
+        return {
+            "ok": bool(res.get("ok", True)),
+            "hidden": True,
+            "was_visible": was_visible,
+            "visible": False,
+            "reason": str(reason or "hide"),
+            "backend": res.get("backend", ""),
+        }
+
+    def play_cursor_click_ripple(
+        self,
+        x: int,
+        y: int,
+        *,
+        duration_ms: int = DEFAULT_VIRTUAL_CURSOR_RIPPLE_MS,
+        abort_check: Optional[Callable[[], Any]] = None,
+    ) -> Dict[str, Any]:
+        """Play a crisp expanding click ripple ring at `(x, y)` on the virtual AI cursor layer."""
+        px, py = int(x), int(y)
+        with self._lock:
+            if self._closed:
+                return {"ok": False, "aborted": True, "ripple_played": False}
+            self._cursor_anim_epoch += 1
+            my_epoch = self._cursor_anim_epoch
+            self._cursor_pos = (px, py)
+            self._cursor_visible = True
+            self._cursor_ripple_count += 1
+
+        instant = bool(getattr(self._cursor_backend, "instant_animation", False))
+        progress_steps = (0.18, 0.44, 0.72, 1.0)
+        eff_dur_s = max(0.06, min(0.5, float(duration_ms or DEFAULT_VIRTUAL_CURSOR_RIPPLE_MS) / 1000.0))
+        step_sleep_s = eff_dur_s / float(len(progress_steps))
+
+        if instant:
+            for p in progress_steps:
+                aborted, reason = self._eval_cursor_abort(abort_check)
+                if aborted:
+                    self.hide_cursor(reason=f"ripple_aborted:{reason}")
+                    return {"ok": False, "aborted": True, "abort_reason": reason, "ripple_played": False}
+                with self._lock:
+                    if self._closed or self._cursor_anim_epoch != my_epoch:
+                        return {"ok": False, "aborted": True, "ripple_played": False}
+                self._cursor_backend.show_frame(px, py, ripple_progress=p, alpha=1.0)
+            # Leave cursor resting cleanly at target (without ring) until hide_cursor()
+            self._cursor_backend.show_frame(px, py, ripple_progress=0.0, alpha=1.0)
+            return {"ok": True, "x": px, "y": py, "ripple_played": True, "frames": len(progress_steps)}
+
+        def _ripple_worker() -> None:
+            for p in progress_steps:
+                aborted, reason = self._eval_cursor_abort(abort_check)
+                if aborted:
+                    self.hide_cursor(reason=f"ripple_aborted:{reason}")
+                    return
+                with self._lock:
+                    if self._closed or self._cursor_anim_epoch != my_epoch:
+                        return
+                self._cursor_backend.show_frame(px, py, ripple_progress=p, alpha=1.0)
+                time.sleep(step_sleep_s)
+            with self._lock:
+                if self._closed or self._cursor_anim_epoch != my_epoch:
+                    return
+            self._cursor_backend.show_frame(px, py, ripple_progress=0.0, alpha=1.0)
+
+        threading.Thread(
+            target=_ripple_worker,
+            name="parasite-virtual-cursor-ripple",
+            daemon=True,
+        ).start()
+        return {"ok": True, "x": px, "y": py, "ripple_played": True, "async_ripple": True}
+
+    def animate_cursor_to(
+        self,
+        target_x: int,
+        target_y: int,
+        duration_ms: int = DEFAULT_VIRTUAL_CURSOR_GLIDE_MS,
+        click_ripple: bool = True,
+        *,
+        start_pos: Optional[Tuple[int, int]] = None,
+        abort_check: Optional[Callable[[], Any]] = None,
+        fps: int = DEFAULT_VIRTUAL_CURSOR_FPS,
+    ) -> Dict[str, Any]:
+        """Smoothly glide the transparent virtual AI cursor to `(target_x, target_y)` at 60fps.
+
+        Uses cubic ease-in-out + gentle arc trajectory. In mock/isolated mode completes with zero sleep
+        while rendering every interpolated frame and honoring `abort_check` at every step.
+        """
+        tx, ty = int(target_x), int(target_y)
+        with self._lock:
+            if self._closed:
+                return {"ok": False, "aborted": True, "abort_reason": "closed", "frames_rendered": 0}
+            self._cursor_anim_epoch += 1
+            my_epoch = self._cursor_anim_epoch
+            prev_pos = self._cursor_pos
+
+        if start_pos is not None and len(start_pos) == 2:
+            sx, sy = int(start_pos[0]), int(start_pos[1])
+        elif prev_pos is not None:
+            sx, sy = int(prev_pos[0]), int(prev_pos[1])
+        else:
+            vx, vy, vr, vb = self._resolve_virtual_screen_rect()
+            sx = vx + max(1, (vr - vx) // 2)
+            sy = vy + int(round((vb - vy) * 0.62))
+
+        eff_dur_ms = max(40, min(1200, int(duration_ms or DEFAULT_VIRTUAL_CURSOR_GLIDE_MS)))
+        eff_fps = max(15, min(120, int(fps or DEFAULT_VIRTUAL_CURSOR_FPS)))
+        trajectory = compute_virtual_cursor_trajectory(
+            sx,
+            sy,
+            tx,
+            ty,
+            duration_ms=eff_dur_ms,
+            fps=eff_fps,
+        )
+        instant = bool(getattr(self._cursor_backend, "instant_animation", False))
+        frame_interval_s = (eff_dur_ms / 1000.0) / float(max(1, len(trajectory) - 1))
+        t0 = time.monotonic()
+
+        rendered_pts: List[List[int]] = []
+        recent_pts: Deque[Tuple[int, int]] = deque(maxlen=4)
+
+        for idx, (px, py) in enumerate(trajectory):
+            aborted, abort_reason = self._eval_cursor_abort(abort_check)
+            if aborted:
+                with self._lock:
+                    self._cursor_aborted_count += 1
+                self.hide_cursor(reason=f"glide_aborted:{abort_reason}")
+                return {
+                    "ok": False,
+                    "aborted": True,
+                    "abort_reason": abort_reason or "aborted",
+                    "frames_rendered": len(rendered_pts),
+                    "start": [sx, sy],
+                    "target": [tx, ty],
+                    "trajectory": rendered_pts,
+                    "ripple_played": False,
+                    "click_through": True,
+                    "no_activate": True,
+                }
+            with self._lock:
+                if self._closed or self._cursor_anim_epoch != my_epoch:
+                    return {
+                        "ok": False,
+                        "aborted": True,
+                        "abort_reason": "superseded_or_hidden",
+                        "frames_rendered": len(rendered_pts),
+                        "start": [sx, sy],
+                        "target": [tx, ty],
+                        "trajectory": rendered_pts,
+                        "ripple_played": False,
+                        "click_through": True,
+                        "no_activate": True,
+                    }
+                self._cursor_pos = (px, py)
+                self._cursor_visible = True
+
+            trail_offsets = [(float(rx - px), float(ry - py)) for (rx, ry) in recent_pts]
+            b_res = self._cursor_backend.show_frame(
+                px,
+                py,
+                trail_offsets=trail_offsets,
+                ripple_progress=0.0,
+                alpha=1.0,
+            )
+            if not b_res.get("ok"):
+                return {
+                    "ok": False,
+                    "aborted": False,
+                    "error_code": str(b_res.get("error_code") or "virtual_cursor_render_failed"),
+                    "error": str(b_res.get("error") or "虚拟光标渲染失败。"),
+                    "frames_rendered": len(rendered_pts),
+                    "start": [sx, sy],
+                    "target": [tx, ty],
+                    "trajectory": rendered_pts,
+                    "ripple_played": False,
+                }
+            recent_pts.append((px, py))
+            rendered_pts.append([px, py])
+
+            if not instant and idx + 1 < len(trajectory):
+                target_t = t0 + (idx + 1) * frame_interval_s
+                rem = target_t - time.monotonic()
+                if rem > 0.001:
+                    time.sleep(min(0.025, rem))
+
+        with self._lock:
+            self._cursor_pos = (tx, ty)
+            self._cursor_visible = True
+            self._cursor_glide_count += 1
+
+        ripple_played = False
+        if click_ripple:
+            rip_res = self.play_cursor_click_ripple(tx, ty, abort_check=abort_check)
+            if rip_res.get("aborted"):
+                return {
+                    "ok": False,
+                    "aborted": True,
+                    "abort_reason": str(rip_res.get("abort_reason") or "aborted"),
+                    "frames_rendered": len(rendered_pts),
+                    "start": [sx, sy],
+                    "target": [tx, ty],
+                    "trajectory": rendered_pts,
+                    "ripple_played": False,
+                    "click_through": True,
+                    "no_activate": True,
+                }
+            ripple_played = bool(rip_res.get("ripple_played"))
+
+        return {
+            "ok": True,
+            "aborted": False,
+            "start": [sx, sy],
+            "target": [tx, ty],
+            "frames_rendered": len(rendered_pts),
+            "duration_ms": eff_dur_ms,
+            "trajectory": rendered_pts,
+            "ripple_played": ripple_played,
+            "click_through": True,
+            "no_activate": True,
+            "ex_style": OVERLAY_REQUIRED_EX_STYLE,
         }
 
     def flash_click_marker(
@@ -1396,14 +2170,32 @@ class ScreenOverlayManager:
                 "total_drawn": self._total_drawn,
                 "total_cleared": self._total_cleared,
                 "last_event": dict(self._last_event) if self._last_event else None,
+                "virtual_cursor": {
+                    "ready": True,
+                    "visible": bool(self._cursor_visible),
+                    "position": list(self._cursor_pos) if self._cursor_pos is not None else None,
+                    "ex_style": OVERLAY_REQUIRED_EX_STYLE,
+                    "click_through": True,
+                    "no_activate": True,
+                    "glide_count": self._cursor_glide_count,
+                    "ripple_count": self._cursor_ripple_count,
+                    "hide_count": self._cursor_hide_count,
+                    "aborted_count": self._cursor_aborted_count,
+                },
             }
 
     def shutdown(self) -> None:
         with self._lock:
             self._closed = True
+            self._cursor_anim_epoch += 1
+            self._cursor_visible = False
             self._annotations.clear()
             self._click_markers.clear()
             self._cancel_timer_locked()
+        try:
+            self._cursor_backend.close()
+        except Exception:
+            pass
         try:
             self._backend.close()
         except Exception:

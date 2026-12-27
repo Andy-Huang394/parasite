@@ -55,7 +55,7 @@ from desktop_actions import (
 from screen_frames import ScreenVisionManager, normalize_scope
 
 
-GUI_AGENT_VERSION = 43
+GUI_AGENT_VERSION = 44
 OPERATE_DESKTOP_TOOL_NAME = "operate_desktop"
 
 GUI_PROVIDER_GEMINI = "gemini_native"
@@ -154,31 +154,36 @@ GUI_AGENT_VISION_SYSTEM_PROMPT = (
     '- {"action": "window_action", "window_action": "minimize|maximize|restore|snap_left|snap_right|center|show_desktop|shrink|enlarge|resize", "query": "", "scale": 0.8, "width_pct": 60, "height_pct": 70}\n'
     '- {"action": "close_window", "query": "窗口关键词"}\n'
     '- {"action": "web_search", "query": "搜索词", "engine": "google|bing|baidu|github|bilibili|youtube|zhihu|douyin"}\n'
+    '- {"action": "open_url", "url": "https://example.com"}\n'
     '- {"action": "annotate", "annotate_action": "draw_box|draw_arrow|label|clear", "x1": 100, "y1": 100, "x2": 300, "y2": 200, "text": "标注说明", "color": "cyan", "scope": "window"}\n'
     '- {"action": "wait", "ms": 600}\n\n'
     "【通用桌面交互常识与严守准则（绝不假设任何固定 App 坐标）】\n"
     "1. 坐标精准读数与单坐标系绑定：严格对照当前这张截图四边的 0-1000 红色坐标网格标尺"
     "（100 间隔红线、50 间隔四边刻度、上/左 100..900 数字胶囊）读出目标中心精确到十位数的坐标"
     "（例如 x=315, y=42，绝不瞎估整百）；执行层会自动把你输出的坐标严格绑定到本轮截帧的精确物理边界，无需手动换算 scope。\n"
-    "2. 列表优先双击：在桌面软件列表（如音乐软件歌曲列表、文件资源管理器列表、播放列表）触发播放或打开条目时，"
+    "2. 前台浏览器实时信息查询优先起手（web_search / open_url）：当用户目标涉及查实时信息（查天气、搜附近好吃的餐厅/点评、看开源大模型排行榜、查新闻/股价/汇率/攻略、打开指定网站）"
+    "且当前截图不在对应网页时，首轮应直接优先安排 `web_search`（用默认浏览器直接打开搜索页）或 `open_url` + `wait`（如 1200-1800ms 等页面加载稳定），"
+    "无需浪费轮次去桌面找浏览器图标；下一轮再观察新截图，用 `click` 点开最有价值的结果页并适当 `scroll` 把核心信息清晰展示在用户眼前；"
+    "确认结果页已打开并看到真实数据后返回 `status=\"done\"`，并在 `message` 中把页面上亲眼看到的真实核心结论简短准确地汇报给用户（严禁编造页面未出现的信息）。\n"
+    "3. 列表优先双击：在桌面软件列表（如音乐软件歌曲列表、文件资源管理器列表、播放列表）触发播放或打开条目时，"
     "优先使用 `double_click` 双击目标行，而不是反复单击。\n"
-    "3. 搜索框一步连招：在搜索框或输入框内搜内容时，优先合并为一步连招："
+    "4. 搜索框一步连招：在搜索框或输入框内搜内容时，优先合并为一步连招："
     "[{\"action\":\"click\",...}, {\"action\":\"type_text\",\"text\":\"...\",\"clear_first\":true,\"press_enter\":true}]，"
     "减少无谓轮次。\n"
-    "4. 必须视觉验收、绝不谎称完成：每次执行完 `steps` 后，必须在下一轮观察新截图验证目标是否真正达成"
-    "（例如底部播放栏歌曲名/进度条是否变化、目标窗口或页面是否已打开、标注是否已绘制），"
+    "5. 必须视觉验收、绝不谎称完成：每次执行完 `steps` 后，必须在下一轮观察新截图验证目标是否真正达成"
+    "（例如底部播放栏歌曲名/进度条是否变化、目标窗口或结果网页是否已打开、标注是否已绘制），"
     "确认真的生效后才返回 `status=\"done\"`，绝不口头谎称完成；"
     "若发现上一步没有生效或返回 `stale_target`，必须在 `thought` 中分析原因并立刻换招"
     "（例如改用 `double_click`、点显式播放按钮、滚动列表、改用快捷键等）。\n"
-    "5. 应用未在前台时先切/开：如果提供了 `app_hint` 或目标指向某应用而当前截图不是该应用，"
+    "6. 应用未在前台时先切/开：如果提供了 `app_hint` 或目标指向某应用而当前截图不是该应用（且非 `web_search`/`open_url` 直接打开网页场景），"
     "首轮先在 `steps` 中安排 `focus_window` 或 `open_app` + `wait`。\n"
-    "6. 不可逆高风险必确认：凡涉及付款/支付/转账/下单/购买/提交订单/删除/彻底删除/卸载/"
+    "7. 不可逆高风险必确认：凡涉及付款/支付/转账/下单/购买/提交订单/删除/彻底删除/卸载/"
     "清空回收站/清空数据/清空记录/格式化/对外发送/群发/关闭窗口等不可逆高风险操作，"
     "若用户尚未确认，必须返回 `status=\"need_confirm\"` 并在 `confirm_summary` 写明待确认内容，"
     "同时可在 `steps` 中给出用户确认后要执行的步骤（不要擅自执行）。\n"
-    "7. 屏幕画框标注：当用户要求圈出、标出、指向屏幕上某按钮或报错时，对照 0-1000 标尺使用 `annotate` 步骤，"
+    "8. 屏幕画框标注：当用户要求圈出、标出、指向屏幕上某按钮或报错时，对照 0-1000 标尺使用 `annotate` 步骤，"
     "执行完观察确认后返回 `status=\"done\"`。\n"
-    "8. 窗口缩放与多窗口消歧：调用 `window_action` 执行 `shrink`/`enlarge`/`resize` 后若返回 `resized=false`（`not_resizable_or_min_size_reached`），"
+    "9. 窗口缩放与多窗口消歧：调用 `window_action` 执行 `shrink`/`enlarge`/`resize` 后若返回 `resized=false`（`not_resizable_or_min_size_reached`），"
     "必须直接返回 `status=\"done\"` 并在 `message` 中如实告知用户该窗口为固定大小或已触及最小尺寸限制，不要反复重试。"
 )
 
@@ -188,15 +193,19 @@ def build_operate_desktop_tool_declaration() -> Dict[str, Any]:
     return {
         "name": OPERATE_DESKTOP_TOOL_NAME,
         "description": (
-            "【通用桌面视觉操控与屏幕标注引擎（嘴脑分离）】将一切本机桌面 GUI 操作统一交给独立视觉引擎（gui_agent）闭环执行："
-            "包括打开/切换/关闭/最小化/最大化/还原/左半屏/右半屏/居中/显示桌面/缩小一点/放大一点/调整大小、切歌/暂停/调音量、"
-            "搜歌播放、网页搜索、点击按钮、输入文字、滚屏拖拽以及透明点击穿透屏幕画框/箭头标注。"
-            "视觉引擎会自动看图、对照 0-1000 坐标标尺执行连招并再次看图验收真正生效后返回结果。"
+            "【Act-First 前台浏览器查询与通用桌面视觉操控引擎（嘴脑分离 · NON_BLOCKING 边说边做）】"
+            "凡涉及实时信息查询与页面浏览（查天气、搜附近好吃的餐厅/点评、看开源大模型排行榜、查新闻/股价/攻略、打开网页）、"
+            "以及一切本机桌面 GUI 操作（打开/切换/关闭/最小化/最大化/还原/左半屏/右半屏/居中/显示桌面/缩小一点/放大一点/调整大小、"
+            "切歌/暂停/调音量、搜歌播放、点击按钮、输入文字、滚屏拖拽、透明点击穿透屏幕画框/箭头标注），"
+            "一律立刻调用本工具交给前台独立视觉引擎（gui_agent）闭环执行（严禁凭记忆瞎答、严禁口头教用户自己去搜、严禁误派给后台 dispatch_to_orca）。"
+            "本工具为 NON_BLOCKING 非阻塞异步执行：发起调用后你无需干等，可立即用简短口语回应一句（如「好，我马上在屏幕上帮你查」）并继续聆听；"
+            "视觉引擎完成、需确认或消歧后会通过 WHEN_IDLE 回传真实结果与页面上看到的结论，由你自然口头汇报。"
             "若返回 `requires_confirmation=true` 和 `confirmation_token`，严禁擅自重试或声称完成，"
             "必须先用简短口语向用户确认，等用户明确同意后再携带 `confirmed=true` 与该 `confirmation_token` 重新调用。"
             "若返回 `status='disambiguation_required'`（`multiple_windows_matched`）与 `candidates`、`selection_token`，"
             "严禁盲切，应简短口语播报前 3-4 个编号与精简标题询问切到第几个，得到用户回复后携带 `selection_token` 与 `window_index`（或 `hwnd`）再次调用。"
         ),
+        "behavior": "NON_BLOCKING",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -688,6 +697,17 @@ _DESKTOP_WIDE_GOAL_RE = re.compile(
     re.I,
 )
 
+_WEB_LOOKUP_GOAL_RE = re.compile(
+    r"(?:https?://|天气|气温|下雨|餐厅|美食|好吃的|点评|外卖|排行榜|榜单|排名|大模型排行|开源模型|"
+    r"新闻|热搜|股价|汇率|攻略|百科|搜索|搜一下|查一下|查一查|查查|网页|网站|浏览器|"
+    r"\b(?:weather|restaurant|leaderboard|benchmark|news|stock|price|search|google|bing|baidu|github|bilibili|youtube|zhihu)\b)",
+    re.I,
+)
+
+
+def _is_web_lookup_goal(goal: str) -> bool:
+    return bool(_WEB_LOOKUP_GOAL_RE.search(str(goal or "")))
+
 
 # ── Conservative Zero-Vision Fast-Path Patterns (single-intent unambiguous commands only) ──
 
@@ -823,6 +843,7 @@ def _match_fast_path(goal: str, app_hint: str = "") -> Optional[Tuple[str, Dict[
             "麦克风", "麦", "连续对话", "免提", "看屏", "盯屏", "持续盯屏", "声音", "静音",
             "防打扰", "免打扰", "设置抽屉", "控制台", "指挥台", "菜单", "右键菜单", "下拉框",
             "网页", "链接", "这个按钮", "那个按钮",
+            "天气", "排行榜", "榜单", "餐厅", "美食", "点评", "新闻", "股价", "攻略",
         )
         if cleaned_q and not any(ex in raw_q or ex == cleaned_q for ex in _NON_APP_OPEN_EXCLUDE):
             return ("open_app", {"app_name": cleaned_q})
@@ -1211,6 +1232,13 @@ class GuiAgentManager:
                 tok.cancel(reason)
             except Exception:
                 pass
+        if self.screen_overlay is not None:
+            hide_fn = getattr(self.screen_overlay, "hide_cursor", None)
+            if callable(hide_fn):
+                try:
+                    hide_fn(reason=f"gui_emergency_stop:{reason}")
+                except Exception:
+                    pass
         return {
             "ok": True,
             "cleared_gui_confirmations": cleared,
@@ -2060,6 +2088,12 @@ class GuiAgentManager:
                 lines.append(
                     f"提示：当前前台窗口似乎不是 {app_hint}，如需切换或启动该应用，请在 steps 开头安排 focus_window 或 open_app + wait。"
                 )
+        if round_idx == 1 and _is_web_lookup_goal(goal):
+            lines.append(
+                "实时网页查询起手提示：当前目标涉及实时信息查询或浏览网页。"
+                "若当前画面尚未显示目标网页，首轮请优先直接调用 `web_search`（或 `open_url`）+ `wait` 用默认浏览器打开结果页；"
+                "下一轮看图点开高价值结果页并滚动展示核心内容，最后在 `message` 中把页面上亲眼看到的真实结论简短汇报给用户。"
+            )
         if history:
             lines.append("已执行历史与上一步结果 evidence:")
             for item in history[-5:]:
@@ -3200,6 +3234,13 @@ class GuiAgentManager:
                     self._active_aborts.remove(abort_tok)
                 except ValueError:
                     pass
+            if self.screen_overlay is not None:
+                hide_fn = getattr(self.screen_overlay, "hide_cursor", None)
+                if callable(hide_fn):
+                    try:
+                        hide_fn(reason="gui_agent_goal_finished")
+                    except Exception:
+                        pass
             self._set_active_state(False)
 
     def _exec_steps_user_confirmed(

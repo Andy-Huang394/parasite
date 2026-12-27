@@ -740,8 +740,8 @@ def test_companion_server_v40_status() -> None:
             assert st["gui_agent"]["max_click_steps"] == 12, st["gui_agent"]
             assert st["desktop_control"]["version"] >= 40, st["desktop_control"]
             assert st["desktop_control"]["max_click_steps"] == 5, st["desktop_control"]
-            assert st["screen_vision"]["version"] == 40, st["screen_vision"]
-            assert st["screen_overlay"]["version"] == 40, st["screen_overlay"]
+            assert st["screen_vision"]["version"] >= 40, st["screen_vision"]
+            assert st["screen_overlay"]["version"] >= 40, st["screen_overlay"]
         finally:
             srv_stop.set()
             t.join(timeout=8.0)

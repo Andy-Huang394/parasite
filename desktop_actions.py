@@ -57,7 +57,7 @@ from screen_frames import (
 )
 
 
-DESKTOP_CONTROL_VERSION = 43
+DESKTOP_CONTROL_VERSION = 44
 CONFIRMATION_TOKEN_TTL_S = 30.0
 WINDOW_SELECTION_TOKEN_TTL_S = 30.0
 APP_INDEX_DEFAULT_TTL_S = 600.0
@@ -95,6 +95,7 @@ ACT_SUPPORTED_ACTIONS: Tuple[str, ...] = (
     "window_action",
     "close_window",
     "web_search",
+    "open_url",
     "annotate",
     "wait",
 )
@@ -5731,6 +5732,49 @@ class DesktopActionManager:
 
         return self._run_guarded("desktop_web_search", "low", _exec)
 
+    def desktop_open_url(self, url: str) -> Dict[str, Any]:
+        """Safely open an http:// or https:// URL in the default browser."""
+        raw = str(url or "").strip()
+
+        def _exec(is_aborted: Callable[[], bool]) -> Dict[str, Any]:
+            if not raw or len(raw) > 2048 or any(ord(c) < 32 for c in raw):
+                return {"ok": False, "error_code": "invalid_url", "error": "URL 为空或包含非法控制字符。"}
+            low = raw.lower()
+            if not (low.startswith("http://") or low.startswith("https://")):
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "error_code": "invalid_url_scheme",
+                    "error": "仅允许打开 http:// 或 https:// 网页地址。",
+                }
+            res = self._executor.open_url(raw, is_aborted=is_aborted)
+            if res.get("ok"):
+                self._record_event(
+                    tool="desktop_open_url",
+                    status="executed",
+                    risk_level="low",
+                    summary=f"已在默认浏览器打开网页：{raw[:60]}",
+                    detail={"url": raw[:200]},
+                )
+                return {"ok": True, "url": raw}
+            if res.get("aborted"):
+                self._record_event(
+                    tool="desktop_open_url",
+                    status="emergency_stopped",
+                    risk_level="low",
+                    summary=f"打开网页已急停中止：{raw[:40]}",
+                )
+                return res
+            self._record_event(
+                tool="desktop_open_url",
+                status="error",
+                risk_level="low",
+                summary=f"打开网页失败：{res.get('error', '')}",
+            )
+            return res
+
+        return self._run_guarded("desktop_open_url", "low", _exec)
+
     def _resolve_active_window_for_type_text(self) -> Optional[Dict[str, Any]]:
         """Best-effort inspection of the current foreground business window for smart press_enter classification."""
         fg_fn = getattr(self._executor, "get_foreground_window", None)
@@ -6065,6 +6109,7 @@ class DesktopActionManager:
         confirmation_token: str = "",
         explicit_bbox: Optional[Any] = None,
         explicit_scope: Optional[str] = None,
+        human_takeover_checker: Optional[Callable[[], Tuple[bool, str]]] = None,
     ) -> Dict[str, Any]:
         eff_scope_raw = explicit_scope if str(explicit_scope or "").strip().lower() in CLICK_SCOPES else scope
         clean_scope = str(eff_scope_raw or "window").strip().lower()
@@ -6446,6 +6491,86 @@ class DesktopActionManager:
                 if gate is not None:
                     return gate
 
+            # 6b. Skydive-style virtual AI cursor smooth glide to (px, py) BEFORE Pointer Lease click (v44)
+            #     If human input or emergency_stop fires mid-glide, immediately abort & hide cursor without clicking!
+            vc_glide_info: Optional[Dict[str, Any]] = None
+            if self._overlay_manager is not None:
+                anim_fn = getattr(self._overlay_manager, "animate_cursor_to", None)
+                if callable(anim_fn):
+                    glide_base_tick: Optional[int] = None
+                    glide_base_cursor: Optional[Tuple[int, int]] = None
+                    if isinstance(self._executor, Win32DesktopExecutor):
+                        glide_base_tick = self._executor.get_last_input_tick()
+                        glide_base_cursor = self._executor.get_cursor_pos()
+
+                    def _glide_abort_check() -> Tuple[bool, str]:
+                        if is_aborted():
+                            return True, "emergency_stop"
+                        if human_takeover_checker is not None:
+                            try:
+                                hit, rsn = human_takeover_checker()
+                                if hit:
+                                    return True, str(rsn or "human_takeover")
+                            except Exception:
+                                pass
+                        return self._check_human_takeover(
+                            is_aborted,
+                            baseline_input_tick=glide_base_tick,
+                            baseline_cursor=glide_base_cursor,
+                        )
+
+                    try:
+                        vc_glide_info = anim_fn(
+                            px,
+                            py,
+                            duration_ms=240,
+                            click_ripple=False,
+                            abort_check=_glide_abort_check,
+                        )
+                    except Exception:
+                        vc_glide_info = None
+
+                    if isinstance(vc_glide_info, dict) and vc_glide_info.get("aborted"):
+                        ab_reason = str(vc_glide_info.get("abort_reason") or "aborted")
+                        hide_fn = getattr(self._overlay_manager, "hide_cursor", None)
+                        if callable(hide_fn):
+                            try:
+                                hide_fn(reason=f"click_glide_aborted:{ab_reason}")
+                            except Exception:
+                                pass
+                        if ab_reason == "emergency_stop" or is_aborted():
+                            self._record_event(
+                                tool="desktop_click",
+                                status="emergency_stopped",
+                                risk_level=risk_level,
+                                summary=f"虚拟光标滑行期间触发急停，已中止点击：({px}, {py})",
+                                detail={"error_code": "emergency_stopped", "x": px, "y": py, "abort_reason": ab_reason},
+                            )
+                            return {
+                                "ok": False,
+                                "aborted": True,
+                                "emergency_stopped": True,
+                                "error_code": "emergency_stopped",
+                                "error": "虚拟光标滑行期间触发急停，已立即中止点击并隐藏虚拟光标。",
+                                "virtual_cursor": vc_glide_info,
+                            }
+                        self._record_event(
+                            tool="desktop_click",
+                            status="emergency_stopped",
+                            risk_level="high",
+                            summary=f"虚拟光标滑行期间检测到人类接管（{ab_reason}），已中止点击",
+                            detail={"paused_by_user": True, "takeover_reason": ab_reason, "x": px, "y": py},
+                        )
+                        return {
+                            "ok": False,
+                            "paused_by_user": True,
+                            "aborted": True,
+                            "takeover_reason": ab_reason,
+                            "error_code": "paused_by_user",
+                            "error": f"虚拟光标滑行期间检测到人类接管（{ab_reason}），已立即中止点击并隐藏虚拟光标。",
+                            "virtual_cursor": vc_glide_info,
+                        }
+
             # 7. Execute click via injected executor with Pointer Lease cursor restore & optional parasite auto-dodge
             get_cur_fn = getattr(self._executor, "get_cursor_pos", None)
             set_cur_fn = getattr(self._executor, "set_cursor_pos", None)
@@ -6550,7 +6675,14 @@ class DesktopActionManager:
                     self._turn_click_count += 1
                     new_count = self._turn_click_count
                 click_marker_info: Optional[Dict[str, Any]] = None
+                vc_ripple_info: Optional[Dict[str, Any]] = None
                 if self._overlay_manager is not None:
+                    ripple_fn = getattr(self._overlay_manager, "play_cursor_click_ripple", None)
+                    if callable(ripple_fn):
+                        try:
+                            vc_ripple_info = ripple_fn(px, py)
+                        except Exception:
+                            vc_ripple_info = None
                     flash_fn = getattr(self._overlay_manager, "flash_click_marker", None)
                     if callable(flash_fn):
                         try:
@@ -6563,6 +6695,15 @@ class DesktopActionManager:
                             )
                         except Exception:
                             click_marker_info = None
+                vc_summary: Optional[Dict[str, Any]] = None
+                if isinstance(vc_glide_info, dict) or isinstance(vc_ripple_info, dict):
+                    vc_summary = {
+                        "glided": bool(isinstance(vc_glide_info, dict) and vc_glide_info.get("ok")),
+                        "frames_rendered": int((vc_glide_info or {}).get("frames_rendered") or 0),
+                        "start": (vc_glide_info or {}).get("start"),
+                        "target": [px, py],
+                        "ripple_played": bool(isinstance(vc_ripple_info, dict) and vc_ripple_info.get("ripple_played")),
+                    }
                 btn_label = {"left": "左键点击", "double": "双击", "right": "右键点击"}.get(clean_button, clean_button)
                 detail_str = f"（{clean_reason}）" if clean_reason else ""
                 self._record_event(
@@ -6584,6 +6725,7 @@ class DesktopActionManager:
                         "turn_click_count": new_count,
                         "max_click_steps": max_steps,
                         "click_marker_flashed": bool(isinstance(click_marker_info, dict) and click_marker_info.get("ok")),
+                        "virtual_cursor_glided": bool(vc_summary and vc_summary.get("glided")),
                         "parasite_dodged": bool(dodged_parasite),
                         **({"dodged_hwnd": dodged_hwnd} if dodged_parasite else {}),
                     },
@@ -6604,6 +6746,7 @@ class DesktopActionManager:
                     "turn_click_count": new_count,
                     "max_click_steps": max_steps,
                     "click_marker": click_marker_info,
+                    **({"virtual_cursor": vc_summary} if vc_summary is not None else {}),
                     "parasite_dodged": bool(dodged_parasite),
                     **({"dodged_hwnd": dodged_hwnd} if dodged_parasite else {}),
                 }
@@ -7138,6 +7281,13 @@ class DesktopActionManager:
                         baseline_cursor=baseline_cursor,
                     )
                     if taken:
+                        if self._overlay_manager is not None:
+                            hide_fn = getattr(self._overlay_manager, "hide_cursor", None)
+                            if callable(hide_fn):
+                                try:
+                                    hide_fn(reason=f"desktop_act_paused:{reason}")
+                                except Exception:
+                                    pass
                         self._record_event(
                             tool="desktop_act",
                             status="emergency_stopped",
@@ -7211,6 +7361,11 @@ class DesktopActionManager:
                             confirmation_token=str(raw_step.get("confirmation_token") or ""),
                             explicit_bbox=step_explicit_bbox,
                             explicit_scope=step_explicit_scope,
+                            human_takeover_checker=lambda: self._check_human_takeover(
+                                is_aborted,
+                                baseline_input_tick=baseline_tick,
+                                baseline_cursor=baseline_cursor,
+                            ),
                         )
                         had_visual_action = True
                     elif act == "drag":
@@ -7285,6 +7440,9 @@ class DesktopActionManager:
                             str(raw_step.get("engine") or "google"),
                         )
                         had_visual_action = True
+                    elif act == "open_url":
+                        step_res = self.desktop_open_url(str(raw_step.get("url") or ""))
+                        had_visual_action = True
                     elif act == "annotate":
                         if self._overlay_manager is None:
                             step_res = {"ok": False, "error_code": "overlay_unavailable", "error": "屏幕标注覆盖层未初始化。"}
@@ -7326,6 +7484,13 @@ class DesktopActionManager:
                                 break
                             time.sleep(min(0.02, max(0.002, end_t - time.monotonic())))
                         if wait_aborted_reason:
+                            if self._overlay_manager is not None:
+                                hide_fn = getattr(self._overlay_manager, "hide_cursor", None)
+                                if callable(hide_fn):
+                                    try:
+                                        hide_fn(reason=f"desktop_act_wait_paused:{wait_aborted_reason}")
+                                    except Exception:
+                                        pass
                             return {
                                 "ok": False,
                                 "paused_by_user": True,
@@ -7351,9 +7516,19 @@ class DesktopActionManager:
                     evidence.append(step_record)
 
                     if not step_res.get("ok"):
+                        if step_res.get("paused_by_user") or step_res.get("aborted") or step_res.get("emergency_stopped"):
+                            if self._overlay_manager is not None:
+                                hide_fn = getattr(self._overlay_manager, "hide_cursor", None)
+                                if callable(hide_fn):
+                                    try:
+                                        hide_fn(reason="desktop_act_step_aborted")
+                                    except Exception:
+                                        pass
                         out: Dict[str, Any] = {
                             "ok": False,
                             "paused_by_user": bool(step_res.get("paused_by_user", False)),
+                            "aborted": bool(step_res.get("aborted", False)),
+                            "emergency_stopped": bool(step_res.get("emergency_stopped", False)),
                             "stale_target": bool(step_res.get("stale_target", False)),
                             "blocked": bool(step_res.get("blocked", False)),
                             "requires_confirmation": bool(step_res.get("requires_confirmation", False)),
@@ -7365,6 +7540,8 @@ class DesktopActionManager:
                             "total_steps": len(steps),
                             "evidence": evidence,
                         }
+                        if step_res.get("takeover_reason"):
+                            out["takeover_reason"] = step_res["takeover_reason"]
                         if step_res.get("confirmation_token"):
                             out["confirmation_token"] = step_res["confirmation_token"]
                             out["expires_in_s"] = step_res.get("expires_in_s", int(self._confirmation_ttl_s))
@@ -7387,6 +7564,13 @@ class DesktopActionManager:
                             baseline_cursor=baseline_cursor,
                         )
                         if taken_post:
+                            if self._overlay_manager is not None:
+                                hide_fn = getattr(self._overlay_manager, "hide_cursor", None)
+                                if callable(hide_fn):
+                                    try:
+                                        hide_fn(reason=f"desktop_act_post_paused:{reason_post}")
+                                    except Exception:
+                                        pass
                             self._record_event(
                                 tool="desktop_act",
                                 status="emergency_stopped",
