@@ -21,6 +21,7 @@ Designed for parasite v39 (backend_version=39):
 
 from __future__ import annotations
 
+import atexit
 import base64
 from collections import deque
 from dataclasses import dataclass
@@ -52,6 +53,7 @@ from desktop_actions import (
     DESKTOP_CONTROL_VERSION,
     DesktopActionManager,
     clean_app_or_window_query,
+    detect_high_risk_click,
     is_known_browser_window,
     local_desktop_control_config_path,
 )
@@ -1202,20 +1204,12 @@ def _uia_hwnd_matches(located: Dict[str, Any], frame_hwnd: int) -> bool:
     return bool(ctypes.windll.user32.IsChild(ctypes.c_void_p(root), ctypes.c_void_p(child)))
 
 
-def _default_uia_locator(target: Dict[str, str], *, hwnd: int = 0) -> Dict[str, Any]:
-    """Resolve one Windows UIA element without invoking it. Failure is intentionally non-fatal.
-
-    PowerShell hosts the OS-provided UIAutomationClient so no third-party package or COM wrapper
-    is required. Input is JSON through stdin, never interpolated into the script.
-    """
-    if os.name != "nt":
-        return {"ok": False, "error_code": "uia_unsupported_os"}
-    script = r'''
+_UIA_TIMEOUT = 1.2
+_UIA_SCRIPT = r'''
 $ErrorActionPreference = 'Stop'
-try {
-  Add-Type -AssemblyName UIAutomationClient
-  Add-Type -AssemblyName UIAutomationTypes
-  $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+function Find-Target($request) {
   $root = if ([int64]$request.hwnd -gt 0) {
     # Enter UIA via a CLR frame: the PowerShell dynamic call site can break .NET Framework's
     # default proxy initialization, making native buttons appear as generic panes.
@@ -1243,8 +1237,7 @@ try {
   $condition = if ($conditions.Count -eq 1) { $conditions[0] } else { [System.Windows.Automation.AndCondition]::new($conditions.ToArray()) }
   $matches = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
   if ($matches.Count -ne 1) {
-    @{ok=$false; error_code='uia_not_unique'; match_count=[int]$matches.Count} | ConvertTo-Json -Compress
-    exit 0
+    return @{ok=$false; error_code='uia_not_unique'; match_count=[int]$matches.Count}
   }
   $element = $matches[0]
   $rect = $element.Current.BoundingRectangle
@@ -1252,44 +1245,151 @@ try {
   @{ok=$true; rect=@([int][Math]::Round($rect.Left), [int][Math]::Round($rect.Top), [int][Math]::Round($rect.Right), [int][Math]::Round($rect.Bottom))
     hwnd=[int64]$element.Current.NativeWindowHandle
     root_hwnd=[int64]$root.Current.NativeWindowHandle
-  } | ConvertTo-Json -Compress
-} catch {
-  @{ok=$false; error_code='uia_lookup_failed'} | ConvertTo-Json -Compress
+  }
+}
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  $request = $line | ConvertFrom-Json
+  try {
+    $result = Find-Target $request
+  } catch {
+    $result = @{ok=$false; error_code='uia_lookup_failed'}
+    $Error.Clear()
+  }
+  $result.request_id = $request.request_id
+  [Console]::Out.WriteLine(($result | ConvertTo-Json -Compress))
+  [Console]::Out.Flush()
+  $line = $request = $result = $null
 }
 '''
-    startupinfo = None
-    creationflags = 0
-    if hasattr(subprocess, "STARTUPINFO"):
-        startupinfo = subprocess.STARTUPINFO()
-        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    try:
-        proc = subprocess.Popen(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            startupinfo=startupinfo,
-            creationflags=creationflags,
+
+
+class _UiaWorker:
+    """Reuse only the hidden UIAutomationClient host, never an element or rectangle."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+        self._unused: Optional[threading.Event] = None
+
+    @staticmethod
+    def _start() -> subprocess.Popen:
+        return subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _UIA_SCRIPT],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        stdout, _ = proc.communicate(
-            # Escape non-ASCII selectors: Windows PowerShell may decode stdin using a legacy code page.
-            json.dumps({"target": target, "hwnd": int(hwnd or 0)}, ensure_ascii=True), timeout=1.2
-        )
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.communicate()
-        return {"ok": False, "error_code": "uia_timeout"}
-    except (OSError, ValueError):
-        return {"ok": False, "error_code": "uia_unavailable"}
-    try:
-        result = json.loads((stdout or "").strip())
-    except ValueError:
-        return {"ok": False, "error_code": "uia_invalid_response"}
-    return result if isinstance(result, dict) else {"ok": False, "error_code": "uia_invalid_response"}
+
+    def prepare(self) -> Optional[threading.Event]:
+        """Overlap only process startup; no selector, UIA query or action until query()."""
+        if self._proc is not None or not self._lock.acquire(blocking=False):
+            return None
+        if self._proc is not None:
+            self._lock.release()
+            return None
+        owner = self._unused = threading.Event()
+
+        def launch() -> None:
+            try:
+                self._proc = self._start()
+            except (OSError, ValueError, RuntimeError):
+                self._unused = None  # Best effort; query retains its timeout and fallback.
+            finally:
+                self._lock.release()
+                if owner.is_set():
+                    self.close_if_unused(owner)  # Cancelled while Popen was still in flight.
+
+        # Reserve the normal query lock before spawning, so even an immediate reply
+        # cannot race a second host into existence. Popen must not delay the request.
+        try:
+            threading.Thread(target=launch, daemon=True, name="gui-uia-start").start()
+        except RuntimeError:
+            self._unused = None
+            self._lock.release()
+            return None
+        return owner
+
+    def close_if_unused(self, owner: threading.Event) -> None:
+        # Never stall cancellation on Popen or another manager's active query.
+        owner.set()
+        if self._unused is owner and self._lock.acquire(blocking=False):
+            try:
+                if self._unused is owner:
+                    self._discard()
+            finally:
+                self._lock.release()
+
+    def _discard(self) -> None:
+        self._unused = None
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            proc.stdout.close()
+            proc.stdin.close()
+
+    def close(self) -> None:
+        with self._lock:
+            self._discard()
+
+    def query(self, target: Dict[str, str], hwnd: int) -> Dict[str, Any]:
+        # One outstanding request. Lock contention and startup share the same deadline.
+        deadline = time.monotonic() + _UIA_TIMEOUT
+        if not self._lock.acquire(timeout=_UIA_TIMEOUT):
+            return {"ok": False, "error_code": "uia_timeout"}
+        try:
+            if self._proc is not None and self._proc.poll() is not None:
+                self._discard()
+            if self._proc is None:
+                self._proc = self._start()
+            self._unused = None
+            proc = self._proc
+            request_id = uuid.uuid4().hex
+            # ASCII survives Windows PowerShell's legacy code page; selectors never enter argv.
+            payload = json.dumps({"request_id": request_id, "target": target, "hwnd": hwnd}, ensure_ascii=True)
+            line = ""
+
+            def exchange() -> None:
+                nonlocal line
+                try:
+                    proc.stdin.write(payload + "\n")
+                    proc.stdin.flush()
+                    line = proc.stdout.readline(4096)
+                except (OSError, ValueError):
+                    pass  # Broken pipe or a timed-out worker; never log selector data.
+
+            io = threading.Thread(target=exchange, daemon=True)
+            io.start()
+            io.join(max(0, deadline - time.monotonic()))
+            if io.is_alive() or time.monotonic() >= deadline:
+                self._discard()  # Kill before closing pipes to unblock pending I/O.
+                io.join(timeout=0.1)
+                return {"ok": False, "error_code": "uia_timeout"}
+            try:
+                result = json.loads(line) if line.endswith("\n") else None
+            except ValueError:
+                result = None
+            if (isinstance(result, dict) and isinstance(result.get("ok"), bool)
+                    and result.pop("request_id", None) == request_id):
+                return result
+            self._discard()
+            return {"ok": False, "error_code": "uia_invalid_response"}
+        except (OSError, ValueError, RuntimeError):
+            self._discard()
+            return {"ok": False, "error_code": "uia_unavailable"}
+        finally:
+            self._lock.release()
+
+
+_uia_worker = _UiaWorker()
+atexit.register(_uia_worker.close)
+
+
+def _default_uia_locator(target: Dict[str, str], *, hwnd: int = 0) -> Dict[str, Any]:
+    """Resolve one Windows UIA element without invoking it. Failure is intentionally non-fatal."""
+    if os.name != "nt":
+        return {"ok": False, "error_code": "uia_unsupported_os"}
+    return _uia_worker.query(target, int(hwnd or 0))
 
 
 def _is_retryable_vision_error(exc: Exception) -> Tuple[bool, str]:
@@ -1315,6 +1415,31 @@ def _is_thinking_config_unsupported_error(exc: Exception) -> bool:
     return any(tok in hay for tok in ("thinkingconfig", "thinkinglevel", "thinking_config", "thinking_level", "thinking is not supported"))
 
 
+def _validate_gui_effort(value: str, provider: str) -> str:
+    # "auto" is local to GUI requests; an explicit empty string still means omit.
+    if value.strip().lower() == "auto":
+        return "auto"
+    if provider == GUI_PROVIDER_OPENAI:
+        return validate_reasoning_effort(value)
+    return validate_thinking_level(value)
+
+
+def _gui_effort(provider: str, model: str, setting: str, *, planning: bool = False) -> str:
+    """Resolve per attempt, never changing stored settings or probing unknown models."""
+    model = _strip_model_prefix(model)
+    if provider == GUI_PROVIDER_OPENAI and model in ("gpt-4o", "deepseek-vl"):
+        return ""  # Even the legacy "none" is an unsupported parameter on these presets.
+    if setting != "auto":
+        return setting
+    if provider == GUI_PROVIDER_OPENAI:
+        if model not in (DEFAULT_OPENAI_GUI_MODEL, "gpt-5.4"):
+            return ""
+        return "low" if planning else DEFAULT_OPENAI_GUI_EFFORT
+    if model not in RECOMMENDED_GUI_MODEL_IDS:
+        return ""
+    return DEFAULT_GUI_THINKING_LEVEL if planning else "minimal"
+
+
 @dataclass
 class GuiAgentConfig:
     provider: str = GUI_PROVIDER_GEMINI
@@ -1322,12 +1447,12 @@ class GuiAgentConfig:
     fallback_model: str = DEFAULT_GUI_FALLBACK_MODEL
     max_rounds: int = DEFAULT_GUI_MAX_ROUNDS
     timeout_s: float = DEFAULT_GUI_TIMEOUT_S
-    thinking_level: str = DEFAULT_GUI_THINKING_LEVEL
+    thinking_level: str = "auto"
     base_url: str = DEFAULT_GEMINI_BASE_URL
     openai_base_url: str = DEFAULT_OPENAI_GUI_BASE_URL
     openai_model: str = DEFAULT_OPENAI_GUI_MODEL
     openai_api_format: str = DEFAULT_OPENAI_GUI_API_FORMAT
-    reasoning_effort: str = DEFAULT_OPENAI_GUI_EFFORT
+    reasoning_effort: str = "auto"
     service_tier: str = DEFAULT_OPENAI_GUI_SERVICE_TIER
     openai_api_key_env: str = DEFAULT_OPENAI_GUI_KEY_ENV
     capture_max_width: int = DEFAULT_GUI_CAPTURE_MAX_WIDTH
@@ -1391,6 +1516,19 @@ _WEB_LOOKUP_GOAL_RE = re.compile(
 
 def _is_web_lookup_goal(goal: str) -> bool:
     return bool(_WEB_LOOKUP_GOAL_RE.search(str(goal or "")))
+
+
+# Only a hint for the first visual request, never an authorization or action router.
+_PLAN_GOAL_RE = re.compile(
+    r"先.{1,80}再|然后|接着|随后|[并再](?:且|去|把|点|搜|播|打开|输入|检查|导出|保存|按|切换|选择|复制|粘贴)|"
+    r"跨(?:窗口|应用)|批量|逐个|分别|对比|比较|汇总|筛选|如果|发送|关闭窗口|"
+    r"(?:这个|那个|这里|那里|它|弄一下|处理一下)[。！!？?]*$|\b(?:then|compare|batch|send|that|it)\b",
+    re.I,
+)
+
+
+def _needs_first_round_plan(goal: str) -> bool:
+    return bool(_PLAN_GOAL_RE.search(goal) or detect_high_risk_click(goal)[0])
 
 
 # ── Conservative Zero-Vision Fast-Path & 20ms Instant Command Layer (v45) ──
@@ -1767,6 +1905,7 @@ class GuiAgentManager:
         on_state_change: Optional[Callable[[bool, Dict[str, Any]], None]] = None,
         allow_external: bool = True,
         enable_fast_path: bool = True,
+        enable_uia_overlap: bool = False,
         confirmation_ttl_s: float = DEFAULT_GUI_CONFIRM_TTL_S,
         primary_429_cooldown_s: float = DEFAULT_PRIMARY_429_COOLDOWN_S,
         base_url: Optional[str] = None,
@@ -1782,6 +1921,7 @@ class GuiAgentManager:
         self._api_key_resolver = api_key_resolver
         self._vision_caller = vision_caller
         self._uia_locator = uia_locator or _default_uia_locator
+        self._enable_uia_overlap = enable_uia_overlap and uia_locator is None and vision_caller is None
         self._on_event = on_event
         self._on_state_change = on_state_change
         self._allow_external = bool(allow_external)
@@ -1898,9 +2038,7 @@ class GuiAgentManager:
             self.config.timeout_s = round(float(ga["timeout_s"]), 1)
         if isinstance(ga.get("thinking_level"), str):
             try:
-                self.config.thinking_level = validate_thinking_level(
-                    ga["thinking_level"], default=DEFAULT_GUI_THINKING_LEVEL
-                )
+                self.config.thinking_level = _validate_gui_effort(ga["thinking_level"], GUI_PROVIDER_GEMINI)
             except ValueError:
                 pass
         if isinstance(ga.get("openai_base_url"), str) and ga["openai_base_url"].strip():
@@ -1922,9 +2060,7 @@ class GuiAgentManager:
                 pass
         if isinstance(ga.get("reasoning_effort"), str):
             try:
-                self.config.reasoning_effort = validate_reasoning_effort(
-                    ga["reasoning_effort"], default=DEFAULT_OPENAI_GUI_EFFORT
-                )
+                self.config.reasoning_effort = _validate_gui_effort(ga["reasoning_effort"], GUI_PROVIDER_OPENAI)
             except ValueError:
                 pass
         if isinstance(ga.get("service_tier"), str):
@@ -1977,7 +2113,7 @@ class GuiAgentManager:
             or self.config.openai_base_url != DEFAULT_OPENAI_GUI_BASE_URL
             or self.config.openai_model != DEFAULT_OPENAI_GUI_MODEL
             or self.config.openai_api_format != DEFAULT_OPENAI_GUI_API_FORMAT
-            or self.config.reasoning_effort != DEFAULT_OPENAI_GUI_EFFORT
+            or self.config.reasoning_effort != "auto"
             or self.config.service_tier != DEFAULT_OPENAI_GUI_SERVICE_TIER
             or self.config.openai_api_key_env != DEFAULT_OPENAI_GUI_KEY_ENV
         )
@@ -2052,9 +2188,7 @@ class GuiAgentManager:
                     raise ValueError("timeout_s 必须在 3 到 120 秒之间。")
                 self.config.timeout_s = round(ts, 1)
             if thinking_level is not None:
-                self.config.thinking_level = validate_thinking_level(
-                    thinking_level, default=DEFAULT_GUI_THINKING_LEVEL
-                )
+                self.config.thinking_level = _validate_gui_effort(thinking_level, GUI_PROVIDER_GEMINI)
             if openai_base_url is not None:
                 clean_bu = str(openai_base_url or "").strip()
                 self.config.openai_base_url = (
@@ -2067,9 +2201,7 @@ class GuiAgentManager:
             if openai_api_format is not None:
                 self.config.openai_api_format = _validate_openai_api_format(openai_api_format)
             if reasoning_effort is not None:
-                self.config.reasoning_effort = validate_reasoning_effort(
-                    reasoning_effort, default=DEFAULT_OPENAI_GUI_EFFORT
-                )
+                self.config.reasoning_effort = _validate_gui_effort(reasoning_effort, GUI_PROVIDER_OPENAI)
             if service_tier is not None:
                 self.config.service_tier = _validate_openai_service_tier(service_tier)
             if openai_api_key_env is not None:
@@ -2295,6 +2427,7 @@ class GuiAgentManager:
             raise RuntimeError("未检测到 GEMINI_API_KEY 环境变量或内存临时密钥，无法调用 GUI 视觉引擎。")
 
         clean_model = _strip_model_prefix(model)
+        thinking_level = _gui_effort(GUI_PROVIDER_GEMINI, clean_model, thinking_level)
         endpoint = f"{base}/models/{clean_model}:generateContent"
 
         def _invoke(use_thinking: bool) -> Dict[str, Any]:
@@ -2361,7 +2494,7 @@ class GuiAgentManager:
         with self._lock:
             base_url = self.config.openai_base_url or DEFAULT_OPENAI_GUI_BASE_URL
             api_format = self.config.openai_api_format or DEFAULT_OPENAI_GUI_API_FORMAT
-            effort = self.config.reasoning_effort
+            effort = _gui_effort(GUI_PROVIDER_OPENAI, model, self.config.reasoning_effort)
             tier = self.config.service_tier
         base = validate_http_base_url(base_url, field_name="gui_agent.openai_base_url")
         host = urlsplit(base).hostname
@@ -2575,7 +2708,7 @@ class GuiAgentManager:
         self,
         *,
         model: str,
-        prompt_text: str,
+        next_prompt: Callable[[], str],
         jpeg_bytes: bytes,
         thinking_level: str,
         timeout_s: float,
@@ -2596,7 +2729,7 @@ class GuiAgentManager:
 
         def _open_stream(use_thinking: bool) -> Tuple[Any, Any, Callable[[], None]]:
             body_obj = build_vision_request_payload(
-                prompt_text=prompt_text,
+                prompt_text=next_prompt(),
                 jpeg_bytes=jpeg_bytes,
                 thinking_level=thinking_level,
                 use_thinking=use_thinking,
@@ -2714,15 +2847,15 @@ class GuiAgentManager:
         self,
         *,
         model: str,
-        prompt_text: str,
+        next_prompt: Callable[[], str],
         jpeg_bytes: bytes,
         timeout_s: float,
         abort_token: AbortToken,
+        effort: str,
     ) -> Iterator[str]:
         with self._lock:
             base_url = self.config.openai_base_url or DEFAULT_OPENAI_GUI_BASE_URL
             api_format = self.config.openai_api_format or DEFAULT_OPENAI_GUI_API_FORMAT
-            effort = self.config.reasoning_effort
             tier = self.config.service_tier
         base = validate_http_base_url(base_url, field_name="gui_agent.openai_base_url")
         host = urlsplit(base).hostname
@@ -2776,7 +2909,7 @@ class GuiAgentManager:
             for _attempt in range(3):
                 body_obj = build_openai_chat_vision_payload(
                     model=clean_model,
-                    prompt_text=prompt_text,
+                    prompt_text=next_prompt(),
                     jpeg_bytes=jpeg_bytes,
                     reasoning_effort=cur_effort,
                     service_tier=cur_tier,
@@ -2821,7 +2954,7 @@ class GuiAgentManager:
             for _attempt in range(2):
                 body_obj = build_openai_responses_vision_payload(
                     model=clean_model,
-                    prompt_text=prompt_text,
+                    prompt_text=next_prompt(),
                     jpeg_bytes=jpeg_bytes,
                     reasoning_effort=cur_effort,
                     service_tier=cur_tier,
@@ -2989,10 +3122,10 @@ class GuiAgentManager:
             eff_format = _validate_openai_api_format(
                 api_format if api_format is not None else self.config.openai_api_format
             )
-            eff_effort = validate_reasoning_effort(
-                reasoning_effort if reasoning_effort is not None else self.config.reasoning_effort,
-                default=DEFAULT_OPENAI_GUI_EFFORT,
+            effort = self.config.reasoning_effort if reasoning_effort is None else _validate_gui_effort(
+                reasoning_effort, GUI_PROVIDER_OPENAI
             )
+            eff_effort = _gui_effort(GUI_PROVIDER_OPENAI, eff_model, effort)
             eff_tier = _validate_openai_service_tier(
                 service_tier if service_tier is not None else self.config.service_tier
             )
@@ -3348,9 +3481,10 @@ class GuiAgentManager:
                 if stopped_early:
                     break
 
+            # A cancelled transport can end before yielding its first SSE chunk.
+            if not stopped_early and _aborted_now():
+                raise RequestAbortedError(abort_token.reason or "emergency_stop")
             if not stopped_early and not json_mode and line_buf.strip():
-                if _aborted_now():
-                    raise RequestAbortedError(abort_token.reason or "emergency_stop")
                 _handle_line(line_buf)
         finally:
             close_fn = getattr(chunk_iter, "close", None)
@@ -3397,7 +3531,7 @@ class GuiAgentManager:
         self,
         *,
         round_idx: int,
-        prompt_text: str,
+        next_prompt: Callable[[], str],
         jpeg_bytes: bytes,
         meta: Dict[str, Any],
         timeout_s: float,
@@ -3413,7 +3547,9 @@ class GuiAgentManager:
                 else (self.config.primary_model or DEFAULT_GUI_PRIMARY_MODEL)
             )
             fallback = "" if provider == GUI_PROVIDER_OPENAI else (self.config.fallback_model or "")
-            thinking_level = self.config.thinking_level
+            thinking_setting = (
+                self.config.reasoning_effort if provider == GUI_PROVIDER_OPENAI else self.config.thinking_level
+            )
             in_cooldown, cd_remaining_s = (
                 (False, 0.0)
                 if provider == GUI_PROVIDER_OPENAI
@@ -3464,6 +3600,8 @@ class GuiAgentManager:
             else:
                 attempt_timeout = min(rem_round_s, max(DEFAULT_GUI_PER_ROUND_TIMEOUT_S, 18.0))
 
+            planning = bool(meta.get("first_round_plan"))
+            thinking_level = _gui_effort(provider, model_id, thinking_setting, planning=planning)
             t_attempt = time.perf_counter()
             steps_dispatched_this_attempt = 0
 
@@ -3479,9 +3617,9 @@ class GuiAgentManager:
                     raw_out = self._vision_caller(
                         model=model_id,
                         round_idx=round_idx,
-                        prompt_text=prompt_text,
+                        prompt_text=next_prompt(),
                         jpeg_bytes=jpeg_bytes,
-                        meta=dict(meta),
+                        meta={**meta, "app_note_injected": idx == 0 and bool(meta.get("app_note_injected"))},
                         thinking_level=thinking_level,
                         timeout_s=attempt_timeout,
                     )
@@ -3513,8 +3651,9 @@ class GuiAgentManager:
                         plan["first_action_ms"] = None
                 elif provider == GUI_PROVIDER_OPENAI:
                     stream_it = self._stream_openai_compat_vision(
+                        effort=thinking_level,
                         model=model_id,
-                        prompt_text=prompt_text,
+                        next_prompt=next_prompt,
                         jpeg_bytes=jpeg_bytes,
                         timeout_s=attempt_timeout,
                         abort_token=abort_token,
@@ -3529,7 +3668,7 @@ class GuiAgentManager:
                 else:
                     stream_it = self._stream_gemini_vision(
                         model=model_id,
-                        prompt_text=prompt_text,
+                        next_prompt=next_prompt,
                         jpeg_bytes=jpeg_bytes,
                         thinking_level=thinking_level,
                         timeout_s=attempt_timeout,
@@ -3628,6 +3767,7 @@ class GuiAgentManager:
         user_confirmed: bool = False,
         app_note_section: str = "",
         speculative_section: str = "",
+        first_round_plan: bool = False,
     ) -> str:
         meta = cap.get("capture_meta") if isinstance(cap.get("capture_meta"), dict) else {}
         bbox = meta.get("bbox") or {}
@@ -3665,6 +3805,11 @@ class GuiAgentManager:
             for item in history[-5:]:
                 lines.append(json.dumps(item, ensure_ascii=False))
             lines.append("请仔细观察最新截图，验证上一步是否真正生效；确认达成才返回 status='done'，否则反思并调整策略。")
+        elif first_round_plan:
+            lines.append(
+                "首轮轻规划：按依赖拆成至多三步，确定验收依据，不输出计划。直接给出当前画面支持的安全指令，"
+                "需新画面再判断时停在此处。目标不明用 failed 请用户补充，高风险先 confirm。"
+            )
         else:
             lines.append("请观察当前截图，规划本轮步骤（或如目标已达成直接返回 done）。")
         return "\n".join(lines)
@@ -4381,6 +4526,7 @@ class GuiAgentManager:
             return self._run_visual_loop(
                 goal=clean_goal,
                 app_hint=effective_hint,
+                explicit_app_hint=clean_hint,
                 confirmed=bool(confirmed),
                 confirmation_token=clean_tok,
                 resumed_confirm=resumed_confirm,
@@ -4462,6 +4608,7 @@ class GuiAgentManager:
         *,
         goal: str,
         app_hint: str,
+        explicit_app_hint: str,
         confirmed: bool,
         confirmation_token: str,
         resumed_confirm: Optional[_PendingGuiConfirmation],
@@ -4503,11 +4650,13 @@ class GuiAgentManager:
         steps_executed: List[Dict[str, Any]] = []
         evidence: List[Dict[str, Any]] = []
         history: List[Dict[str, Any]] = []
+        note_injected = False
         thoughts: List[str] = []
         failover_events: List[Dict[str, Any]] = []
         round_timings_ms: List[float] = []
         last_round_ms: Optional[float] = None
         goal_first_action_ms: Optional[float] = None
+        prepared_host = None
         goal_stream_lines: int = 0
         last_primary_error_reason: str = ""
         model_used = primary_model
@@ -4686,31 +4835,39 @@ class GuiAgentManager:
                         recent_speculative_actions = []
                         speculative_section = ""
                 app_note_section = ""
-                if self.user_habits is not None:
+                # A scene default alone is not a target. Send one bounded hint on
+                # the first matching frame only, never from titles or screen text.
+                process_name = str(frame_meta.get("process_name") or "")
+                if not note_injected and self.user_habits is not None and (explicit_app_hint or process_name):
                     try:
-                        app_note_section = str(
-                            self.user_habits.build_gui_agent_note_section(
-                                app_hint=app_hint,
-                                window_title=str(cap.get("window_title") or frame_meta.get("window_title") or ""),
-                                process_name=str(frame_meta.get("process_name") or ""),
-                                goal=goal,
-                            )
-                            or ""
-                        ).strip()
+                        app_note_section = self.user_habits.build_gui_agent_note_section(
+                            app_hint=app_hint, process_name=process_name,
+                        )
+                        note_injected = bool(app_note_section)
                     except Exception:
                         app_note_section = ""
-                prompt_text = self._build_round_prompt(
-                    goal=goal,
-                    app_hint=app_hint,
-                    round_idx=round_idx,
-                    max_rounds=max_rounds,
-                    cap=cap,
-                    history=history,
-                    user_confirmed=bool(confirmed and resumed_confirm is not None),
-                    app_note_section=app_note_section,
-                    speculative_section=speculative_section,
-                )
+                first_round_plan = round_idx == 1 and resumed_confirm is None and _needs_first_round_plan(goal)
+
+                def _next_prompt() -> str:
+                    # Consume the note per wire request, not per round: parameter retries,
+                    # endpoint negotiation and model failover must not resend it.
+                    nonlocal app_note_section
+                    note, app_note_section = app_note_section, ""
+                    return self._build_round_prompt(
+                        first_round_plan=first_round_plan,
+                        goal=goal,
+                        app_hint=app_hint,
+                        round_idx=round_idx,
+                        max_rounds=max_rounds,
+                        cap=cap,
+                        history=history,
+                        user_confirmed=bool(confirmed and resumed_confirm is not None),
+                        app_note_section=note,
+                        speculative_section=speculative_section,
+                    )
+
                 call_meta = {
+                    "first_round_plan": first_round_plan,
                     "goal": goal,
                     "app_hint": app_hint,
                     "scope": frame_scope,
@@ -4735,6 +4892,7 @@ class GuiAgentManager:
                     nonlocal goal_first_action_ms, goal_stream_lines
                     line_outcomes = []
                     if step.get("uia_target"):
+                        locator_start = time.perf_counter()
                         resolved, line_outcomes = self._resolve_uia_steps(
                             [step], frame_bbox=frame_bbox, frame_hwnd=frame_hwnd,
                         )
@@ -4745,6 +4903,8 @@ class GuiAgentManager:
                         for outcome in line_outcomes:
                             outcome["step"] = goal_stream_lines - round_start_lines
                         uia_outcomes.extend(line_outcomes)
+                        # Include the locator wait, not just time to the first parsed line.
+                        fa_ms = round(fa_ms + (time.perf_counter() - locator_start) * 1000, 1)
                     if goal_first_action_ms is None:
                         goal_first_action_ms = float(fa_ms)
                         with self._lock:
@@ -4802,10 +4962,20 @@ class GuiAgentManager:
                         return {"stop_stream": True, "halt_kind": "step_failed", "step": step, "act_res": act_res_s}
                     return {"stop_stream": False, "ok": True, "step": step, "act_res": act_res_s}
 
+                # Only explicit, single named-control clicks on a vetted window. No
+                # host for chat, fast paths, generic visual tasks or injected backends.
+                if (self._enable_uia_overlap and os.name == "nt" and round_idx == 1
+                        and not first_round_plan and not confirmed and frame_scope == "window"
+                        and frame_hwnd > 0 and frame_bbox
+                        and re.fullmatch(r"(?:请|帮我)?(?:点击|单击|双击|右击|点一下)[\w “”\-]{1,40}"
+                                         r"(?:按钮|菜单项|输入框|搜索框|复选框|选项卡)[。！!]?", goal)
+                        and not _is_aborted()):
+                    prepared_host = _uia_worker.prepare()
+
                 try:
                     plan, used_this_round, fo, round_meta = self._call_vision_with_failover(
                         round_idx=round_idx,
-                        prompt_text=prompt_text,
+                        next_prompt=_next_prompt,
                         jpeg_bytes=cap["jpeg_bytes"],
                         meta=call_meta,
                         timeout_s=min(remaining, 24.0),
@@ -5393,6 +5563,8 @@ class GuiAgentManager:
                     self._active_aborts.remove(abort_tok)
                 except ValueError:
                     pass
+            if prepared_host is not None:
+                _uia_worker.close_if_unused(prepared_host)
             if self.screen_overlay is not None:
                 hide_fn = getattr(self.screen_overlay, "hide_cursor", None)
                 if callable(hide_fn):

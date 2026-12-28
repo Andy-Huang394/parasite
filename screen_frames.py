@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections import deque
 import ctypes
 from ctypes import wintypes
+from functools import lru_cache
 import hashlib
 import io
 import json
@@ -672,6 +673,12 @@ def draw_coordinate_grid_overlay(img: "Image.Image") -> "Image.Image":
     if w < 64 or h < 64:
         return base.convert("RGB")
 
+    # Cache only the synthetic ruler (one size, <= 8 MiB), never a frame or composite.
+    grid = _cached_grid if w * h <= 2 * 1024 * 1024 else _build_grid
+    return Image.alpha_composite(base, grid(w, h)).convert("RGB")
+
+
+def _build_grid(w: int, h: int) -> "Image.Image":
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay, "RGBA")
 
@@ -760,7 +767,10 @@ def draw_coordinate_grid_overlay(img: "Image.Image") -> "Image.Image":
     for val, py in major_ys:
         _draw_coord_pill(2, py, str(val), anchor_top=False)
 
-    return Image.alpha_composite(base, overlay).convert("RGB")
+    return overlay
+
+
+_cached_grid = lru_cache(maxsize=1)(_build_grid)
 
 
 def _encode_image_to_jpeg(
@@ -776,7 +786,8 @@ def _encode_image_to_jpeg(
     """
     if Image is None:
         raise RuntimeError("Pillow 未安装，无法编码 JPEG。")
-    rgb = img.convert("RGB")
+    # capture_frame_detailed already owns a clean RGB copy. All operations below are read-only.
+    rgb = img if img.mode == "RGB" else img.convert("RGB")
     if max_width > 0 and rgb.width > max_width:
         new_h = max(1, int(round(rgb.height * (max_width / float(rgb.width)))))
         resample = getattr(Image, "Resampling", Image).LANCZOS

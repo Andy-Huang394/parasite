@@ -5,6 +5,7 @@ No real UIA process, screen capture, network, mouse, keyboard, or microphone is 
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import subprocess
@@ -133,11 +134,41 @@ class DualLocatorTests(unittest.TestCase):
         self.enterContext(patch.object(GuiAgentManager, "_resolve_openai_api_key", return_value=("", "none")))
         self.http = self.enterContext(patch("gui_agent.open_abortable_http"))
         self.spawn = self.enterContext(patch("gui_agent.subprocess.Popen"))
+        self.worker = self.enterContext(patch.object(gui_agent, "_uia_worker", gui_agent._UiaWorker()))
+        self.addCleanup(self.worker.close)
         self.proc = self.spawn.return_value
+        self.proc.poll.return_value = None
         self.step = {
             "action": "click", "scope": "window", "x_norm": 111, "y_norm": 222,
             "reason": "点击搜索框", "uia_target": {"name": "搜索", "control_type": "edit"},
         }
+
+    def _respond(self, response):
+        def read(_size):
+            req = json.loads(self.proc.stdin.write.call_args.args[0])
+            result = response(req) if callable(response) else response
+            return json.dumps({"request_id": req["request_id"], **result}) + "\n"
+
+        self.proc.stdout.readline.side_effect = read
+
+    def _assert_request(self, target):
+        self.proc.stdin.write.assert_called_once()
+        self.proc.stdin.flush.assert_called_once()
+        line = self.proc.stdin.write.call_args.args[0]
+        self.assertTrue(line.isascii() and line.endswith("\n"))
+        request = json.loads(line)
+        self.assertTrue(request.pop("request_id"))
+        self.assertEqual(request, {"target": target, "hwnd": 42})
+        self.assertNotIn(target["name"], str(self.spawn.call_args))
+        self.assertEqual(self.spawn.call_args.kwargs["stderr"], subprocess.DEVNULL)
+        self.assertEqual(self.spawn.call_args.kwargs["creationflags"], getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+    def _block_read_until_killed(self):
+        self.assertEqual(gui_agent._UIA_TIMEOUT, 1.2)
+        self.enterContext(patch.object(gui_agent, "_UIA_TIMEOUT", .05))
+        killed = threading.Event()
+        self.proc.kill.side_effect = killed.set
+        self.proc.stdout.readline.side_effect = lambda _size: killed.wait(2) and ""
 
     def tearDown(self):
         self.assertFalse(any(get_winmm_call_counts().values()))
@@ -158,7 +189,7 @@ class DualLocatorTests(unittest.TestCase):
 
     def test_stream_prompt_and_split_sse_click_before_next_line(self):
         manager = self._stream_manager()
-        self.proc.communicate.return_value = ('{"ok":true,"rect":[300,200,500,300],"hwnd":42}', None)
+        self._respond({"ok": True, "rect": [300, 200, 500, 300], "hwnd": 42})
 
         def event(text):
             data = {"candidates": [{"content": {"parts": [{"text": text}]}}]}
@@ -187,8 +218,7 @@ class DualLocatorTests(unittest.TestCase):
         example = next(line for line in prompt.splitlines() if line.startswith("click ") and "@uia" in line)
         target = {"name": "搜索 文件", "control_type": "edit"}
         self.assertEqual(gui_agent.parse_line_command(example)["step"]["uia_target"], target)
-        self.proc.communicate.assert_called_once()
-        self.assertEqual(json.loads(self.proc.communicate.call_args.args[0]), {"target": target, "hwnd": 42})
+        self._assert_request(target)
         expected = dict(self.step, reason="点击 搜索框", uia_target=target, x_norm=375, y_norm=375, uia_resolved=True)
         self.assertEqual(self.desktop.calls, [[expected]])
         self.assertEqual(result["steps_executed"], [expected])
@@ -225,12 +255,12 @@ class DualLocatorTests(unittest.TestCase):
         self.assertEqual(self.manager.snapshot()["stats"]["uia_locator_fallbacks"], 2)
 
     def test_stream_timeout_reaps_then_dispatches_visual_once(self):
-        self.proc.communicate.side_effect = [subprocess.TimeoutExpired("mock", 1.2), ("", None)]
+        self._block_read_until_killed()
         chunks = ['click 111 222 点击搜索框 @uia {"name":"搜索","control_type":"edit"}\ndone 完成\n']
         result = self._stream_manager(chunks=chunks).run_goal("测试超时")
         self.assertTrue(result["ok"], result)
         self.proc.kill.assert_called_once()
-        self.assertEqual(self.proc.communicate.call_count, 2)
+        self.proc.wait.assert_called_once()
         self.assertEqual(self.desktop.calls, [[self.step]])
         self.assertEqual(result["evidence"][0]["uia_locator"][0]["reason"], "uia_timeout")
 
@@ -245,6 +275,19 @@ class DualLocatorTests(unittest.TestCase):
             self.assertEqual(result["status"], "emergency_stopped", result)
             self.assertEqual(self.desktop.calls, [])
             self.assertEqual(result["stream_lines_executed"], 0)
+
+    def test_json_stop_during_lookup_prevents_dispatch(self):
+        def stop(req):
+            self.manager.emergency_stop()
+            return {"ok": True, "hwnd": req["hwnd"], "rect": [300, 200, 500, 300]}
+
+        self._respond(stop)
+        manager = self._stream_manager()
+        manager._vision_caller = Mock(return_value={"status": "continue", "steps": [self.step]})
+        result = manager.run_goal("stop during lookup")
+        self.assertEqual(result["status"], "emergency_stopped", result)
+        self.assertEqual(self.desktop.calls, [])
+        self.proc.stdin.write.assert_called_once()
 
     def test_stream_disconnect_after_click_does_not_fail_over_or_replay(self):
         def disconnect():
@@ -335,7 +378,7 @@ class DualLocatorTests(unittest.TestCase):
         return json.loads(self.http.call_args_list[0].kwargs["body"])
 
     def _check_prompt_and_hit(self, api):
-        self.proc.communicate.return_value = (json.dumps({"ok": True, "rect": [300, 200, 500, 300], "hwnd": 42}), None)
+        self._respond({"ok": True, "rect": [300, 200, 500, 300], "hwnd": 42})
         payload = self._run_json(api=api, hit=True)
         if api == "gemini":
             prompt = payload["systemInstruction"]["parts"][0]["text"]
@@ -349,10 +392,7 @@ class DualLocatorTests(unittest.TestCase):
         self.assertEqual(plan["steps"][0]["uia_target"], self.step["uia_target"])
         self.assertTrue({"action", "x_norm", "y_norm"} <= plan["steps"][0].keys())
         self.assertIn("uia_target", gui_agent.GUI_AGENT_VISION_SYSTEM_PROMPT)
-        self.proc.communicate.assert_called_once()
-        request = self.proc.communicate.call_args.args[0]
-        self.assertTrue(request.isascii())
-        self.assertEqual(json.loads(request), {"hwnd": 42, "target": self.step["uia_target"]})
+        self._assert_request(self.step["uia_target"])
 
     def test_gemini_prompt_json_to_single_click(self):
         self._check_prompt_and_hit("gemini")
@@ -364,22 +404,84 @@ class DualLocatorTests(unittest.TestCase):
         self._check_prompt_and_hit("responses")
 
     def test_timeout_kills_reaps_and_falls_back_once(self):
-        self.proc.communicate.side_effect = [subprocess.TimeoutExpired("mock", 1.2), ("", None)]
+        self._block_read_until_killed()
         self._run_json(fallback="uia_timeout")
-        first = self.proc.communicate.call_args_list[0]
-        self.assertEqual(first.kwargs["timeout"], 1.2)
-        self.assertEqual(self.proc.method_calls, [call.communicate(*first.args, timeout=1.2), call.kill(), call.communicate()])
+        self.proc.kill.assert_called_once()
+        self.proc.wait.assert_called_once()
+        self.proc.stdin.close.assert_called_once()
+        self.proc.stdout.close.assert_called_once()
+        self._check_recovery()
+
+    def _check_recovery(self):
+        self.proc = self.spawn.return_value = Mock()
+        self.proc.poll.return_value = None
+        self._respond({"ok": True, "hwnd": 42, "rect": [300, 200, 500, 300]})
+        self.assertTrue(gui_agent._default_uia_locator(self.step["uia_target"], hwnd=42)["ok"])
+        self.assertEqual(self.spawn.call_count, 2)
+
+    def test_malformed_response_is_discarded_before_next_request(self):
+        self.proc.stdout.readline.return_value = "{broken\n"
+        self._run_json(fallback="uia_invalid_response")
+        self.proc.kill.assert_called_once()
+        self._check_recovery()
+
+    def test_eof_and_wrong_request_id_never_dispatch_a_stale_hit(self):
+        self._respond({"request_id": "stale", "ok": True, "hwnd": 42, "rect": [300, 200, 500, 300]})
+        self._run_json(fallback="uia_invalid_response")
+        self.proc.kill.assert_called_once()
+        self._check_recovery()
+        self.proc.stdout.readline.side_effect = None
+        self.proc.stdout.readline.return_value = ""
+        self.assertFalse(gui_agent._default_uia_locator(self.step["uia_target"], hwnd=42)["ok"])
+        self.proc.wait.assert_called_once()
+
+    def test_reuse_requeries_then_recovers_after_idle_exit_and_closes_once(self):
+        positions = iter(([10, 20, 30, 40], [50, 60, 70, 80]))
+        self._respond(lambda req: {"ok": True, "hwnd": 42, "rect": next(positions)})
+        for left in (10, 50):
+            result = gui_agent._default_uia_locator(self.step["uia_target"], hwnd=42)
+            self.assertEqual(result["rect"][0], left)
+        self.spawn.assert_called_once()
+        self.assertEqual(self.proc.stdin.write.call_count, 2)
+        old = self.proc
+        old.poll.return_value = 1
+        self._check_recovery()
+        old.kill.assert_not_called()
+        old.wait.assert_called_once()
+        self.worker.close()
+        self.worker.close()
+        self.proc.kill.assert_called_once()
+        self.proc.wait.assert_called_once()
+
+    def test_concurrent_queries_keep_their_own_replies(self):
+        start = threading.Barrier(4)
+        self._respond(lambda req: {"ok": True, "hwnd": req["hwnd"], "rect": [10, 20, 30, 40]})
+
+        def lookup(hwnd):
+            start.wait(timeout=2)
+            return gui_agent._default_uia_locator({"name": str(hwnd)}, hwnd=hwnd)["hwnd"]
+
+        with ThreadPoolExecutor(4) as pool:
+            self.assertEqual(list(pool.map(lookup, range(1, 5))), [1, 2, 3, 4])
+        self.spawn.assert_called_once()
+        self.assertEqual(self.proc.stdin.write.call_count, 4)
+
+    def test_busy_worker_times_out_without_killing_the_active_query(self):
+        with self.worker._lock, patch.object(gui_agent, "_UIA_TIMEOUT", .01):
+            result = gui_agent._default_uia_locator(self.step["uia_target"], hwnd=42)
+        self.assertEqual(result, {"ok": False, "error_code": "uia_timeout"})
+        self.spawn.assert_not_called()
 
     def test_unavailable_falls_back_once(self):
         self.spawn.side_effect = FileNotFoundError("mock PowerShell unavailable")
         self._run_json(fallback="uia_unavailable")
 
     def test_wrong_window_falls_back_once(self):
-        self.proc.communicate.return_value = (json.dumps({"ok": True, "rect": [300, 200, 500, 300], "hwnd": 43}), None)
+        self._respond({"ok": True, "rect": [300, 200, 500, 300], "hwnd": 43})
         self._run_json(fallback="uia_out_of_frame")
 
     def test_partially_outside_frame_falls_back_once(self):
-        self.proc.communicate.return_value = (json.dumps({"ok": True, "rect": [99, 200, 500, 300], "hwnd": 42}), None)
+        self._respond({"ok": True, "rect": [99, 200, 500, 300], "hwnd": 42})
         self._run_json(fallback="uia_out_of_frame")
 
     def test_no_selector_skips_lookup_and_clicks_once(self):
@@ -391,11 +493,11 @@ class DualLocatorTests(unittest.TestCase):
         self._run_json()
 
     def test_no_match_falls_back_once(self):
-        self.proc.communicate.return_value = (json.dumps({"ok": False, "error_code": "uia_not_unique", "match_count": 0}), None)
+        self._respond({"ok": False, "error_code": "uia_not_unique", "match_count": 0})
         self._run_json(fallback="uia_not_unique")
 
     def test_ambiguous_falls_back_once(self):
-        self.proc.communicate.return_value = (json.dumps({"ok": False, "error_code": "uia_not_unique", "match_count": 2}), None)
+        self._respond({"ok": False, "error_code": "uia_not_unique", "match_count": 2})
         self._run_json(fallback="uia_not_unique")
 
 

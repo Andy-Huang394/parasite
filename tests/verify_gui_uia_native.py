@@ -1,7 +1,7 @@
 """Opt-in Windows UIA acceptance: python -B tests/verify_gui_uia_native.py --native
 
 Only our two non-activating synthetic windows are allowed as UIA roots. No desktop
-capture, model, network or input. The timed call includes PowerShell startup and reap.
+capture, model, network or input. Cold calls include PowerShell startup; final reap is measured separately.
 """
 
 import argparse
@@ -133,9 +133,13 @@ def run(roots, buttons, rects, repeats):
                     # One intentional cross-wire exercises the frame guard with a real B result.
                     if not (hwnd == root and root in roots and query_root in roots and selector == target):
                         raise RuntimeError("refusing unscoped query")
+                    before = gui._uia_worker._proc
                     start = time.perf_counter_ns()
                     located = gui._default_uia_locator(selector, hwnd=query_root)
-                    queries.append((located, (time.perf_counter_ns() - start) / 1e6))
+                    ms = (time.perf_counter_ns() - start) / 1e6
+                    after = gui._uia_worker._proc
+                    cold = before is None or (after is not None and before is not after)
+                    queries.append((located, ms, "cold" if cold else "warm"))
                     return located
 
                 step = dict(action="click", scope="window", x_norm=111, y_norm=222, uia_target=target)
@@ -150,7 +154,7 @@ def run(roots, buttons, rects, repeats):
                 result = agent.run_goal("A2", scope="window")
                 assert result["ok"] and result["status"] == "done", result
                 assert result["stream_lines_executed"] == int(mode == "stream")
-                [(raw, ms)] = queries
+                [(raw, ms, phase)] = queries
                 [[sent]] = io.calls
                 [out] = [o for e in result["evidence"] for o in e.get("uia_locator", [])]
                 hit = out["status"] == "hit"
@@ -174,13 +178,22 @@ def run(roots, buttons, rects, repeats):
                     rejected = unique if case == "clipped" else buttons["B", 1]
                     valid = (fallback and reason == "uia_out_of_frame" and raw.get("ok") is True
                              and raw.get("hwnd") == rejected and raw.get("rect") == rects[rejected])
-                rows.append((mode, ms, bool(expected), correct, hit and not correct, fallback,
+                rows.append((mode, phase, ms, bool(expected), correct, hit and not correct, fallback,
                              reason == "uia_timeout", valid))
-                print(mode, case, f"{ms:.2f}ms", reason, "ok" if valid else "FAIL", raw, flush=True)
-    for label in ("json", "stream", "all"):
-        samples = [r for r in rows if label == "all" or r[0] == label]
-        times = sorted(r[1] for r in samples)
-        pos, hits, wrong, fallbacks, timeouts, passed = map(sum, list(zip(*samples))[2:])
+                print(mode, case, phase, f"{ms:.2f}ms", reason, "ok" if valid else "FAIL", flush=True)
+    proc = gui._uia_worker._proc
+    start = time.perf_counter_ns()
+    gui._uia_worker.close()
+    reap_ms = (time.perf_counter_ns() - start) / 1e6
+    assert proc is None or (proc.poll() is not None and proc.stdin.closed and proc.stdout.closed)
+    print(f"final reap={reap_ms:.2f}ms; queries + reap={sum(r[2] for r in rows) + reap_ms:.2f}ms")
+    for label in ("json", "stream", "cold", "warm", "all"):
+        samples = [r for r in rows if label == "all" or label in r[:2]]
+        if not samples:
+            print(f"{label} n=0")
+            continue
+        times = sorted(r[2] for r in samples)
+        pos, hits, wrong, fallbacks, timeouts, passed = map(sum, list(zip(*samples))[3:])
         print(f"{label} n={len(times)} hits={hits}/{pos} wrong={wrong} fallback={fallbacks} "
               f"timeouts={timeouts} passed={passed} median={statistics.median(times):.2f}ms "
               f"p95={times[math.ceil(len(times) * .95) - 1]:.2f}ms")
@@ -198,7 +211,6 @@ if __name__ == "__main__":
           patch.object(gui.GuiAgentManager, "_resolve_openai_api_key", return_value=("", "none")),
           patch.object(gui, "open_abortable_http", side_effect=AssertionError("network disabled")),
           windows() as (roots, buttons, rects, pump), ThreadPoolExecutor(1) as pool):
-        print("roots", roots, "children", buttons, "Win32 truth", rects, flush=True)
         job = pool.submit(run, roots, buttons, rects, args.repeats)
         while not job.done():
             pump()

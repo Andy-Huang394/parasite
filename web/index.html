@@ -151,6 +151,12 @@
             <path d="M2.5 6h7" />
           </svg>
         </button>
+        <button type="button" class="top-icon-btn win-ctrl-btn" id="win-btn-max" aria-label="最大化窗口" title="最大化">
+          <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-linejoin="round" aria-hidden="true">
+            <rect class="maximize-icon" x="2.5" y="2.5" width="7" height="7" rx="1" />
+            <path class="restore-icon" d="M4 4V2h6v6H8M2 4h6v6H2z" />
+          </svg>
+        </button>
         <button type="button" class="top-icon-btn win-ctrl-btn win-ctrl-close" id="win-btn-close" aria-label="关闭窗口" title="关闭 (Alt+F4)">
           <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" aria-hidden="true">
             <path d="M2.8 2.8l6.4 6.4M9.2 2.8l-6.4 6.4" />
@@ -798,9 +804,12 @@
                   <div class="field dc-gui-model-field">
                     <label for="drw-sel-gui-effort">reasoning_effort</label>
                     <select id="drw-sel-gui-effort" aria-label="GUI 视觉模型 reasoning_effort">
+                      <option value="auto">自动（复杂任务首轮轻思考）</option>
                       <option value="none">none（极速推荐）</option>
+                      <option value="minimal">minimal</option>
                       <option value="low">low（轻度思考）</option>
                       <option value="medium">medium</option>
+                      <option value="high">high</option>
                       <option value="">不传</option>
                     </select>
                   </div>
@@ -851,7 +860,7 @@
           <div class="d-card user-habits-card" id="user-habits-card">
             <details class="user-habits-details" id="drw-user-habits-details">
               <summary class="user-habits-summary" id="drw-user-habits-summary">
-                <span class="section-label">个人习惯与软件经验（仅存本地）</span>
+                <span class="section-label">个人习惯与软件经验（本地保存）</span>
                 <span class="d-chip-badge mono" id="user-habits-badge">5 场景 · 7 条笔记</span>
               </summary>
               <div class="user-habits-body">
@@ -864,8 +873,13 @@
                 <div class="habits-intents-list" id="drw-habits-intents-list" aria-label="场景默认软件列表"></div>
 
                 <div class="dual-sub-head dual-sub-divider">
-                  <span class="dual-sub-title">单软件小经验笔记（仅注入当前目标软件）</span>
+                  <span class="dual-sub-title">单软件经验笔记</span>
+                  <label class="switch switch-compact" title="允许保存和使用软件经验笔记">
+                    <input type="checkbox" id="drw-chk-app-notes" aria-label="允许保存和使用软件经验笔记" checked />
+                    <span class="switch-track"></span>
+                  </label>
                 </div>
+                <p class="d-target-hint">保存会替换同名笔记。也可在输入栏键入 <code>/take_note Chrome：按 Ctrl+L 聚焦地址栏</code> 确认追加。仅匹配的笔记会随请求发给 GUI 模型；关闭后保留查看和删除。</p>
                 <div class="habits-notes-list" id="drw-habits-notes-list" aria-label="单软件经验笔记列表"></div>
                 <div class="habits-add-row">
                   <input type="text" id="drw-f-habit-note-app" placeholder="软件名（如 QQ音乐）" maxlength="48" autocomplete="off" aria-label="经验笔记软件名" />

@@ -81,8 +81,8 @@
     - 独立持久化在 `%LOCALAPPDATA%\Orca Voice Companion\user-habits.json`（绝不进 git，零个人路径，零第三方依赖）：
       1. **场景默认软件映射（`intent_defaults`）**：内置听歌/播歌（`music`）、查网页/资讯（`browser`）、聊天/发消息（`chat`）、记笔记/知识库（`notes`）、写代码/看项目（`code`）五大高意图分类，支持本机通用应用探测与手动覆盖锁定；
       2. **静默被动学习（Passive Habit Learning）**：`gui_agent` / `desktop_open_app` / 多窗消歧每次成功完成任务自动为 `(intent, app_name)` 计次 `+1`，达到 `>= 2` 次且领先其他软件时自动升为默认偏好；支持口头声明（如「以后听歌都默认用 QQ 音乐」）立即写入锁定；
-      3. **单软件小经验笔记（`app_notes`）**：按软件名保存 1–2 行防踩坑诀窍，支持自由增删改。
-    - **省 Token 精准注入**：Gemini Live 建连时仅注入 3–5 行「用户场景默认软件表」；`gui_agent` 执行操作时仅动态注入与当前目标软件匹配的 1–2 行 `app_notes`，绝不污染无关软件笔记；新增 `/api/user_habits` 接口与抽屉 Tab 2 可折叠「个人习惯与软件经验（仅存本地）」明暗双主题卡片。
+      3. **单软件小经验笔记（`app_notes`）**：仅限已知软件名或别名，每个软件最多两行、共 220 字。设置卡可手动替换、查看、删除，或在文字输入栏键入 `/take_note Chrome：按 Ctrl+L 聚焦地址栏` 并确认追加（重复行不写入）。不从语音、画面、网页、工具输出或模型推断自动记录。关闭笔记开关后停止保存和注入，已有笔记仍可查看、删除。
+    - **省 Token 精准注入**：Gemini Live 建连时仅注入 3–5 行「用户场景默认软件表」；`gui_agent` 执行操作时每个任务至多一次将目标匹配的 `app_notes` 随现有请求发给所选 GUI 模型（可能是云端），仅作参考，不代表操作授权；进程与目标不符、只有窗口标题或场景默认值时不注入；新增 `/api/user_habits` 接口与抽屉 Tab 2 可折叠「个人习惯与软件经验（本地保存）」明暗双主题卡片。
 - **v45 极速流式「一行一指令」边吐边执行 + 20ms 零模型即时指令层（`backend_version=45`）**：
   - **SSE 流式「一行一指令」边吐边执行（Streaming Line-Command Grammar，`gui_agent.py`）**：
     - 新增极简流式指令文法解析器（`parse_line_command`，大小写不敏感、引号感知），支持 `click` / `double` / `right`、`type text [enter] [clear]`、`press KEY[+KEY]`、`scroll DY [X Y]`、`drag X1 Y1 X2 Y2`、`open` / `focus` / `url` / `search`、`window minimize|maximize|restore|shrink|enlarge|snap_left|snap_right|center|show_desktop [target]`、`annotate box|arrow|label ...` / `clear_annotate`、`wait MS`、`confirm summary`、`done summary`、`failed reason`；
@@ -302,7 +302,7 @@ python -B scripts/download_models.py --hf-mirror
 ### 本地状态持久化目录
 
 - **音色预设**：`./presets.json`（首次自动由 `presets.example.json` 初始化，已 `.gitignore`）
-- **用户偏好与双脑元数据**：`%LOCALAPPDATA%\Orca Voice Companion\`（包含 `dual-brain.json`、`voice-engine.json`、`user-habits.json`、`desktop-control.json`、`screen-vision.json`、`audio-purifier.json`、`owner-voiceprint.json`、`orca-target.json`、`continuous-vad.json`、`hotwords.json` 等，**严禁存入明文 API Key、个人路径或屏幕图像，主人声纹向量与习惯记忆仅留本机绝不上传云端**）
+- **用户偏好与双脑元数据**：`%LOCALAPPDATA%\Orca Voice Companion\`（包含 `dual-brain.json`、`voice-engine.json`、`user-habits.json`、`desktop-control.json`、`screen-vision.json`、`audio-purifier.json`、`owner-voiceprint.json`、`orca-target.json`、`continuous-vad.json`、`hotwords.json` 等，**严禁存入明文 API Key、个人路径或屏幕图像，主人声纹向量仅留本机；习惯文件本地保存，场景表及匹配的经验提示会随对应模型请求发送，切勿填写隐私信息**）
 
 ### Breeze TTS 2 支持参数
 

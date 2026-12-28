@@ -297,6 +297,7 @@ class CompanionServer:
         return snap
 
     async def _handle_status(self, request: web.Request) -> web.Response:
+        self._require_local_origin(request)  # The init snapshot also includes user_habits.
         return web.json_response(await self._snapshot())
 
     async def _handle_breeze_voices(self, request: web.Request) -> web.Response:
@@ -632,10 +633,22 @@ class CompanionServer:
         res = await asyncio.to_thread(self.bridge.discover_gemini_live_models)
         return web.json_response(res)
 
+    def _require_local_origin(self, request: web.Request) -> None:
+        # Browsers must connect from this app, never from a remote origin or DNS alias.
+        if request.host not in {f"127.0.0.1:{self.actual_port}", f"localhost:{self.actual_port}"} or (
+            request.headers.get("Origin") not in (None, f"http://{request.host}")
+            or request.headers.get("Sec-Fetch-Site") == "cross-site"
+        ):
+            raise web.HTTPForbidden()
+
     async def _handle_get_user_habits(self, request: web.Request) -> web.Response:
+        self._require_local_origin(request)
         return web.json_response({"ok": True, **self.bridge.get_user_habits_snapshot()})
 
     async def _handle_set_user_habits(self, request: web.Request) -> web.Response:
+        self._require_local_origin(request)
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType()
         try:
             body = await request.json()
         except Exception:
@@ -643,8 +656,12 @@ class CompanionServer:
         if not isinstance(body, dict):
             return web.json_response({"ok": False, "error": "json object required"}, status=400)
         try:
+            if "source" in body:
+                raise ValueError("经验笔记不接受外部来源。")
             res = await asyncio.to_thread(
                 self.bridge.update_user_habits,
+                confirmed=body.get("confirmed"),
+                enabled=body.get("enabled"),
                 action=str(body.get("action") or ""),
                 intent=body.get("intent"),
                 app_name=body.get("app_name"),
@@ -1075,11 +1092,7 @@ class CompanionServer:
         return web.json_response({"ok": True})
 
     async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
-        # Browsers must connect from this app, never from a remote origin or DNS alias.
-        if request.host not in {f"127.0.0.1:{self.actual_port}", f"localhost:{self.actual_port}"} or (
-            request.headers.get("Origin") not in (None, f"http://{request.host}")
-        ):
-            raise web.HTTPForbidden()
+        self._require_local_origin(request)
         ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
         await ws.prepare(request)
         with self._clients_lock:
@@ -1285,8 +1298,12 @@ class CompanionServer:
                     await asyncio.to_thread(self.bridge.disconnect_gemini_live)
                 elif action == "set_user_habits":
                     try:
+                        if "source" in cmd:
+                            raise ValueError("经验笔记不接受外部来源。")
                         await asyncio.to_thread(
                             self.bridge.update_user_habits,
+                            confirmed=cmd.get("confirmed"),
+                            enabled=cmd.get("enabled"),
                             action=str(cmd.get("sub_action") or cmd.get("action_kind") or ""),
                             intent=cmd.get("intent"),
                             app_name=cmd.get("app_name"),

@@ -1584,6 +1584,7 @@ class VoiceCompanionBridge:
             on_state_change=self._on_gui_agent_state_change,
             allow_external=not self.fake_mic,
             enable_fast_path=gui_agent_enable_fast_path,
+            enable_uia_overlap=not self.fake_mic,
             user_habits=self.user_habits,
             speculative_early_act=self.speculative_early_act,
         )
@@ -2902,6 +2903,8 @@ class VoiceCompanionBridge:
         app_name: Optional[str] = None,
         locked: Optional[bool] = None,
         note: Optional[str] = None,
+        confirmed: Optional[bool] = None,
+        enabled: Optional[bool] = None,
         text: Optional[str] = None,
         intent_defaults: Optional[Dict[str, Any]] = None,
         app_notes: Optional[Dict[str, str]] = None,
@@ -2913,8 +2916,14 @@ class VoiceCompanionBridge:
             return self.user_habits.clear_habits(reset_defaults=True)
         if act == "delete_app_note" or (act == "delete_note"):
             return self.user_habits.delete_app_note(str(app_name or ""))
-        if act == "set_app_note" or (note is not None and app_name is not None and intent is None):
-            return self.user_habits.set_app_note(str(app_name or ""), str(note or ""))
+        if act == "set_app_notes_enabled":
+            return self.user_habits.set_app_notes_enabled(enabled)
+        if act == "take_note":
+            return self.user_habits.take_note(app_name or "", note or "", confirmed=confirmed is True)
+        if act == "set_app_note" and (confirmed is None or confirmed is True):
+            return self.user_habits.set_app_note(app_name or "", note or "")
+        if note is not None or (app_notes is not None and (act not in ("", "update_bulk") or confirmed is not True)):
+            raise ValueError("请通过本地设置明确保存经验笔记。")
         if act == "set_intent_default" or (intent is not None and app_name is not None):
             return self.user_habits.set_intent_default(
                 str(intent or ""),

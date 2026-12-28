@@ -375,6 +375,7 @@ const els = {
   drwHabitsNotesList: document.getElementById('drw-habits-notes-list'),
   drwFHabitNoteApp: document.getElementById('drw-f-habit-note-app'),
   drwFHabitNoteText: document.getElementById('drw-f-habit-note-text'),
+  drwChkAppNotes: document.getElementById('drw-chk-app-notes'),
   drwBtnAddHabitNote: document.getElementById('drw-btn-add-habit-note'),
   drwHabitsMsg: document.getElementById('drw-habits-msg'),
   drwBtnResetHabits: document.getElementById('drw-btn-reset-habits'),
@@ -632,7 +633,6 @@ const sphere = createDualLayerSphere(els.canvas, {
 });
 
 // ── Gooey Liquid Ink-Drop Segmented Slider Controller (SVG filter strictly isolated to .goo-layer) ──
-const liquidSliderTimers = new WeakMap();
 function syncLiquidSlider(container, activeBtn, animate = true) {
   if (!container || !activeBtn) return;
   const layer = container.querySelector('.goo-layer');
@@ -646,37 +646,11 @@ function syncLiquidSlider(container, activeBtn, animate = true) {
   const x = activeBtn.offsetLeft;
   if (!w) return;
 
-  const prevTimer = liquidSliderTimers.get(container);
-  if (prevTimer) clearTimeout(prevTimer);
-
-  const instant = !animate || sphere.getReducedMotion();
-  layer.classList.toggle('no-anim', instant);
-
-  if (instant) {
-    for (const d of [lead, mid, trail]) {
-      d.style.width = `${w}px`;
-      d.style.transform = `translate3d(${x}px, 0, 0) scaleY(1)`;
-    }
-    return;
+  layer.classList.toggle('no-anim', !animate || sphere.getReducedMotion());
+  for (const drop of [lead, mid, trail]) {
+    drop.style.width = `${w}px`;
+    drop.style.transform = `translate3d(${x}px, 0, 0)`;
   }
-
-  lead.style.width = `${w}px`;
-  lead.style.transform = `translate3d(${x}px, 0, 0) scaleY(0.92)`;
-
-  mid.style.width = `${Math.max(20, Math.round(w * 0.72))}px`;
-  mid.style.transform = `translate3d(${x + Math.round(w * 0.14)}px, 0, 0) scaleY(0.72)`;
-
-  trail.style.width = `${Math.max(22, Math.round(w * 0.84))}px`;
-  trail.style.transform = `translate3d(${x + Math.round(w * 0.08)}px, 0, 0) scaleY(0.80)`;
-
-  const tId = setTimeout(() => {
-    lead.style.transform = `translate3d(${x}px, 0, 0) scaleY(1)`;
-    mid.style.width = `${w}px`;
-    mid.style.transform = `translate3d(${x}px, 0, 0) scaleY(1)`;
-    trail.style.width = `${w}px`;
-    trail.style.transform = `translate3d(${x}px, 0, 0) scaleY(1)`;
-  }, 155);
-  liquidSliderTimers.set(container, tId);
 }
 
 function syncOrbModeUi(mode, animate = true) {
@@ -929,6 +903,22 @@ function renderTaskQueue(items) {
   }
 }
 
+function createLogRow(entry) {
+  const row = document.createElement('div');
+  row.className = 'log-row';
+  const tEl = document.createElement('time');
+  tEl.textContent = entry.ts || '--:--';
+  const tagEl = document.createElement('span');
+  const kindCls = entry.kind === 'tool' ? ' tool' : entry.kind === 'ok' ? ' ok' : entry.kind === 'warn' ? ' warn' : '';
+  tagEl.className = `log-tag${kindCls}`;
+  tagEl.textContent = entry.tag || '事件';
+  const msgEl = document.createElement('span');
+  msgEl.className = 'log-msg';
+  msgEl.textContent = entry.message || '';
+  row.append(tEl, tagEl, msgEl);
+  return row;
+}
+
 function renderSessionLog() {
   if (!els.liveLog) return;
   els.liveLog.replaceChildren();
@@ -942,21 +932,7 @@ function renderSessionLog() {
     els.liveLog.appendChild(empty);
     return;
   }
-  for (const entry of sessionLog) {
-    const row = document.createElement('div');
-    row.className = 'log-row';
-    const tEl = document.createElement('time');
-    tEl.textContent = entry.ts || '--:--';
-    const tagEl = document.createElement('span');
-    const kindCls = entry.kind === 'tool' ? ' tool' : entry.kind === 'ok' ? ' ok' : entry.kind === 'warn' ? ' warn' : '';
-    tagEl.className = `log-tag${kindCls}`;
-    tagEl.textContent = entry.tag || '事件';
-    const msgEl = document.createElement('span');
-    msgEl.className = 'log-msg';
-    msgEl.textContent = entry.message || '';
-    row.append(tEl, tagEl, msgEl);
-    els.liveLog.appendChild(row);
-  }
+  els.liveLog.append(...sessionLog.map(createLogRow));
   els.liveLog.scrollTop = els.liveLog.scrollHeight;
 }
 
@@ -964,7 +940,14 @@ function appendSessionLogEntry(entry) {
   if (!entry || !entry.message) return;
   sessionLog.push(entry);
   if (sessionLog.length > 60) sessionLog.shift();
-  renderSessionLog();
+  const log = els.liveLog;
+  if (!log) return;
+  // Keep selection and scrollback intact; only the newest row should animate.
+  const follow = log.scrollHeight - log.clientHeight - log.scrollTop <= 2;
+  if (sessionLog.length === 1 || log.childElementCount >= 60) log.firstElementChild?.remove();
+  log.appendChild(createLogRow(entry));
+  if (els.logCountBadge) els.logCountBadge.textContent = `${sessionLog.length} 条`;
+  if (follow) log.scrollTop = log.scrollHeight;
 }
 
 function renderBotSwitcher() {
@@ -1433,9 +1416,10 @@ els.railBtnInterrupt?.addEventListener('click', () => {
   triggerStop('已手动打断当前播报与思考', { withMicroReaction: false });
 });
 
-window.addEventListener('resize', () => {
-  syncAllLiquidSliders(false);
-});
+// The host can report maximization after the viewport resize. Measure the actual tracks.
+const sliderResize = new ResizeObserver(() => syncAllLiquidSliders(false));
+sliderResize.observe(els.orbModeToggle);
+sliderResize.observe(els.drawerTabs);
 window.addEventListener('orca:layout-changed', (ev) => {
   const nextLayout = ev?.detail?.layout || document.documentElement.dataset.layout || 'compact';
   if (nextLayout !== 'mini_orb') {
@@ -1460,7 +1444,8 @@ setInterval(() => {
     if (options.generation === currentGeneration && !heldBy) applyUiState('speaking', detail, options);
     else pendingPlayback = null;
   }
-  updateTelemetry();
+  // Silent states reset once in applyUiState; don't rewrite unchanged labels at 20 Hz.
+  if (currentState === 'recording' || currentState === 'speaking') updateTelemetry();
 }, 50);
 
 function updateTelemetry() {
@@ -3310,6 +3295,19 @@ els.quickTextForm?.addEventListener('submit', (e) => {
   if (!els.quickTextInput) return;
   const val = els.quickTextInput.value.trim();
   if (!val) return;
+  // Local form only: never parse model output, transcription, or GUI tool arguments.
+  if (/^\/take_note/i.test(val)) {
+    const match = /^\/take_note\s+([^:：]+)[:：](.+)$/i.exec(val);
+    if (!match) return showAlert('格式：/take_note Chrome：按 Ctrl+L 聚焦地址栏');
+    const app = match[1].trim();
+    const note = match[2].trim();
+    if (!e.isTrusted || !window.confirm(`追加到「${app}」经验笔记？匹配时会发给 GUI 模型。\n${note}`)) return;
+    postUserHabitsUpdate({ action: 'take_note', app_name: app, note, confirmed: true }).then((res) => {
+      if (!res) showAlert(els.drwHabitsMsg?.textContent || '经验笔记保存失败');
+      else if (els.quickTextInput.value.trim() === val) els.quickTextInput.value = '';
+    });
+    return;
+  }
   els.quickTextInput.value = '';
   submitQuickText(val);
 });
@@ -4549,6 +4547,9 @@ async function postUserHabitsUpdate(payload, successMsg = '已保存到本机') 
 function syncUserHabitsUi(habits) {
   if (!habits || typeof habits !== 'object') return;
   userHabitsState = habits;
+  const notesEnabled = habits.app_notes_enabled !== false;
+  if (els.drwChkAppNotes) els.drwChkAppNotes.checked = notesEnabled;
+  if (els.drwBtnAddHabitNote) els.drwBtnAddHabitNote.disabled = !notesEnabled;
   const categories = Array.isArray(habits.intent_categories) ? habits.intent_categories : [];
   const defaults = (habits.intent_defaults && typeof habits.intent_defaults === 'object') ? habits.intent_defaults : {};
   const counts = (habits.usage_counts && typeof habits.usage_counts === 'object') ? habits.usage_counts : {};
@@ -4659,7 +4660,16 @@ function syncUserHabitsUi(habits) {
   }
 }
 
-els.drwBtnAddHabitNote?.addEventListener('click', async () => {
+els.drwChkAppNotes?.addEventListener('change', async () => {
+  const toggle = els.drwChkAppNotes;
+  toggle.disabled = true;
+  const res = await postUserHabitsUpdate({ action: 'set_app_notes_enabled', enabled: toggle.checked });
+  if (!res) toggle.checked = userHabitsState?.app_notes_enabled !== false;
+  toggle.disabled = false;
+});
+
+els.drwBtnAddHabitNote?.addEventListener('click', async (e) => {
+  if (!e.isTrusted) return;
   const appName = (els.drwFHabitNoteApp?.value || '').trim();
   const noteText = (els.drwFHabitNoteText?.value || '').trim();
   if (!appName || !noteText) {
@@ -4667,7 +4677,7 @@ els.drwBtnAddHabitNote?.addEventListener('click', async () => {
     return;
   }
   const res = await postUserHabitsUpdate(
-    { action: 'set_app_note', app_name: appName, note: noteText },
+    { action: 'set_app_note', app_name: appName, note: noteText, confirmed: true },
     `已保存「${appName}」经验笔记`,
   );
   if (res) {
@@ -5409,12 +5419,14 @@ els.drwChkMotionStrong?.addEventListener('change', () => {
 // Reduced Motion Toggle
 function syncReducedMotionBtn() {
   const on = sphere.getReducedMotion();
+  document.documentElement.dataset.reducedMotion = String(on);
   els.btnReducedMotion.setAttribute('aria-pressed', String(on));
   if (els.drwChkReducedMotion) {
     els.drwChkReducedMotion.checked = on;
   }
 }
 syncReducedMotionBtn();
+window.matchMedia('(prefers-reduced-motion: reduce)').addEventListener('change', syncReducedMotionBtn);
 els.btnReducedMotion.addEventListener('click', () => {
   sphere.setReducedMotion(!sphere.getReducedMotion());
   syncReducedMotionBtn();
@@ -5570,6 +5582,7 @@ document.querySelectorAll('.d-tab').forEach((tab) => {
 function setBackgroundInert(inert) {
   const targets = [
     document.getElementById('win-titlebar'),
+    els.taskPill,
     els.railLeft,
     els.railRight,
     document.getElementById('main-stage'),
@@ -5593,20 +5606,12 @@ function openDrawer(tabId = 'voice') {
   els.drawerBackdrop.hidden = false;
   els.drawer.hidden = false;
   switchDrawerTab(tabId, false);
-  requestAnimationFrame(() => {
-    els.drawerBackdrop.classList.add('is-open', 'show');
-    els.drawer.classList.add('is-open', 'open');
-    syncAllLiquidSliders(false);
-  });
+  els.drawerBackdrop.classList.add('is-open', 'show');
+  els.drawer.classList.add('is-open', 'open');
   setBackgroundInert(true);
   els.btnPresets.setAttribute('aria-expanded', 'true');
   refreshBreezeVoices();
-  const focusables = getDrawerFocusable();
-  if (focusables.length > 0) {
-    focusables[0].focus();
-  } else {
-    els.fName.focus();
-  }
+  els.btnCloseDrawer.focus({ preventScroll: true });
 }
 
 function closeDrawer() {
