@@ -185,18 +185,9 @@ class Probe(Scenario):
     def mark(self, name):
         self.times.setdefault(name, time.perf_counter_ns())
 
-    def measure(self, bridge_cls, source, phase):
-        self.times, self.requests, self.feedback_ns, self.dispatch_ns = {}, [], None, None
-        self.calls.clear()
-        uia = phase in ('cold', 'warm')
-        tag = ' @uia {"name":"中文唯一","control_type":"button"}' if uia else ''
-        self.lines = iter([f'click 111 222{tag}\ndone ok\n'])
-        before = gui._uia_worker._proc
-        assert (before is not None) == (phase == 'warm')
+    def drive(self, bridge_cls, source, goal):
+        """Shared B4/D0 input and async worker boundaries; callers inject transport."""
         done = threading.Event()
-        goal = '点击中文唯一按钮'
-        if phase == 'visual':
-            goal = '查看设置'
         bridge = object.__new__(bridge_cls)
         bridge._t0 = time.monotonic()
         noop = lambda *a, **kw: None
@@ -208,7 +199,7 @@ class Probe(Scenario):
         bridge.allow_chat, bridge.auto_send_on_release, bridge.chat_policy_revision = True, True, 1
         bridge.epoch = SimpleNamespace(lock=threading.RLock(), value=1, next=lambda: 1)
         bridge.thinking_filler = SimpleNamespace(cancel_warm=noop)
-        bridge.speculative_early_act = SimpleNamespace(feed_partial=noop)
+        bridge.speculative_early_act = SimpleNamespace(feed_partial=noop, reset_turn=noop)
         bridge._close_mic = bridge._clear_audio_queue_locked = bridge._cancel_aborts = noop
         bridge._maybe_apply_verbal_habit = bridge._append_session_log = bridge._abort_live_breeze_stream = noop
         bridge._emit_state = bridge._record_telemetry = noop
@@ -216,22 +207,40 @@ class Probe(Scenario):
         bridge._emit_turn = lambda *a, **kw: self.mark('feedback')
         bridge._broadcast_json = lambda event: self.mark(event['type'])
         bridge.desktop_actions, bridge.gui_agent = self, self.manager
-        bridge._notify_fg_gui_idle = done.set
+
+        def idle():
+            self.mark('idle')
+            done.set()
+
+        bridge._notify_fg_gui_idle = idle
 
         def tool(text):
             bridge._on_live_tool_call('fixture', gui.OPERATE_DESKTOP_TOOL_NAME, {'goal': text, 'scope': 'window'})
 
         bridge._live_client = SimpleNamespace(connect=lambda: (True, ''), send_text_turn=tool, is_connected=False)
+        self.mark('input')
+        if source == 'text':
+            bridge.submit_text_input(goal)
+        else:
+            bridge._on_live_input_transcription(goal, finished=True)
+            tool(goal)
+        assert done.wait(5)
+
+    def measure(self, bridge_cls, source, phase):
+        self.times, self.requests, self.feedback_ns, self.dispatch_ns = {}, [], None, None
+        self.calls.clear()
+        uia = phase in ('cold', 'warm')
+        tag = ' @uia {"name":"中文唯一","control_type":"button"}' if uia else ''
+        self.lines = iter([f'click 111 222{tag}\ndone ok\n'])
+        before = gui._uia_worker._proc
+        assert (before is not None) == (phase == 'warm')
+        goal = '点击中文唯一按钮'
+        if phase == 'visual':
+            goal = '查看设置'
         with (patch.object(gui, 'open_abortable_http', self.post),
               patch.object(gui._uia_worker, 'query', self.query),
               patch.object(gui.subprocess, 'Popen', self.spawn)):
-            self.mark('input')
-            if source == 'text':
-                bridge.submit_text_input(goal)
-            else:
-                bridge._on_live_input_transcription(goal, finished=True)
-                tool(goal)
-            assert done.wait(5)
+            self.drive(bridge_cls, source, goal)
         [[step]] = self.calls
         assert bool(step.get('uia_resolved')) == uia and len(self.requests) == 1
         if phase != 'cold':

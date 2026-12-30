@@ -167,7 +167,9 @@ class MockDodgeDesktopExecutor:
     def click_at(self, x: int, y: int, *, button: str = "left", is_aborted: Callable[[], bool]) -> Dict[str, Any]:
         self.call_sequence.append(f"click:({int(x)},{int(y)}):{button}")
         if self.fail_click_with_exc:
+            self.cursor = (-80, 77)  # user moved while the adapter failed
             raise RuntimeError("simulated_click_boom")
+        self.cursor = (int(x), int(y))
         rec = {"ok": True, "x": int(x), "y": int(y), "button": button}
         self.clicks.append(rec)
         return dict(rec)
@@ -203,6 +205,7 @@ def _start_mock_cpa_server() -> Tuple[HTTPServer, str, Dict[str, Any]]:
     state: Dict[str, Any] = {
         "requests": [],
         "force_responses_only": False,
+        "force_chat_only": False,
         "round_counter": 0,
     }
 
@@ -222,6 +225,14 @@ def _start_mock_cpa_server() -> Tuple[HTTPServer, str, Dict[str, Any]]:
 
             if self.path.endswith("/chat/completions") and state["force_responses_only"]:
                 resp_bytes = json.dumps({"error": {"message": "Please use /v1/responses endpoint"}}).encode("utf-8")
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp_bytes)))
+                self.end_headers()
+                self.wfile.write(resp_bytes)
+                return
+            if self.path.endswith("/responses") and state["force_chat_only"]:
+                resp_bytes = json.dumps({"error": {"message": "Responses endpoint not found"}}).encode("utf-8")
                 self.send_response(404)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(resp_bytes)))
@@ -465,9 +476,9 @@ def test_bug2_parasite_auto_dodge() -> None:
         assert exec_boom.call_sequence == [
             "SW_HIDE:9001",
             "click:(320,180):left",
-            "restore_cursor:(1500,900)",
             "SW_SHOWNOACTIVATE:9001",
         ], exec_boom.call_sequence
+        assert exec_boom.cursor == (-80, 77)
         assert 9001 not in exec_boom.hidden_hwnds
 
         # Case C: Pure click on parasite with NO business window underneath -> blocked with protected_window (0 hide, 0 click)!
@@ -636,27 +647,40 @@ def test_openai_cpa_terra_provider_and_probe() -> None:
             assert disk_json["gui_agent"]["openai_model"] == "gpt-6.1-terra"
             assert disk_json["gui_agent"]["reasoning_effort"] == "none"
 
-            # Run full 2-round visual loop over loopback /v1/chat/completions
+            # Run full 2-round visual loop: auto prefers /v1/responses for gpt-6.1-terra & chains previous_response_id
+            res_auto = ga.run_goal("点击 Muse 搜索框")
+            assert res_auto["ok"] is True and res_auto["status"] == "done" and res_auto["rounds"] == 2, res_auto
+            assert res_auto["model_used"] == "gpt-6.1-terra", res_auto
+            assert len(exec_mock.clicks) == 1
+            assert any(r["path"].endswith("/responses") and r["auth"] == f"Bearer {secret_tok}" for r in mock_state["requests"])
+            resp_req = next(r["body"] for r in mock_state["requests"] if r["path"].endswith("/responses"))
+            assert resp_req["model"] == "gpt-6.1-terra"
+            assert resp_req["input"][0]["content"][1]["type"] == "input_image"
+            assert resp_req["reasoning"] == {"effort": "none"}
+            assert resp_req["service_tier"] == "fast"
+            assert ga.snapshot()["stats"]["responses_chain_hits"] >= 1
+
+            # Verify auto-fallback to /v1/chat/completions when /responses returns 404!
+            mock_state["force_chat_only"] = True
+            mock_state["round_counter"] = 0
+            mock_state["requests"].clear()
             res = ga.run_goal("点击 Muse 搜索框")
             assert res["ok"] is True and res["status"] == "done" and res["rounds"] == 2, res
-            assert res["model_used"] == "gpt-6.1-terra", res
-            assert len(exec_mock.clicks) == 1
             assert any(r["path"].endswith("/chat/completions") and r["auth"] == f"Bearer {secret_tok}" for r in mock_state["requests"])
-            first_req_body = mock_state["requests"][0]["body"]
-            assert first_req_body["model"] == "gpt-6.1-terra"
-            assert first_req_body["reasoning_effort"] == "none"
-            assert first_req_body["service_tier"] == "fast"
+            chat_req_body = next(r["body"] for r in mock_state["requests"] if r["path"].endswith("/chat/completions"))
+            assert chat_req_body["model"] == "gpt-6.1-terra"
+            assert chat_req_body["reasoning_effort"] == "none"
+            assert chat_req_body["service_tier"] == "fast"
 
             # Verify auto-fallback to /v1/responses when /chat/completions returns 404!
+            mock_state["force_chat_only"] = False
             mock_state["force_responses_only"] = True
             mock_state["round_counter"] = 0
             mock_state["requests"].clear()
+            ga.update_config(openai_api_format="auto")
             res_r = ga.run_goal("点击 Muse 搜索框")
             assert res_r["ok"] is True and res_r["status"] == "done" and res_r["rounds"] == 2, res_r
             assert any(r["path"].endswith("/responses") for r in mock_state["requests"]), mock_state["requests"]
-            resp_req = next(r["body"] for r in mock_state["requests"] if r["path"].endswith("/responses"))
-            assert resp_req["input"][0]["content"][1]["type"] == "input_image"
-            assert resp_req["reasoning"] == {"effort": "none"}
 
             # Verify minimal text connectivity probe
             probe = ga.test_connectivity()

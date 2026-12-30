@@ -446,7 +446,7 @@ def run_unit_tests() -> None:
     assert "clear_first" in act_step_props and act_step_props["clear_first"]["type"] == "BOOLEAN", act_step_props
 
     live_decls = build_live_tool_declarations()
-    assert len(live_decls) == 5, [d["name"] for d in live_decls]
+    assert len(live_decls) == 6, [d["name"] for d in live_decls]
     for required_phrase in ("operate_desktop", "look_at_screen", "dispatch_to_orca", "confirmation_token"):
         assert required_phrase in GEMINI_LIVE_SYSTEM_PROMPT, f"Missing '{required_phrase}' in GEMINI_LIVE_SYSTEM_PROMPT"
 

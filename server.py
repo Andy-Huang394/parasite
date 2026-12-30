@@ -75,6 +75,7 @@ class CompanionServer:
         speculative_early_act_config_path: Optional[Path] = None,
         speculative_debounce_ms: int = 220,
         user_habits_config_path: Optional[Path] = None,
+        skill_teaching_config_path: Optional[Path] = None,
         focus_prefs_path: Optional[Path] = None,
         smart_turn_model_path: Optional[Path] = None,
         skip_smart_turn_warm: bool = False,
@@ -142,6 +143,7 @@ class CompanionServer:
             speculative_early_act_config_path=speculative_early_act_config_path,
             speculative_debounce_ms=speculative_debounce_ms,
             user_habits_config_path=user_habits_config_path,
+            skill_teaching_config_path=skill_teaching_config_path,
             focus_prefs_path=focus_prefs_path,
             smart_turn_model_path=smart_turn_model_path,
             skip_smart_turn_warm=skip_smart_turn_warm,
@@ -675,6 +677,50 @@ class CompanionServer:
         except ValueError as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
+    async def _handle_get_skill_teaching(self, request: web.Request) -> web.Response:
+        self._require_local_origin(request)
+        return web.json_response({"ok": True, **self.bridge.get_skill_teaching_snapshot()})
+
+    async def _handle_skill_teaching(self, request: web.Request) -> web.Response:
+        self._require_local_origin(request)
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "json object required"}, status=400)
+        if any(str(k).strip().lower() == "source" for k in body.keys()):
+            return web.json_response({"ok": False, "error": "技能学习接口不接受外部来源。"}, status=400)
+        try:
+            res = await asyncio.to_thread(self.bridge.handle_skill_teaching_action, body)
+            return web.json_response(res)
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def _handle_get_skill_library(self, request: web.Request) -> web.Response:
+        self._require_local_origin(request)
+        return web.json_response({"ok": True, **self.bridge.get_skill_library_snapshot()})
+
+    async def _handle_skill_library(self, request: web.Request) -> web.Response:
+        self._require_local_origin(request)
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "json object required"}, status=400)
+        if any(str(k).strip().lower() == "source" for k in body.keys()):
+            return web.json_response({"ok": False, "error": "个人技能库接口不接受外部来源。"}, status=400)
+        try:
+            res = await asyncio.to_thread(self.bridge.handle_skill_library_action, body)
+            return web.json_response(res)
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
     async def _handle_get_audio_purifier(self, request: web.Request) -> web.Response:
         return web.json_response({"ok": True, **self.bridge.get_audio_purifier_snapshot()})
 
@@ -803,14 +849,19 @@ class CompanionServer:
                 res = await asyncio.to_thread(self.bridge.emergency_stop_desktop, reason)
                 return web.json_response({"ok": True, **res})
             if action == "clear_emergency_stop" or body.get("clear_emergency_stop") is True:
-                await asyncio.to_thread(self.bridge.desktop_actions.clear_emergency_stop)
-                await asyncio.to_thread(self.bridge.speculative_early_act.clear_emergency_stop)
+                await asyncio.to_thread(self.bridge.clear_desktop_emergency_stop)
                 snap = self.bridge.get_desktop_control_snapshot()
                 return web.json_response({"ok": True, **snap})
             if action == "reset_click_budget":
                 prev = await asyncio.to_thread(self.bridge.desktop_actions.reset_turn_click_budget, "manual_api")
                 snap = self.bridge.get_desktop_control_snapshot()
                 return web.json_response({"ok": True, "previous_click_count": prev, **snap})
+            if action == "reset_gui_token_usage" or body.get("reset_gui_token_usage") is True:
+                res = await asyncio.to_thread(
+                    self.bridge.reset_gui_token_usage,
+                    str(body.get("reason") or "manual_api"),
+                )
+                return web.json_response({"ok": True, **res["desktop_control"], **res})
             spec_dict = body.get("speculative_early_act") if isinstance(body.get("speculative_early_act"), dict) else {}
             spec_enabled = (
                 body.get("speculative_early_act_enabled")
@@ -1095,7 +1146,19 @@ class CompanionServer:
         self._require_local_origin(request)
         ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
         await ws.prepare(request)
+        memory = self.bridge.screen_vision.memory
+        skill_teaching = getattr(self.bridge, "skill_teaching", None)
+        skill_library = getattr(self.bridge, "skill_library", None)
+        memory_seq = 0
+        skill_seq = 0
+        lib_seq = 0
         with self._clients_lock:
+            if self._clients:
+                memory.end()  # the capture source is shared, so fail closed with multiple UIs
+                if skill_teaching is not None:
+                    skill_teaching.revoke_and_clear(reason="multiple_ui_clients")
+                if skill_library is not None:
+                    skill_library.revoke_and_clear(reason="multiple_ui_clients")
             self._clients.add(ws)
 
         snap = await self._snapshot()
@@ -1119,7 +1182,58 @@ class CompanionServer:
                 action = cmd.get("type")
                 raw_seq = cmd.get("hotkey_seq")
                 hotkey_seq = raw_seq if type(raw_seq) is int else None
-                if action == "mic_down" and self._capture_ws is None:
+                if action == "visual_memory":
+                    # Direct same-origin reply only. No HTTP fallback, broadcast, chat or tool route.
+                    op = cmd.get("op")
+                    seq = cmd.get("seq")
+                    if (request.headers.get("Origin") != f"http://{request.host}"
+                            or op not in ("enable", "disable", "clear", "status", "ask")
+                            or type(seq) is not int or not memory_seq < seq < 2**53
+                            or set(cmd) != {"type", "op", "seq", "confirmed"}
+                            or cmd["confirmed"] is not (op == "enable")):
+                        continue
+                    memory_seq = seq
+                    if op in ("clear", "disable"):
+                        memory.end()
+                    # Older UIs cannot opt desktop crops into action-local history.
+                    await ws.send_str(json.dumps({"type": "visual_memory", "seq": seq, "enabled": False, "count": 0}))
+                elif action == "skill_teaching":
+                    seq = cmd.get("seq")
+                    if (
+                        request.headers.get("Origin") != f"http://{request.host}"
+                        or type(seq) is not int
+                        or not skill_seq < seq < 2**53
+                        or any(str(k).strip().lower() == "source" for k in cmd.keys())
+                        or skill_teaching is None
+                    ):
+                        continue
+                    skill_seq = seq
+                    try:
+                        res = await asyncio.to_thread(self.bridge.handle_skill_teaching_action, cmd)
+                        await ws.send_str(json.dumps({"type": "skill_teaching", "seq": seq, **res}, ensure_ascii=False))
+                    except ValueError as exc:
+                        await ws.send_str(
+                            json.dumps({"type": "skill_teaching", "seq": seq, "ok": False, "error": str(exc)}, ensure_ascii=False)
+                        )
+                elif action == "skill_library":
+                    seq = cmd.get("seq")
+                    if (
+                        request.headers.get("Origin") != f"http://{request.host}"
+                        or type(seq) is not int
+                        or not lib_seq < seq < 2**53
+                        or any(str(k).strip().lower() == "source" for k in cmd.keys())
+                        or skill_library is None
+                    ):
+                        continue
+                    lib_seq = seq
+                    try:
+                        res = await asyncio.to_thread(self.bridge.handle_skill_library_action, cmd)
+                        await ws.send_str(json.dumps({"type": "skill_library", "seq": seq, **res}, ensure_ascii=False))
+                    except ValueError as exc:
+                        await ws.send_str(
+                            json.dumps({"type": "skill_library", "seq": seq, "ok": False, "error": str(exc)}, ensure_ascii=False)
+                        )
+                elif action == "mic_down" and self._capture_ws is None:
                     if hotkey_seq is not None and (
                         hotkey_seq == capture_hotkey_seq or hotkey_seq in completed_hotkey_seqs
                     ):
@@ -1444,6 +1558,11 @@ class CompanionServer:
                         self.bridge.emergency_stop_desktop,
                         str(cmd.get("reason") or "manual_emergency_stop"),
                     )
+                elif action == "reset_gui_token_usage":
+                    await asyncio.to_thread(
+                        self.bridge.reset_gui_token_usage,
+                        str(cmd.get("reason") or "manual_ws"),
+                    )
                 elif action == "select_desktop_window":
                     sub_act = str(cmd.get("sub_action") or "select").strip().lower()
                     sel_tok = str(cmd.get("selection_token") or "").strip()
@@ -1586,6 +1705,11 @@ class CompanionServer:
                 elif action == "ping":
                     await ws.send_str(json.dumps({"type": "pong"}))
         finally:
+            memory.end()
+            if skill_teaching is not None:
+                skill_teaching.revoke_and_clear(reason="ws_disconnected")
+            if skill_library is not None:
+                skill_library.revoke_and_clear(reason="ws_disconnected")
             release_canceled.set()
             if self._capture_ws is ws:
                 try:
@@ -1739,6 +1863,13 @@ class CompanionServer:
         return web.json_response(self.bridge.get_telemetry())
 
     async def close_clients(self) -> None:
+        self.bridge.screen_vision.memory.end()
+        skill_teaching = getattr(self.bridge, "skill_teaching", None)
+        if skill_teaching is not None:
+            skill_teaching.revoke_and_clear(reason="clients_closed")
+        skill_library = getattr(self.bridge, "skill_library", None)
+        if skill_library is not None:
+            skill_library.revoke_and_clear(reason="clients_closed")
         with self._clients_lock:
             targets = list(self._clients)
         for ws in targets:
@@ -1782,6 +1913,10 @@ class CompanionServer:
         app.router.add_get("/api/gemini_live/models", self._handle_discover_gemini_live_models)
         app.router.add_get("/api/user_habits", self._handle_get_user_habits)
         app.router.add_post("/api/user_habits", self._handle_set_user_habits)
+        app.router.add_get("/api/skill_teaching", self._handle_get_skill_teaching)
+        app.router.add_post("/api/skill_teaching", self._handle_skill_teaching)
+        app.router.add_get("/api/skill_library", self._handle_get_skill_library)
+        app.router.add_post("/api/skill_library", self._handle_skill_library)
         app.router.add_get("/api/audio_purifier", self._handle_get_audio_purifier)
         app.router.add_post("/api/audio_purifier", self._handle_set_audio_purifier)
         app.router.add_post("/api/audio_purifier/enroll", self._handle_enroll_audio_purifier)

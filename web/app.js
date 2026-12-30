@@ -1,5 +1,6 @@
 import { createDualLayerSphere } from '/static/sphere.js';
 import { createPcmAudioPlayer } from '/static/audio-player.js';
+import { bindVisualMemory } from '/static/visual-memory.js';
 
 const STATE_META = {
   idle: {
@@ -93,6 +94,8 @@ const els = {
   btnConnStatus: document.getElementById('btn-conn-status'),
   connLabel: document.getElementById('conn-label'),
   metaLatencyBadge: document.getElementById('meta-latency-badge'),
+  btnGuiTokens: document.getElementById('btn-gui-tokens'),
+  guiTokensVal: document.getElementById('gui-tokens-val'),
   taskPill: document.getElementById('task-pill'),
   taskPillText: document.getElementById('task-pill-text'),
   taskPillMeta: document.getElementById('task-pill-meta'),
@@ -360,7 +363,12 @@ const els = {
   liveVoiceOutputSeg: document.getElementById('live-voice-output-seg'),
   btnLiveOutputNative: document.getElementById('btn-live-output-native'),
   btnLiveOutputBreeze: document.getElementById('btn-live-output-breeze'),
+  drwLiveNativeVoiceRow: document.getElementById('drw-live-native-voice-row'),
   drwLiveBreezeVoiceRow: document.getElementById('drw-live-breeze-voice-row'),
+  drwLiveAdvDetails: document.getElementById('drw-live-adv-details'),
+  drwVoiceAdvDetails: document.getElementById('drw-voice-adv-details'),
+  drwControlAdvDetails: document.getElementById('drw-control-adv-details'),
+  drwDevDiagDetails: document.getElementById('drw-dev-diag-details'),
   drwSelLiveBreezeVoice: document.getElementById('drw-sel-live-breeze-voice'),
   drwBtnLiveBreezeAudition: document.getElementById('drw-btn-live-breeze-audition'),
   drwLiveBreezeVoiceName: document.getElementById('drw-live-breeze-voice-name'),
@@ -400,6 +408,7 @@ const els = {
   drwSelGuiProvider: document.getElementById('drw-sel-gui-provider'),
   drwGuiGeminiPanel: document.getElementById('drw-gui-gemini-panel'),
   drwGuiOpenaiPanel: document.getElementById('drw-gui-openai-panel'),
+  drwGuiOpenaiAdvPanel: document.getElementById('drw-gui-openai-adv-panel'),
   drwSelGuiModel: document.getElementById('drw-sel-gui-model'),
   drwFGuiOpenaiBaseUrl: document.getElementById('drw-f-gui-openai-base-url'),
   drwSelGuiOpenaiModelPreset: document.getElementById('drw-sel-gui-openai-model-preset'),
@@ -415,6 +424,9 @@ const els = {
   drwBtnDesktopEmergencyStop: document.getElementById('drw-btn-desktop-emergency-stop'),
   desktopActionStatusBar: document.getElementById('desktop-action-status-bar'),
   desktopActionStatusText: document.getElementById('desktop-action-status-text'),
+  drwGuiTokenBar: document.getElementById('drw-gui-token-bar'),
+  drwGuiTokenSummary: document.getElementById('drw-gui-token-summary'),
+  drwBtnResetGuiTokens: document.getElementById('drw-btn-reset-gui-tokens'),
   btnScreenVision: document.getElementById('btn-screen-vision'),
   orbVisionIndicator: document.getElementById('orb-vision-indicator'),
   orbMenuScreenWatch: document.getElementById('orb-menu-screen-watch'),
@@ -455,6 +467,10 @@ let lastDesktopActionEvent = null;
 let pendingWindowDisambiguation = null;
 let windowDisambigExpireTimer = null;
 let screenVisionState = null;
+const visualMemory = bindVisualMemory(() => {
+  openDrawer('chat');
+  els.screenVisionCard?.scrollIntoView({ block: 'nearest' });
+});
 let screenVisionEventsCount = 0;
 let lastScreenVisionEvent = null;
 let audioPurifierState = null;
@@ -824,11 +840,15 @@ function renderTitlebarMeta() {
     }
   }
   if (els.metaModelBadge) {
-    const ttsTag = ttsGenerationMode?.mode === 'expressive' ? 'exp' : 'fast';
-    const brainTag = dualBrainState?.effective_active
-      ? 'dual'
-      : (chatBackend === 'orca' ? 'orca' : chatBackend);
-    els.metaModelBadge.textContent = `${ttsTag} · ${brainTag}`;
+    if (voiceEngineMode === 'gemini_live') {
+      els.metaModelBadge.textContent = liveVoiceOutputMode === 'local_breeze' ? 'live · breeze' : 'live';
+    } else {
+      const ttsTag = ttsGenerationMode?.mode === 'expressive' ? 'exp' : 'fast';
+      const brainTag = dualBrainState?.effective_active
+        ? ' · dual'
+        : (chatBackend !== 'orca' ? ` · ${chatBackend}` : '');
+      els.metaModelBadge.textContent = `${ttsTag}${brainTag}`;
+    }
   }
 }
 
@@ -1407,7 +1427,18 @@ async function handleDoNotDisturbToggle(nextEnabled) {
 
 els.drwChkDoNotDisturb?.addEventListener('change', () => handleDoNotDisturbToggle(els.drwChkDoNotDisturb.checked));
 
-els.btnConnStatus?.addEventListener('click', () => openDrawer('diag'));
+els.btnConnStatus?.addEventListener('click', () => {
+  openDrawer('diag');
+  if (els.drwDevDiagDetails) {
+    els.drwDevDiagDetails.open = true;
+    requestAnimationFrame(() => {
+      els.drwDevDiagDetails?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+  }
+});
+els.btnGuiTokens?.addEventListener('click', () => {
+  openDrawer('chat');
+});
 els.btnTaskJump?.addEventListener('click', focusOrcaNow);
 els.railBtnFocusOrca?.addEventListener('click', focusOrcaNow);
 els.railBtnStop?.addEventListener('click', () => triggerStop());
@@ -1596,7 +1627,9 @@ function applyUiState(state, detail, { generation = currentGeneration, phase = '
     els.engineStateBadge.textContent = engineLabels[safeState] || '本机就绪';
   }
   if (els.connLabel) {
-    els.connLabel.textContent = safeState === 'error' ? '已断联' : 'Orca';
+    const isErr = safeState === 'error';
+    els.connLabel.hidden = !isErr;
+    els.connLabel.textContent = isErr ? '已断联' : '';
   }
   if (!['recording', 'speaking'].includes(safeState)) updateTelemetry();
   els.genTag.textContent = `G${currentGeneration}`;
@@ -1697,9 +1730,6 @@ function sanitizeSafeSavedVoice(raw) {
 }
 
 function renderVoiceLibraryList() {
-  if (!els.voiceLibraryList || !els.voiceLibraryMeta) return;
-  const selected = (els.fVoiceId.value || '').trim();
-
   if (els.voiceLibraryError && els.voiceLibraryErrorText) {
     if (voicesFetchError) {
       els.voiceLibraryErrorText.textContent = voicesFetchError;
@@ -1709,6 +1739,8 @@ function renderVoiceLibraryList() {
       els.voiceLibraryError.hidden = true;
     }
   }
+  if (!els.voiceLibraryList || !els.voiceLibraryMeta) return;
+  const selected = (els.fVoiceId.value || '').trim();
 
   els.voiceLibraryList.replaceChildren();
   if (voicesFetchError) {
@@ -2768,6 +2800,7 @@ function connectWs() {
             max_rounds: Number(msg.gui_agent.max_rounds || desktopControlState.gui_agent?.max_rounds || 6),
             current_model: msg.gui_agent.model || desktopControlState.gui_agent?.primary_model || '',
             current_goal: msg.gui_agent.goal || '',
+            ...(msg.gui_agent.token_usage ? { token_usage: msg.gui_agent.token_usage } : {}),
           },
         };
         syncDesktopControlUi(desktopControlState);
@@ -3162,6 +3195,7 @@ function connectWs() {
   };
 
   ws.onclose = () => {
+    visualMemory.reset();
     releasedCapture = false;
     activeHotkeySeq = null;
     if (heldBy) {
@@ -3260,6 +3294,7 @@ function triggerStop(reason = '已停止本地录播（不取消已交给 Orca �
     sphere.snapZero();
   }
   applyUiState('stopped', reason, { generation: currentGeneration, energyReset: true });
+  visualMemory.reset();
   sendWs({ type: 'stop', reason });
 }
 
@@ -3295,6 +3330,10 @@ els.quickTextForm?.addEventListener('submit', (e) => {
   if (!els.quickTextInput) return;
   const val = els.quickTextInput.value.trim();
   if (!val) return;
+  if (visualMemory.followUp(e, val)) {
+    els.quickTextInput.value = '';
+    return;
+  }
   // Local form only: never parse model output, transcription, or GUI tool arguments.
   if (/^\/take_note/i.test(val)) {
     const match = /^\/take_note\s+([^:：]+)[:：](.+)$/i.exec(val);
@@ -4298,10 +4337,14 @@ function syncVoiceEngineUi(mode, glState, { forceInputs = false, animate = false
   const nextLiveOut = geminiLiveState?.live_voice_output === 'local_breeze' ? 'local_breeze' : 'gemini_native';
   liveVoiceOutputMode = nextLiveOut;
 
+  if (els.drwLiveNativeVoiceRow) {
+    els.drwLiveNativeVoiceRow.hidden = nextLiveOut === 'local_breeze';
+  }
   if (els.drwLiveBreezeVoiceRow) {
     els.drwLiveBreezeVoiceRow.hidden = nextLiveOut !== 'local_breeze';
   }
   renderLiveBreezeVoiceSelect(activeBreezeVoice);
+  renderTitlebarMeta();
 
   if (els.drwLiveBreezeVoiceName) {
     els.drwLiveBreezeVoiceName.textContent = activeBreezeVoice
@@ -4702,7 +4745,14 @@ els.drwSelLiveModelPreset?.addEventListener('change', () => {
   geminiLiveDirty = true;
 });
 
-for (const inp of [els.drwFLiveModel, els.drwSelLiveVoice, els.drwSelLiveThinking, els.drwFLiveApiKeyEnv, els.drwFLiveApiKey]) {
+els.drwSelLiveVoice?.addEventListener('change', () => {
+  const voiceName = (els.drwSelLiveVoice?.value || 'Puck').trim();
+  const optimistic = { ...(geminiLiveState || {}), voice_name: voiceName };
+  syncVoiceEngineUi(voiceEngineMode, optimistic, { animate: false });
+  applyVoiceEngineUpdate({ voice_engine_mode: voiceEngineMode, voice_name: voiceName }, { silentMsg: false });
+});
+
+for (const inp of [els.drwFLiveModel, els.drwSelLiveThinking, els.drwFLiveApiKeyEnv, els.drwFLiveApiKey]) {
   inp?.addEventListener('input', () => { geminiLiveDirty = true; });
   inp?.addEventListener('change', () => { geminiLiveDirty = true; });
 }
@@ -4758,8 +4808,119 @@ function syncGuiProviderPanelVisibility(provider) {
   if (els.drwGuiOpenaiPanel) {
     els.drwGuiOpenaiPanel.hidden = !isOpenai;
   }
+  if (els.drwGuiOpenaiAdvPanel) {
+    els.drwGuiOpenaiAdvPanel.hidden = !isOpenai;
+  }
   if (els.drwBtnSaveGuiEngine) {
     els.drwBtnSaveGuiEngine.hidden = !isOpenai;
+  }
+}
+
+let lastGuiTokenTotal = 0;
+let lastGuiTokenCalls = 0;
+let guiTokenPulseTimer = null;
+
+function formatCompactTokens(val) {
+  const n = Math.max(0, Math.round(Number(val) || 0));
+  if (n < 1000) return String(n);
+  if (n < 1000000) {
+    const k = n / 1000;
+    const str = k >= 100 ? k.toFixed(0) : k.toFixed(1).replace(/\.0$/, '');
+    return `${str}k`;
+  }
+  const m = n / 1000000;
+  const str = m >= 10 ? m.toFixed(1).replace(/\.0$/, '') : m.toFixed(2).replace(/\.?0+$/, '');
+  return `${str}M`;
+}
+
+function formatExactTokens(val) {
+  return Math.max(0, Math.round(Number(val) || 0)).toLocaleString('en-US');
+}
+
+function syncGuiTokenUsageUi(tokenUsage) {
+  const tu = tokenUsage && typeof tokenUsage === 'object' ? tokenUsage : null;
+  const sess = tu?.session && typeof tu.session === 'object' ? tu.session : {};
+  const last = tu?.last_task && typeof tu.last_task === 'object' ? tu.last_task : {};
+  const inTok = Math.max(0, Math.round(Number(sess.input_tokens) || 0));
+  const cachedTok = Math.max(0, Math.round(Number(sess.cached_tokens) || 0));
+  const outTok = Math.max(0, Math.round(Number(sess.output_tokens) || 0));
+  const reasonTok = Math.max(0, Math.round(Number(sess.reasoning_tokens) || 0));
+  const totalTok = Math.max(0, Math.round(Number(sess.total_tokens) || 0));
+  const calls = Math.max(0, Math.round(Number(sess.calls) || 0));
+  const reportedCalls = Math.max(0, Math.round(Number(sess.reported_calls) || 0));
+  const unreportedCalls = Math.max(0, Math.round(Number(sess.unreported_calls) || 0));
+  const cacheRateNum = Number.isFinite(Number(sess.cache_hit_rate))
+    ? Math.max(0, Math.min(100, Number(sess.cache_hit_rate)))
+    : (inTok > 0 ? Math.min(100, (cachedTok / inTok) * 100) : 0);
+  const cacheRateText = `${cacheRateNum.toFixed(cacheRateNum >= 10 || cacheRateNum === 0 ? 0 : 1)}%`;
+
+  const lastTotal = Math.max(0, Math.round(Number(last.total_tokens) || 0));
+  const lastIn = Math.max(0, Math.round(Number(last.input_tokens) || 0));
+  const lastCached = Math.max(0, Math.round(Number(last.cached_tokens) || 0));
+  const lastOut = Math.max(0, Math.round(Number(last.output_tokens) || 0));
+  const lastRounds = Math.max(0, Math.round(Number(last.rounds) || 0));
+  const lastGoal = String(last.goal || '').trim();
+  const lastModel = String(last.model || '').trim();
+
+  const hasUsage = totalTok > 0 || calls > 0 || lastTotal > 0;
+  const increased = totalTok > lastGuiTokenTotal || calls > lastGuiTokenCalls;
+  lastGuiTokenTotal = totalTok;
+  lastGuiTokenCalls = calls;
+
+  if (els.guiTokensVal) {
+    els.guiTokensVal.textContent = formatCompactTokens(totalTok);
+  }
+  if (els.btnGuiTokens) {
+    els.btnGuiTokens.dataset.hasUsage = String(hasUsage);
+    const lines = [
+      'GUI 视觉模型 Token 统计（点击打开操控明细）',
+      `本会话：总计 ${formatExactTokens(totalTok)} · 输入 ${formatExactTokens(inTok)} · 缓存 ${formatExactTokens(cachedTok)} (${cacheRateNum.toFixed(1)}%) · 输出 ${formatExactTokens(outTok)}${reasonTok > 0 ? ` · 思考 ${formatExactTokens(reasonTok)}` : ''}`,
+      `调用次数：${calls} 次（已上报 ${reportedCalls} / 未上报 ${unreportedCalls}）`,
+    ];
+    if (lastGoal || lastTotal > 0 || lastRounds > 0) {
+      const taskMeta = [lastRounds > 0 ? `${lastRounds} 轮` : '', lastModel].filter(Boolean).join(' · ');
+      const goalLabel = lastGoal ? `${lastGoal.slice(0, 28)}${lastGoal.length > 28 ? '…' : ''}` : '最近任务';
+      lines.push(
+        `上次任务：${goalLabel}${taskMeta ? ` (${taskMeta})` : ''} · 总计 ${formatExactTokens(lastTotal)}（入 ${formatExactTokens(lastIn)} / 缓 ${formatExactTokens(lastCached)} / 出 ${formatExactTokens(lastOut)}）`
+      );
+    } else {
+      lines.push('上次任务：暂无记录');
+    }
+    const byModel = tu?.by_model && typeof tu.by_model === 'object' ? tu.by_model : null;
+    if (byModel) {
+      const mEntries = Object.entries(byModel);
+      if (mEntries.length > 0) {
+        const mText = mEntries
+          .slice(0, 4)
+          .map(([mName, mStat]) => `${mName}: ${formatCompactTokens(mStat?.total_tokens || 0)} (${Number(mStat?.calls || 0)}次)`)
+          .join(' | ');
+        lines.push(`按模型：${mText}`);
+      }
+    }
+    els.btnGuiTokens.title = lines.join('\n');
+    if (increased) {
+      els.btnGuiTokens.classList.remove('is-pulsing');
+      void els.btnGuiTokens.offsetWidth;
+      els.btnGuiTokens.classList.add('is-pulsing');
+      if (guiTokenPulseTimer) clearTimeout(guiTokenPulseTimer);
+      guiTokenPulseTimer = setTimeout(() => {
+        els.btnGuiTokens?.classList.remove('is-pulsing');
+        guiTokenPulseTimer = null;
+      }, 650);
+    }
+  }
+
+  if (els.drwGuiTokenBar) {
+    els.drwGuiTokenBar.dataset.hasUsage = String(hasUsage);
+  }
+  if (els.drwGuiTokenSummary) {
+    const unreportedSuffix = unreportedCalls > 0 && totalTok === 0 ? ` · 未上报 ${unreportedCalls}次` : '';
+    els.drwGuiTokenSummary.textContent =
+      `Token 总计 ${formatCompactTokens(totalTok)} · 输入 ${formatCompactTokens(inTok)} (缓存 ${cacheRateText}) · 输出 ${formatCompactTokens(outTok)} · 最近 ${formatCompactTokens(lastTotal)}${unreportedSuffix}`;
+    els.drwGuiTokenSummary.title = els.btnGuiTokens?.title || '';
+  }
+  if (els.drwBtnResetGuiTokens) {
+    els.drwBtnResetGuiTokens.disabled = !hasUsage;
   }
 }
 
@@ -4907,6 +5068,7 @@ function syncDesktopControlUi(dcState, explicitEvent = null) {
       }
     }
   }
+  syncGuiTokenUsageUi(ga?.token_usage || null);
   if (dcState.pending_window_selection && Array.isArray(dcState.pending_window_selection.candidates) && dcState.pending_window_selection.candidates.length >= 2) {
     renderWindowDisambiguation(dcState.pending_window_selection);
   } else if (pendingWindowDisambiguation && Number(dcState.pending_window_selection_count || 0) === 0) {
@@ -5070,6 +5232,12 @@ els.drwChkSpeculativeEarlyAct?.addEventListener('change', () => {
   applyDesktopControlUpdate({ speculative_early_act_enabled: Boolean(els.drwChkSpeculativeEarlyAct.checked) });
 });
 
+els.drwBtnResetGuiTokens?.addEventListener('click', async () => {
+  if (!els.drwBtnResetGuiTokens) return;
+  els.drwBtnResetGuiTokens.disabled = true;
+  await applyDesktopControlUpdate({ reset_gui_token_usage: true, reason: 'ui_reset_button' });
+});
+
 els.drwSelGuiModel?.addEventListener('change', () => {
   applyDesktopControlUpdate({ gui_primary_model: String(els.drwSelGuiModel.value || '').trim() });
 });
@@ -5094,11 +5262,19 @@ els.drwSelGuiProvider?.addEventListener('change', async () => {
   await applyDesktopControlUpdate(payload);
 });
 
-els.drwSelGuiOpenaiModelPreset?.addEventListener('change', () => {
+els.drwSelGuiOpenaiModelPreset?.addEventListener('change', async () => {
   const val = String(els.drwSelGuiOpenaiModelPreset.value || '');
-  if (val && val !== '__custom__' && els.drwFGuiOpenaiModel) {
-    els.drwFGuiOpenaiModel.value = val;
+  if (val === '__custom__') {
+    if (els.drwControlAdvDetails) els.drwControlAdvDetails.open = true;
+    if (els.drwGuiOpenaiAdvPanel) els.drwGuiOpenaiAdvPanel.hidden = false;
     guiEngineDirty = true;
+    requestAnimationFrame(() => els.drwFGuiOpenaiModel?.focus());
+    return;
+  }
+  if (val && els.drwFGuiOpenaiModel) {
+    els.drwFGuiOpenaiModel.value = val;
+    guiEngineDirty = false;
+    await applyDesktopControlUpdate({ gui_provider: 'openai_compat', gui_openai_model: val });
   }
 });
 
@@ -5557,21 +5733,27 @@ function switchDrawerTab(tabId, animate = true) {
   if (els.drawerTabs && activeTab && !els.drawer.hidden) {
     syncLiquidSlider(els.drawerTabs, activeTab, animate);
   }
-  if (tabId === 'voice' && els.ttsModeSeg && !els.drawer.hidden) {
-    const activeTts = els.ttsModeSeg.querySelector('.tts-mode-btn.active');
-    if (activeTts) syncLiquidSlider(els.ttsModeSeg, activeTts, false);
-  }
-  if (tabId === 'chat' && els.voiceEngineSeg && !els.drawer.hidden) {
-    const activeEngine = els.voiceEngineSeg.querySelector('.voice-engine-btn.active');
-    if (activeEngine) syncLiquidSlider(els.voiceEngineSeg, activeEngine, false);
-    if (els.liveVoiceOutputSeg && els.drwGeminiLivePanel && !els.drwGeminiLivePanel.hidden) {
-      const activeLiveOut = els.liveVoiceOutputSeg.querySelector('.live-voice-output-btn.active');
-      if (activeLiveOut) syncLiquidSlider(els.liveVoiceOutputSeg, activeLiveOut, false);
-    }
+  if (tabId === 'voice' && !els.drawer.hidden) {
+    requestAnimationFrame(() => {
+      if (els.voiceEngineSeg) {
+        const activeEngine = els.voiceEngineSeg.querySelector('.voice-engine-btn.active');
+        if (activeEngine) syncLiquidSlider(els.voiceEngineSeg, activeEngine, false);
+      }
+      if (els.liveVoiceOutputSeg && els.drwGeminiLivePanel && !els.drwGeminiLivePanel.hidden) {
+        const activeLiveOut = els.liveVoiceOutputSeg.querySelector('.live-voice-output-btn.active');
+        if (activeLiveOut) syncLiquidSlider(els.liveVoiceOutputSeg, activeLiveOut, false);
+      }
+      if (els.ttsModeSeg) {
+        const activeTts = els.ttsModeSeg.querySelector('.tts-mode-btn.active');
+        if (activeTts) syncLiquidSlider(els.ttsModeSeg, activeTts, false);
+      }
+    });
   }
   if (tabId === 'diag' && els.themeModeSeg && !els.drawer.hidden) {
-    const activeTheme = els.themeModeSeg.querySelector('.theme-mode-btn.active');
-    if (activeTheme) syncLiquidSlider(els.themeModeSeg, activeTheme, false);
+    requestAnimationFrame(() => {
+      const activeTheme = els.themeModeSeg.querySelector('.theme-mode-btn.active');
+      if (activeTheme) syncLiquidSlider(els.themeModeSeg, activeTheme, false);
+    });
   }
 }
 
@@ -5708,7 +5890,7 @@ function renderPresets(snapshot) {
     btn.dataset.presetId = p.id;
     btn.innerHTML = '<span class="preset-item-name"></span><span class="preset-item-meta"></span>';
     btn.querySelector('.preset-item-name').textContent = p.name;
-    btn.querySelector('.preset-item-meta').textContent = `${p.voice_id || '⚠未绑定音色'} · cfg ${p.cfg_scale} · seed ${p.seed}`;
+    btn.querySelector('.preset-item-meta').textContent = p.voice_id || '⚠ 未绑定音色';
     btn.addEventListener('click', async () => {
       fillPresetForm(p);
       await fetch(`/api/presets/${encodeURIComponent(p.id)}/activate`, { method: 'POST' });
@@ -5929,6 +6111,7 @@ els.btnRefreshVoices.addEventListener('click', refreshBreezeVoices);
 els.btnRetryVoices?.addEventListener('click', refreshBreezeVoices);
 
 els.btnNewPreset.addEventListener('click', () => {
+  if (els.drwVoiceAdvDetails) els.drwVoiceAdvDetails.open = true;
   editingPresetId = null;
   fillPresetForm({
     id: null,

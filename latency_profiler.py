@@ -14,6 +14,9 @@ the collapsed Settings Drawer diagnostics pane.
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass, field
+import math
+from statistics import median
 import threading
 import time
 from typing import Any, Deque, Dict, List, Optional
@@ -285,3 +288,93 @@ class TurnLatencyProfiler:
                 "recent_avg_ms": self._compute_averages_locked(),
                 "recent_turns": recent,
             }
+
+
+def gui_percentiles(samples):
+    """B4 convention: median and nearest-rank P95, excluding missing events only."""
+    values = sorted(v for v in samples if v is not None)
+    n = len(values)
+    return dict(n=n, p50=round(median(values), 4) if n else None,
+                p95=round(values[math.ceil(.95 * n) - 1], 4) if n else None)
+
+
+@dataclass
+class GuiTaskMetrics:
+    """Opt-in, single task / single writer. Never retain prompts, frames or model output."""
+
+    feedback_ms: Optional[float] = None
+    dispatch_ms: Optional[float] = None
+    interrupt_ms: Optional[float] = None
+    step_ms: List[float] = field(default_factory=list)
+    clicks: List[Optional[bool]] = field(default_factory=list)
+    dispatches_after_stop: int = 0
+    after_stop: int = 0
+    action_retries: int = 0
+    reported_done: bool = False
+    verified: Optional[bool] = None
+    requests: List[Dict[str, int]] = field(default_factory=list)
+    request_retries: int = 0
+    _last_round: Optional[int] = None
+
+    _plan_request: int = -1
+
+    def begin_request(self, round_idx: int, *, review: bool = False) -> None:
+        # A nested local review isn't a retry. Parent SSE can still yield usage afterwards.
+        if review:
+            self.requests.append({})
+            return
+        self._plan_request = len(self.requests)
+        # Same round: parameter retry, endpoint negotiation or model failover.
+        self.request_retries += int(round_idx == self._last_round)
+        self._last_round = round_idx
+        self.requests.append({})
+
+    def observe_usage(self, event: Any, *, review: bool = False) -> None:
+        # Cumulative usage can be repeated on many SSE chunks. Keep the last
+        # available value per field per POST, never infer totals or read ahead.
+        if not isinstance(event, dict) or not self.requests:
+            return
+        response = event.get("response")
+        usage = event.get("usageMetadata") or event.get("usage")
+        if not usage and isinstance(response, dict):
+            usage = response.get("usage")
+        if not isinstance(usage, dict):
+            return
+        for name, keys in (
+            ("input", ("promptTokenCount", "prompt_tokens", "input_tokens")),
+            ("output", ("candidatesTokenCount", "completion_tokens", "output_tokens")),
+            ("total", ("totalTokenCount", "total_tokens")),
+        ):
+            for key in keys:
+                value = usage.get(key)
+                if type(value) is int and value >= 0:
+                    self.requests[-1 if review else self._plan_request][name] = value
+                    break
+
+
+def summarize_gui_tasks(tasks: List[GuiTaskMetrics]) -> Dict[str, Any]:
+    """Aggregate after the worker goes idle. A model 'done' is not an oracle."""
+    clicks = [hit for task in tasks for hit in task.clicks]
+    requests = [req for task in tasks for req in task.requests]
+    verified = sum(t.verified is True for t in tasks)
+    hits, misses = clicks.count(True), clicks.count(False)
+    tokens = {}
+    for key in ("input", "output", "total"):
+        values = [r[key] for r in requests if key in r]
+        tokens[key] = dict(known_requests=len(values), sum=sum(values) if values else None)
+    return dict(
+        tasks=len(tasks), dispatched=sum(t.dispatch_ms is not None for t in tasks),
+        reported_done=sum(t.reported_done for t in tasks), verified=verified,
+        failed=sum(t.verified is False for t in tasks), unknown=sum(t.verified is None for t in tasks),
+        completion_rate=verified / len(tasks) if tasks else None,
+        clicks=len(clicks), hits=hits, misses=misses, unknown_clicks=clicks.count(None),
+        misclick_rate=misses / (hits + misses) if hits + misses else None,
+        dispatches_after_stop=sum(t.dispatches_after_stop for t in tasks),
+        after_stop=sum(t.after_stop for t in tasks),
+        action_retries=sum(t.action_retries for t in tasks),
+        requests=len(requests), request_retries=sum(t.request_retries for t in tasks), tokens=tokens,
+        feedback_ms=gui_percentiles(t.feedback_ms for t in tasks),
+        dispatch_ms=gui_percentiles(t.dispatch_ms for t in tasks),
+        step_ms=gui_percentiles(ms for t in tasks for ms in t.step_ms),
+        interrupt_ms=gui_percentiles(t.interrupt_ms for t in tasks),
+    )

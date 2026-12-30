@@ -493,7 +493,7 @@ def run_unit_tests() -> None:
     assert len(build_desktop_tool_declarations()) == 10
     live_decls = build_live_tool_declarations()
     live_names = [d["name"] for d in live_decls]
-    assert len(live_names) == 5 and "operate_desktop" in live_names and "look_at_screen" in live_names, live_names
+    assert len(live_names) == 6 and "operate_desktop" in live_names and "quick_desktop_action" in live_names and "look_at_screen" in live_names, live_names
 
     # 2. Verify Overlay ExStyle bitmask (click-through + no-activate + topmost + toolwindow + layered)
     assert (OVERLAY_REQUIRED_EX_STYLE & WS_EX_LAYERED) == WS_EX_LAYERED

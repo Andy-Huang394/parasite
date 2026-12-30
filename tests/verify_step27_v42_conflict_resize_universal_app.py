@@ -728,7 +728,7 @@ def test_fast_path_lock_epoch_and_429_cooldown() -> None:
         enable_fast_path=False,
         primary_429_cooldown_s=0.35,
     )
-    assert DEFAULT_PRIMARY_429_COOLDOWN_S == 600.0
+    assert DEFAULT_PRIMARY_429_COOLDOWN_S == 30.0
 
     # Run 1: hits primary -> 429 -> fails over to fallback -> arms cooldown
     r1 = ga_cd.run_goal("第一次触发 429")

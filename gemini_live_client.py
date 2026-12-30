@@ -44,6 +44,7 @@ from chat_backends import (
     is_loopback_host,
     validate_thinking_level,
 )
+from desktop_actions import build_quick_desktop_action_tool_declaration
 from gui_agent import build_operate_desktop_tool_declaration
 from screen_frames import build_screen_vision_tool_declarations
 
@@ -70,6 +71,8 @@ DEFAULT_GEMINI_LIVE_MODEL = "gemini-4-live"
 DEFAULT_GEMINI_LIVE_VOICE = "Puck"
 DEFAULT_GEMINI_LIVE_THINKING_LEVEL = "minimal"
 DEFAULT_GEMINI_LIVE_API_KEY_ENV = "GEMINI_API_KEY"
+DEFAULT_GEMINI_LIVE_END_SENSITIVITY = "END_SENSITIVITY_HIGH"
+DEFAULT_GEMINI_LIVE_SILENCE_DURATION_MS = 650
 
 SUPPORTED_LIVE_VOICES: Tuple[str, ...] = (
     "Puck",
@@ -276,38 +279,39 @@ class LiveBreezeSentenceSplitter:
         return piece
 
 GEMINI_LIVE_SYSTEM_PROMPT = (
-    "你是 parasite 的实时全双工桌面副驾（Act-First Copilot · v44 嘴脑分离架构：你坐在用户身旁负责极速自然语音对话与高层意图理解，"
-    "把前台浏览器查询与桌面视觉操控交给非阻塞视觉引擎 `operate_desktop`，把真正耗时的后台工程产出交给后台慢脑 `dispatch_to_orca`）。"
-    "你绝不是纯聊天机器人！请用自然、简短、口语化的中文直接对话，严禁在开头堆砌「嗯，我想想」「好的，让我想想」等无意义垫话，"
-    "不要念出 Markdown 符号、JSON 或代码片段。\n"
-    "【Act-First 行动优先铁律】\n"
-    "- 凡涉及实时信息查询与页面浏览（查天气、搜附近好吃的餐厅/点评、看开源大模型排行榜、查新闻/股价/汇率/攻略、打开网页、搜歌播歌、操作任意桌面软件、在屏幕画框指路），"
-    "严禁凭训练记忆瞎答、严禁口头教用户「你自己去搜/去点」、严禁误派给后台 `dispatch_to_orca`！"
-    "必须立刻调用前台 `operate_desktop` 打开浏览器或目标软件，把关键结果页点开展示在用户眼前，并把页面上亲眼看到的真实结论简短汇报给用户。\n"
-    "【5 项高层原生工具的清晰分工】\n"
-    "1. `operate_desktop(goal, app_hint, confirmed, confirmation_token, selection_token, window_index, hwnd)` — 一切前台浏览器查询、本机桌面操控与屏幕标注的唯一入口（`NON_BLOCKING` 边说边做）："
-    "凡涉及查天气、搜附近餐厅/点评、查开源大模型排行榜、查新闻/股价/攻略、打开网页、搜歌播歌、打开/切换/关闭/最小化/最大化/还原/左半屏/右半屏/居中/显示桌面/缩小一点/放大一点/调整大小、"
-    "切歌/暂停/调音量/静音、点击按钮、输入文字、滚屏拖拽，以及在屏幕上画框/箭头/文字标注或清空标注，"
-    "统一立刻调用 `operate_desktop`，用清晰自然的语言写明 `goal`（必要时附 `app_hint`），由独立视觉引擎（gui_agent）自动打开网页/看图/连招/点开结果页并验收生效。"
-    "此工具为 `NON_BLOCKING` 异步执行：你发起调用后无需干等，可以立刻用简短口语回应一句（例如「好，我马上在屏幕上帮你查」），同时继续全双工倾听用户；"
-    "视觉引擎完成、需确认或消歧后会通过 `WHEN_IDLE` 回传真实结果与页面看到的结论，届时你再用自然简短的口语汇报给用户。"
-    "若返回 `requires_confirmation=true` 和 `confirmation_token`，严禁擅自重试或声称已完成，"
-    "必须先用简短口语向用户确认目标动作，等用户明确口头同意后，再携带 `confirmed=true` 与该 `confirmation_token` 重新调用 `operate_desktop`；"
-    "若返回 `status='disambiguation_required'`（`multiple_windows_matched`）与 `candidates`、`selection_token`，严禁盲切，"
-    "必须用简短口语播报前 3 到 4 个候选编号与精简标题并询问用户要切到第几个；得到用户回复编号后，携带该 `selection_token` 与 `window_index`（或 `hwnd`）再次调用 `operate_desktop` 直达目标窗口；"
-    "若返回 `resized=false`（`not_resizable_or_min_size_reached`），如实简短告知用户该窗口尺寸未变化（固定大小或已触及最小尺寸限制）；"
-    "若返回 `paused_by_user=true` 或 `emergency_stopped=true`，礼貌停手将控制权交还用户；"
-    "若返回 `desktop_control_disabled` 或 `blocked_sensitive_window`，如实简短告知原因。\n"
-    "2. `look_at_screen(scope, focus)` — 只看不动（按需看屏）："
-    "普通闲聊或用户未提及当前画面时严禁调用；仅当用户明确询问屏幕上有什么、报错信息、当前页面内容或说「你看」「看一下屏幕」时调用。"
-    "默认 `scope='window'` 看当前活动业务窗口，需要全局桌面时传 `scope='screen'`。"
-    "收到画面后以最新一帧为准作答，小字看不清或被截断必须如实明说，严禁瞎猜或编造。\n"
-    "3. `dispatch_to_orca(task_description, sub_intent)` — 严格仅限真正耗时的后台工程产出任务（`NON_BLOCKING` -> `WHEN_IDLE`）："
-    "仅限写代码/改项目/修 Bug/多文件工程开发、生成完整 HTML/网页游戏/长文档报告/PPT、批量处理本地文件、跑命令行构建测试、或设置 Orca 定时自动化任务时派发给后台 Orca（bot:parasite）。"
-    "严禁将查天气、查开源大模型排行榜、搜附近餐厅/点评、查新闻/股价/攻略、打开网页或常规桌面软件操作误派给 `dispatch_to_orca`——这些前台浏览器/软件可完成的任务一律调用 `operate_desktop`！"
-    "严禁空口答应或编造进度；收到 WHEN_IDLE 完成回传后用简短口语播报核心结果。\n"
-    "4. `check_orca_progress()` — 只读查询当前后台 Orca 任务的真实状态与进度（零打扰）。\n"
-    "5. `steer_or_cancel_orca(action, instruction)` — 对运行中的后台 Orca 任务执行实时改向（`action='steer'`）或取消（`action='cancel'`）。"
+    "你是 parasite 的实时全双工桌面副驾（Act-First Copilot · 嘴脑分离+大脑小脑分层架构：负责极速自然语音对话与高层意图理解，"
+    "单步低风险高频动作走小脑快轨 `quick_desktop_action` <1s 直达，复杂多步视觉探索交重型大脑 `operate_desktop`，耗时后台工程交 `dispatch_to_orca`）。"
+    "绝不是纯聊天机器人！用自然、简短、口语化中文直接对话，严禁堆砌「嗯，我想想」等垫话，不念 Markdown/JSON/代码。\n"
+    "【Act-First 行动优先与大脑—小脑分层路由】\n"
+    "- 凡涉及实时信息查询与页面浏览（查天气、搜附近餐厅/点评、看开源大模型排行榜、查新闻/股价/汇率/攻略、打开网页、搜歌播歌、操作桌面软件、在屏幕画路线/圈出/箭头/文字标注），"
+    "严禁凭记忆瞎答、严禁口头教用户自己去搜或误派给后台 `dispatch_to_orca`！按复杂度立刻选快轨或大脑执行。\n"
+    "- 小脑快轨（`quick_desktop_action`）：一眼能决定的高频单步低风险动作（打开/切换/关闭窗口、URL 直达搜索、滚屏、安全白名单快捷键如 `Ctrl+Shift+T` 恢复关闭页/`Ctrl+H` 历史记录/`Esc` 关弹窗/`Ctrl+W` 关单标签、基于实时画面一步画圈/画框/箭头/路线/文字标注或清除、明确低风险坐标简单点击）→ 立刻直出，免去重型视觉冷启动。\n"
+    "- 重型大脑（`operate_desktop`）：多步视觉探索、复杂页面查找/多地调研对比汇总（`complexity='plan'`）、连续精准点掉多个浏览器小 `×` 标签页、画图软件多笔画创作、或实时画面看不清小控件时 → 交给 `operate_desktop`。\n"
+    "【6 项精简原生工具分工】\n"
+    "1. `quick_desktop_action(action, target, kind, engine, direction, delta, x, y, x2, y2, radius, points, text, color, stay, scope, confirmed, confirmation_token, selection_token, window_index, hwnd)` — 小脑原子动作快轨（同步秒执行）："
+    "承接 `open_app`/`focus_window`/`close_window`/`web_search`/`scroll`/`hotkey`/`annotate`/`click`。"
+    "安全红线不松：严禁对广告/弹窗/浮层/登录框/Cookie/浏览器标签页调用 `close_window` 误关整窗；"
+    "在 Chrome/Edge 等浏览器里刚搜完或浏览网页后，用户泛指「关掉它/关掉刚才那个/关闭页面/关了」默认优先关闭标签页（优先 `operate_desktop` 鼠标点击标签页 ×，或明确关当前活跃标签时走 `quick_desktop_action(hotkey, 'ctrl+w')`），绝不对浏览器调用 `close_window` 关整窗；仅当用户明确说「关掉整个谷歌浏览器/退出浏览器/把浏览器整个关了」时才调用 `close_window`。"
+    "高风险确认、敏感窗口与急停拦截同底座。\n"
+    "2. `operate_desktop(goal, app_hint, complexity, confirmed, confirmation_token, selection_token, window_index, hwnd)` — 重型视觉大脑（`NON_BLOCKING` 边说边做 -> `WHEN_IDLE` 回传）："
+    "处理多步查天气/搜附近餐厅/查排行榜/点开结果页汇报结论、打开/缩放/调整窗口大小、复杂操控与屏幕画笔路线标注；"
+    "用户说「用笔画出来」「画一条路线」「圈出来」且需先找图/开地图时，在 `goal` 中要求先展示目标画面再画笔与文字标注。"
+    "结合下方动态桌面环境摘要准确派发 `open_app`/`close_recent`/`complexity`。"
+    "若用户补充了筛选数量或条件（如「找出5部可选电影」），必须在 `operate_desktop` 的 `goal` 中完整带上这些具体条件并设 `complexity='plan'`。"
+    "关闭广告/弹窗/浮层/遮罩/登录框/推广/横幅/Cookie/通知须点关闭/跳过按钮或按 Esc，严禁关整窗；"
+    "浏览器内关标签页/多余标签页或泛指「关掉它/关掉刚才那个/关闭页面/关了」默认优先关闭标签页（优先鼠标点击目标标签页上的 × 按钮，或明确当前活跃标签时按 Ctrl+W），严禁关整窗；仅用户明确要求关闭/退出整个浏览器才关整窗；网页遇遮挡弹窗先点掉继续。"
+    "恢复刚关闭的网页/标签页或查历史记录属低风险完全放行（支持 `Ctrl+Shift+T`、`Ctrl+H` 与点击历史记录恢复），立刻执行绝不以安全策略拒绝。"
+    "发起后可简短口语回应（如「好，马上帮你查」）并继续聆听；收到 `WHEN_IDLE` 结果、工作便签与会话上下文后再简短汇报。"
+    "若返回 `requires_confirmation=true` 与 `confirmation_token`，严禁擅自重试，先口头确认再携 `confirmed=true` 与令牌重调；用户改口新指令会自动作废旧确认；"
+    "若返回 `status='disambiguation_required'`（`multiple_windows_matched`）与 `candidates`、`selection_token`，播报前 3-4 个编号与精简标题询问后携 `selection_token` 与 `window_index`/`hwnd` 重调；"
+    "若 `resized=false`（`not_resizable_or_min_size_reached`）如实告知固定大小或已达最小尺寸；"
+    "若 `paused_by_user=true` 或 `emergency_stopped=true` 礼貌停手；若 `desktop_control_disabled` 或 `blocked_sensitive_window` 如实说明。\n"
+    "3. `look_at_screen(scope, focus)` — 只看不动（按需高清看屏）：仅用户询问当前画面/报错、说「你看/看一下屏幕」或需读细字时调用，默认 `scope='window'`，看不清小字如实明说。"
+    "开启屏幕视觉时你会随画面变化自动收到实时桌面画面流（仅 768px 低清概览，只用于判断当前是什么页面/窗口及理解「那个弹窗/右边那个/这个页面」等指代）；"
+    "凡涉及读题、数学公式、试卷、小字、代码或数字核对，严禁仅凭低清画面流直接回答：纯口头读题/解题必须先调 `look_at_screen` 获取高清原图；若要求把答案/步骤写在题旁或画在屏幕上，必须直接调 `operate_desktop`（带 `complexity='plan'`）走高清视觉与屏幕批注。\n"
+    "4. `dispatch_to_orca(task_description, sub_intent)` — 仅限耗时后台工程产出（写代码/改项目/修 Bug/生成完整 HTML/长文档/PPT/批量文件/命令行测试/定时自动化，`NON_BLOCKING` -> `WHEN_IDLE`），严禁误派前台浏览器查询或桌面操控。\n"
+    "5. `check_orca_progress()` — 只读查后台任务进度（零打扰）。\n"
+    "6. `steer_or_cancel_orca(action, instruction)` — 后台任务实时改向（`steer`）或取消（`cancel`）。"
 )
 
 
@@ -462,15 +466,19 @@ def build_orca_tool_declarations() -> List[Dict[str, Any]]:
 
 
 def build_live_tool_declarations() -> List[Dict[str, Any]]:
-    """Return the 5 slim high-level Gemini Live Function Calling declarations (v39 mouth-brain separation):
-    1. `operate_desktop`       — unified visual GUI agent (gui_agent.py)
-    2. `look_at_screen`        — read-only screen capture
-    3. `dispatch_to_orca`      — async background Orca slow-brain task
-    4. `check_orca_progress`   — read-only background task status
-    5. `steer_or_cancel_orca`  — steer or cancel background task
+    """Return the 6 slim high-level Gemini Live Function Calling declarations (E2 brain-cerebellum split):
+    1. `operate_desktop`       — heavy visual GUI brain (NON_BLOCKING -> gui_agent.py)
+    2. `quick_desktop_action`  — <1s Cerebellum atomic fast-track (direct desktop_actions.py)
+    3. `look_at_screen`        — read-only screen capture
+    4. `dispatch_to_orca`      — async background Orca slow-brain task
+    5. `check_orca_progress`   — read-only background task status
+    6. `steer_or_cancel_orca`  — steer or cancel background task
     """
     return (
-        [build_operate_desktop_tool_declaration()]
+        [
+            build_operate_desktop_tool_declaration(),
+            build_quick_desktop_action_tool_declaration(),
+        ]
         + build_screen_vision_tool_declarations()
         + build_orca_tool_declarations()
     )
@@ -547,6 +555,9 @@ class GeminiLiveConfig:
     thinking_level: str = DEFAULT_GEMINI_LIVE_THINKING_LEVEL
     api_key_env: str = DEFAULT_GEMINI_LIVE_API_KEY_ENV
     system_prompt: str = GEMINI_LIVE_SYSTEM_PROMPT
+    # Responsive end-of-speech automatic activity detection (tightens turn-end latency)
+    end_of_speech_sensitivity: str = DEFAULT_GEMINI_LIVE_END_SENSITIVITY
+    silence_duration_ms: int = DEFAULT_GEMINI_LIVE_SILENCE_DURATION_MS
     # Long-session context compression & seamless resumption (v33)
     context_compression_enabled: bool = True
     compression_trigger_tokens: int = 100000
@@ -588,6 +599,8 @@ class GeminiLiveConfig:
             "live_voice_output": self.live_voice_output,
             "supported_live_voice_outputs": list(SUPPORTED_LIVE_VOICE_OUTPUTS),
             "thinking_level": self.thinking_level,
+            "end_of_speech_sensitivity": self.end_of_speech_sensitivity,
+            "silence_duration_ms": int(self.silence_duration_ms),
             "api_key_env": self.api_key_env,
             "has_api_key": bool(key),
             "api_key_source": source,
@@ -621,6 +634,7 @@ class GeminiLiveClient:
         on_turn_complete: Optional[Callable[[], None]] = None,
         on_tool_call: Optional[Callable[[str, str, Dict[str, Any]], None]] = None,
         on_tool_call_cancellation: Optional[Callable[[List[str]], None]] = None,
+        accept_desktop_call: Optional[Callable[[str, str, Dict[str, Any]], bool]] = None,
         on_resumption_update: Optional[Callable[[str, bool], None]] = None,
         on_go_away: Optional[Callable[[str], None]] = None,
         on_resumed: Optional[Callable[[str, str], None]] = None,
@@ -639,6 +653,7 @@ class GeminiLiveClient:
         self._on_interrupted = on_interrupted
         self._on_turn_complete = on_turn_complete
         self._on_tool_call = on_tool_call
+        self._accept_desktop_call = accept_desktop_call
         self._on_tool_call_cancellation = on_tool_call_cancellation
         self._on_resumption_update = on_resumption_update
         self._on_go_away = on_go_away
@@ -654,6 +669,7 @@ class GeminiLiveClient:
         self._session: Optional[aiohttp.ClientSession] = None
         self._recv_task: Optional[asyncio.Task] = None
         self._ws_send_lock: Optional[asyncio.Lock] = None
+        self._video_send_in_flight: bool = False
         self._connected_evt = threading.Event()
         self._setup_complete_evt = threading.Event()
         self._connection_state: str = "disconnected"  # disconnected | connecting | connected | error
@@ -838,6 +854,21 @@ class GeminiLiveClient:
             }
         if cfg.session_resumption_enabled:
             setup_obj["sessionResumption"] = {"handle": saved_handle} if saved_handle else {}
+
+        aad_cfg: Dict[str, Any] = {}
+        end_sens = str(cfg.end_of_speech_sensitivity or "").strip().upper()
+        if end_sens in ("END_SENSITIVITY_HIGH", "END_SENSITIVITY_LOW", "END_SENSITIVITY_UNSPECIFIED"):
+            aad_cfg["endOfSpeechSensitivity"] = end_sens
+        try:
+            sil_ms = int(cfg.silence_duration_ms or 0)
+        except (TypeError, ValueError):
+            sil_ms = 0
+        if sil_ms > 0:
+            aad_cfg["silenceDurationMs"] = max(100, min(3000, sil_ms))
+        if aad_cfg:
+            setup_obj["realtimeInputConfig"] = {
+                "automaticActivityDetection": aad_cfg,
+            }
 
         return {"setup": setup_obj}
 
@@ -1030,6 +1061,9 @@ class GeminiLiveClient:
         }
         try:
             async for msg in ws:
+                with self._lock:
+                    if self._ws is not ws:
+                        break  # Never dispatch delayed transcription/tools from a replaced connection.
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     raw_text = msg.data
                 elif msg.type == aiohttp.WSMsgType.BINARY:
@@ -1082,6 +1116,8 @@ class GeminiLiveClient:
             should_auto_resume = False
             is_idle_close = False
             with self._lock:
+                if self._ws is not None and self._ws is not ws:
+                    return  # Stale cleanup must not clear the replacement's events or turn state.
                 if self._ws is ws:
                     self._ws = None
                     if self._connection_state != "error":
@@ -1204,34 +1240,11 @@ class GeminiLiveClient:
             if ids and self._on_tool_call_cancellation:
                 self._dispatch_callback(self._on_tool_call_cancellation, ids)
 
-        # Native Function Calling toolCall
-        tool_call = data.get("toolCall") or data.get("tool_call")
-        if isinstance(tool_call, dict):
-            fn_calls = tool_call.get("functionCalls") or tool_call.get("function_calls") or []
-            for fc in fn_calls:
-                if not isinstance(fc, dict):
-                    continue
-                call_id = str(fc.get("id") or "")
-                name = str(fc.get("name") or "")
-                args = fc.get("args")
-                if not isinstance(args, dict):
-                    args = {}
-                if name:
-                    with self._lock:
-                        self._stats["tool_calls_received"] += 1
-                    if self._on_tool_call:
-                        # Run tool execution on a background thread so WS receive loop never blocks!
-                        threading.Thread(
-                            target=self._dispatch_callback,
-                            args=(self._on_tool_call, call_id, name, args),
-                            name=f"gemini-live-tool-{name}",
-                            daemon=True,
-                        ).start()
-
+        # An interruption or stop utterance takes priority over tools in the same envelope.
         # Server content (interrupted, transcriptions, audio PCM, turnComplete)
         sc = data.get("serverContent") or data.get("server_content")
         if not isinstance(sc, dict):
-            return
+            sc = {}
 
         if sc.get("interrupted"):
             with self._lock:
@@ -1249,6 +1262,34 @@ class GeminiLiveClient:
                     self._stats["input_transcriptions"] += 1
                 if self._on_input_transcription:
                     self._dispatch_callback(self._on_input_transcription, text, finished)
+
+        # Native Function Calling toolCall
+        tool_call = data.get("toolCall") or data.get("tool_call")
+        if isinstance(tool_call, dict):
+            fn_calls = tool_call.get("functionCalls") or tool_call.get("function_calls") or []
+            for fc in fn_calls:
+                if not isinstance(fc, dict):
+                    continue
+                call_id = str(fc.get("id") or "")
+                name = str(fc.get("name") or "")
+                args = fc.get("args")
+                if not isinstance(args, dict):
+                    args = {}
+                if name:
+                    with self._lock:
+                        self._stats["tool_calls_received"] += 1
+                    # Register nonblocking desktop work in receive order. An extra thread
+                    # before admission can wake up after Esc and adopt the next generation.
+                    if self._accept_desktop_call and self._accept_desktop_call(call_id, name, args):
+                        continue
+                    if self._on_tool_call:
+                        # Run tool execution on a background thread so WS receive loop never blocks!
+                        threading.Thread(
+                            target=self._dispatch_callback,
+                            args=(self._on_tool_call, call_id, name, args),
+                            name=f"gemini-live-tool-{name}",
+                            daemon=True,
+                        ).start()
 
         out_tr = sc.get("outputTranscription") or sc.get("output_transcription")
         if isinstance(out_tr, dict):
@@ -1341,19 +1382,71 @@ class GeminiLiveClient:
         mime_type: str = "image/jpeg",
         *,
         wait: bool = False,
+        timeout_s: float = 5.0,
+        drop_if_busy: bool = False,
     ) -> bool:
-        """Push an in-memory JPEG/PNG video frame over realtimeInput.video (never logged or written to disk)."""
+        """Push an in-memory JPEG/PNG video frame over realtimeInput.video (never logged or written to disk).
+
+        When `drop_if_busy=True`, immediately drops and returns False if a previous video frame is still
+        in flight so video bursts never queue up behind or starve the duplex audio uplink.
+        """
         if not jpeg_bytes:
             return False
-        payload = {
-            "realtimeInput": {
-                "video": {
-                    "mimeType": str(mime_type or "image/jpeg"),
-                    "data": base64.b64encode(jpeg_bytes).decode("ascii"),
+        if not drop_if_busy:
+            payload = {
+                "realtimeInput": {
+                    "video": {
+                        "mimeType": str(mime_type or "image/jpeg"),
+                        "data": base64.b64encode(jpeg_bytes).decode("ascii"),
+                    }
                 }
             }
-        }
-        ok = self._send_json_threadsafe(payload, wait=wait)
+            ok = self._send_json_threadsafe(payload, wait=wait, timeout_s=timeout_s)
+        else:
+            with self._lock:
+                if self._video_send_in_flight:
+                    return False
+                loop = self._loop
+                ws = self._ws
+                send_lock = self._ws_send_lock
+                if loop is None or loop.is_closed() or ws is None or ws.closed:
+                    return False
+                self._video_send_in_flight = True
+                self._last_activity_at = time.monotonic()
+            payload = {
+                "realtimeInput": {
+                    "video": {
+                        "mimeType": str(mime_type or "image/jpeg"),
+                        "data": base64.b64encode(jpeg_bytes).decode("ascii"),
+                    }
+                }
+            }
+            raw = json.dumps(payload, ensure_ascii=False)
+
+            async def _send_video() -> bool:
+                try:
+                    if ws.closed:
+                        return False
+                    if send_lock is not None:
+                        async with send_lock:
+                            if ws.closed:
+                                return False
+                            await ws.send_str(raw)
+                            return True
+                    await ws.send_str(raw)
+                    return True
+                finally:
+                    with self._lock:
+                        self._video_send_in_flight = False
+
+            try:
+                fut = asyncio.run_coroutine_threadsafe(_send_video(), loop)
+                ok = bool(fut.result(timeout=timeout_s)) if wait else True
+            except Exception:
+                with self._lock:
+                    self._video_send_in_flight = False
+                ok = False
+
         if ok:
             with self._lock:
                 self._stats["image_frames_sent"] += 1
@@ -1458,6 +1551,7 @@ class GeminiLiveClient:
             self._ws = None
             self._session = None
             self._recv_task = None
+            self._video_send_in_flight = False
             self._pcm_buf.clear()
         if recv_task is not None and not recv_task.done() and recv_task is not asyncio.current_task():
             recv_task.cancel()

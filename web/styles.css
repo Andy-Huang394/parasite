@@ -209,6 +209,59 @@ html[data-state="error"] .conn-dot {
   font-size: 10.5px;
 }
 
+/* Compact real-time GUI visual model token capsule */
+.title-token-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3.5px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--glass-top);
+  font-size: 10.5px;
+  color: var(--sub);
+  white-space: nowrap;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 180ms var(--ease), background 180ms var(--ease), color 180ms var(--ease), box-shadow 180ms var(--ease);
+}
+.title-token-pill:hover {
+  border-color: var(--border-hover);
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.title-token-pill .gui-tok-prefix {
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  opacity: 0.72;
+}
+.title-token-pill .gui-tok-val {
+  color: var(--text);
+  font-weight: 500;
+}
+.title-token-pill .gui-tok-unit {
+  font-size: 9.5px;
+  opacity: 0.65;
+}
+.title-token-pill[data-has-usage="true"] {
+  border-color: rgba(56, 217, 192, 0.28);
+  background: rgba(56, 217, 192, 0.07);
+}
+.title-token-pill[data-has-usage="true"] .gui-tok-prefix {
+  color: #5eead4;
+  opacity: 0.92;
+}
+.title-token-pill.is-pulsing {
+  animation: guiTokenPulse 620ms var(--ease);
+}
+@keyframes guiTokenPulse {
+  0% { border-color: rgba(56, 217, 192, 0.75); box-shadow: 0 0 0 2px rgba(56, 217, 192, 0.22); }
+  100% { border-color: rgba(56, 217, 192, 0.28); box-shadow: var(--glass-top); }
+}
+
 /* Dual-form-factor switch button */
 .layout-toggle-btn {
   display: inline-flex;
@@ -1917,6 +1970,10 @@ html[data-state="error"] .dock-ptt-btn {
   gap: 6px;
   margin-bottom: 6px;
 }
+.live-native-voice-row {
+  margin-top: 2px;
+  margin-bottom: 0;
+}
 .live-breeze-voice-picker {
   margin-top: 2px;
   margin-bottom: 2px;
@@ -2249,6 +2306,40 @@ html[data-state="error"] .dock-ptt-btn {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.dc-token-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px 6px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+  font-size: 10.6px;
+  color: var(--sub);
+  font-variant-numeric: tabular-nums;
+}
+.dc-token-bar[data-has-usage="true"] {
+  border-color: rgba(56, 217, 192, 0.24);
+  background: rgba(56, 217, 192, 0.045);
+}
+.dc-token-summary {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dc-token-reset-btn {
+  flex: none;
+  padding: 2px 8px;
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+.dc-token-reset-btn:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
 .dc-status-bar[data-status="executed"] {
   border-color: rgba(52, 211, 153, 0.34);
   background: rgba(52, 211, 153, 0.07);
@@ -2481,8 +2572,97 @@ html[data-state="error"] .dock-ptt-btn {
 .advanced-box summary { font-size: 11.8px; color: var(--sub); cursor: pointer; }
 .advanced-box .field-grid { margin-top: 10px; }
 .form-msg, .backend-cfg-msg { font-size: 11.2px; color: #a7f3d0; min-height: 15px; }
+.form-msg:empty { display: none; }
 .form-msg.err, .backend-cfg-msg.err { color: #fca5a5; }
 .form-actions { display: flex; gap: 8px; margin-top: 4px; }
+
+/* Unified Progressive-Disclosure Advanced Sections */
+.adv-drawer-group {
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: rgba(255, 255, 255, 0.016);
+  transition: border-color 160ms var(--ease), background 160ms var(--ease);
+}
+.adv-drawer-group[open] {
+  border-color: var(--border-hover);
+  background: rgba(255, 255, 255, 0.022);
+}
+.adv-drawer-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 13px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  color: var(--sub);
+  transition: color 150ms var(--ease);
+}
+.adv-drawer-summary::-webkit-details-marker { display: none; }
+.adv-drawer-summary:hover,
+.adv-drawer-group[open] > .adv-drawer-summary {
+  color: var(--text);
+}
+.adv-drawer-title {
+  font-size: 11.8px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.adv-drawer-caret {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg) translateY(-1px);
+  opacity: 0.72;
+  transition: transform 180ms var(--ease), opacity 150ms var(--ease);
+}
+.adv-drawer-group[open] > .adv-drawer-summary .adv-drawer-caret {
+  transform: rotate(225deg) translateY(-1px);
+  opacity: 1;
+}
+.adv-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 2px 10px 12px;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.adv-sub-details {
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.02);
+  padding: 7px 10px;
+}
+.adv-sub-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 11.4px;
+  font-weight: 500;
+  color: var(--sub);
+  list-style: none;
+  user-select: none;
+}
+.adv-sub-summary::-webkit-details-marker { display: none; }
+.adv-sub-summary:hover,
+.adv-sub-details[open] > .adv-sub-summary {
+  color: var(--text);
+}
+.adv-sub-body {
+  margin-top: 9px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
 .btn-primary {
   flex: 1; height: 35px; border-radius: 999px; background: #f2f5fa; color: #07090e;
   font-weight: 600; font-size: 12.2px; transition: background 150ms ease;
@@ -2502,7 +2682,8 @@ html[data-state="error"] .dock-ptt-btn {
 .backend-cfg-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 4px; }
 
 /* Preset + Voice Lists */
-.preset-list-head { display: flex; align-items: center; justify-content: space-between; }
+.preset-list-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.preset-list-head-spaced { margin-top: 12px; margin-bottom: 7px; padding-top: 10px; border-top: 1px solid var(--border); }
 .preset-list, .voice-lib-list { list-style: none; display: flex; flex-direction: column; gap: 5px; }
 .preset-item, .voice-lib-item {
   width: 100%;
@@ -2672,14 +2853,17 @@ html:not([data-layout="mini_orb"]) .task-pill.show ~ .center-column { padding-to
 @media (max-width: 500px) {
   .win-titlebar { padding: 0 6px 0 10px; gap: 4px; }
   .win-drag-region { gap: 5px; }
+  .target-badge { display: none; }
   .title-conn-pill { padding: 0 7px; }
+  .title-token-pill { padding: 0 6px; font-size: 10px; gap: 3px; }
+  .title-token-pill .gui-tok-unit { display: none; }
 }
 @media (max-width: 440px) {
-  .target-badge { display: none; }
   .win-title-text { overflow: hidden; text-overflow: ellipsis; }
 }
 @media (max-width: 360px) {
   .win-title-text, #meta-latency-badge { display: none; }
+  .title-token-pill { padding: 0 5px; }
 }
 @media (max-width: 390px) {
   .center-column { padding: 6px 10px 8px; }
@@ -3158,6 +3342,13 @@ html[data-theme="light"] .win-titlebar {
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
 }
+html[data-theme="light"] .title-token-pill[data-has-usage="true"] {
+  border-color: rgba(13, 148, 136, 0.30);
+  background: rgba(20, 184, 166, 0.09);
+}
+html[data-theme="light"] .title-token-pill[data-has-usage="true"] .gui-tok-prefix {
+  color: #0f766e;
+}
 html[data-theme="light"] .top-icon-btn:hover {
   background: rgba(15, 23, 42, 0.065);
   color: var(--text);
@@ -3542,8 +3733,13 @@ html[data-theme="light"] .dual-brain-card.enabled {
   border-color: rgba(13, 148, 136, 0.34);
   background: rgba(13, 148, 136, 0.06);
 }
-html[data-theme="light"] .dual-fallback-details {
+html[data-theme="light"] .dual-fallback-details,
+html[data-theme="light"] .adv-drawer-group,
+html[data-theme="light"] .adv-sub-details {
   background: rgba(15, 23, 42, 0.025);
+}
+html[data-theme="light"] .adv-drawer-group[open] {
+  background: rgba(15, 23, 42, 0.032);
 }
 html[data-theme="light"] .d-chip-badge.is-cmd,
 html[data-theme="light"] .voice-lib-badge {
@@ -3672,6 +3868,16 @@ html[data-theme="light"] .dc-status-bar {
   background: rgba(15, 23, 42, 0.032);
   border-color: var(--border);
   color: var(--sub);
+}
+html[data-theme="light"] .dc-token-bar {
+  background: rgba(15, 23, 42, 0.025);
+  border-color: var(--border);
+  color: var(--sub);
+}
+html[data-theme="light"] .dc-token-bar[data-has-usage="true"] {
+  border-color: rgba(13, 148, 136, 0.28);
+  background: rgba(20, 184, 166, 0.075);
+  color: #115e59;
 }
 html[data-theme="light"] .dc-status-bar[data-status="executed"] {
   border-color: rgba(5, 150, 105, 0.32);

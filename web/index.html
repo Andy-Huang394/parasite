@@ -60,9 +60,22 @@
       <!-- Converged Minimal Connection Dot + Latency Badge -->
       <button type="button" class="title-conn-pill" id="btn-conn-status" title="连接状态与全链路延迟（点击打开诊断）">
         <span class="conn-dot" aria-hidden="true"></span>
-        <span class="conn-label" id="conn-label">Orca</span>
-        <span class="conn-sep" aria-hidden="true">·</span>
+        <span class="conn-label" id="conn-label" hidden>已断联</span>
         <span class="meta-badge mono" id="meta-latency-badge">—</span>
+      </button>
+
+      <!-- Real-Time GUI Visual Model Token Usage Pill -->
+      <button
+        type="button"
+        class="title-token-pill"
+        id="btn-gui-tokens"
+        data-has-usage="false"
+        aria-label="GUI 视觉模型 Token 消耗统计（点击打开操控明细）"
+        title="GUI 视觉模型 Token 统计（点击打开操控明细）&#10;本会话：总计 0 · 输入 0 · 缓存 0 (0%) · 输出 0"
+      >
+        <span class="gui-tok-prefix">GUI</span>
+        <span class="gui-tok-val mono" id="gui-tokens-val">0</span>
+        <span class="gui-tok-unit">tok</span>
       </button>
 
       <!-- Screen Vision Privacy Indicator & Quick Toggle / One-Shot Capture (v33) -->
@@ -120,24 +133,12 @@
       <div class="win-controls" role="group" aria-label="设置与窗口控制">
         <button
           type="button"
-          class="top-icon-btn theme-toggle-btn"
-          id="btn-theme-toggle"
-          data-theme-pref="dark"
-          aria-label="切换外观主题（当前：黑夜）"
-          title="外观主题：黑夜（点击切换白天）"
-        >
-          <svg id="theme-toggle-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12.6 10.2A5.3 5.3 0 0 1 5.8 3.4a5.3 5.3 0 1 0 6.8 6.8z" />
-          </svg>
-        </button>
-        <button
-          type="button"
           class="top-icon-btn"
           id="btn-presets"
           aria-expanded="false"
           aria-controls="presets-drawer"
-          aria-label="打开设置与音色抽屉"
-          title="设置与音色预设"
+          aria-label="打开设置抽屉"
+          title="设置"
         >
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" aria-hidden="true">
             <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" />
@@ -444,13 +445,12 @@
         </div>
         <div class="intervene-row">
           <button type="button" class="intervene-btn accent" id="rail-btn-focus-orca" title="切到 Orca 当前目标窗口">切到 Orca</button>
-          <button type="button" class="intervene-btn" id="rail-btn-stop" title="停止本地录播">停止</button>
-          <button type="button" class="intervene-btn danger" id="rail-btn-interrupt" title="立即打断当前播报/思考并触发能量归零">打断</button>
+          <button type="button" class="intervene-btn danger" id="rail-btn-interrupt" title="立即停止录播并打断当前思考/播报">停止 / 打断</button>
         </div>
       </section>
     </aside>
 
-    <!-- Slide-Over Collapsible 3-Tab Settings & Presets Drawer -->
+    <!-- Slide-Over Collapsible 3-Tab Settings Drawer (Streamlined + Progressive Disclosure) -->
     <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
     <aside
       class="drawer"
@@ -461,7 +461,7 @@
       aria-labelledby="drawer-title"
     >
       <div class="drawer-head">
-        <h2 class="drawer-title" id="drawer-title">设置与音色</h2>
+        <h2 class="drawer-title" id="drawer-title">设置</h2>
         <button type="button" class="top-icon-btn" id="btn-close-drawer" aria-label="关闭设置抽屉" title="关闭 (Esc)">
           <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" aria-hidden="true">
             <path d="M2.6 2.6l6.8 6.8M9.4 2.6l-6.8 6.8" />
@@ -475,131 +475,17 @@
           <span class="goo-drop goo-mid"></span>
           <span class="goo-drop goo-lead tab-thumb"></span>
         </div>
-        <button type="button" class="d-tab active" data-tab="voice" role="tab" aria-selected="true">音色预设</button>
-        <button type="button" class="d-tab" data-tab="chat" role="tab" aria-selected="false">对话与后端</button>
-        <button type="button" class="d-tab" data-tab="diag" role="tab" aria-selected="false">动效与诊断</button>
+        <button type="button" class="d-tab active" data-tab="voice" role="tab" aria-selected="true">语音</button>
+        <button type="button" class="d-tab" data-tab="chat" role="tab" aria-selected="false">操控</button>
+        <button type="button" class="d-tab" data-tab="diag" role="tab" aria-selected="false">通用</button>
       </div>
 
       <div class="drawer-body">
-        <!-- TAB 1: Voice Presets & Breeze Voice Library -->
+        <!-- TAB 1: Voice Engine, Speed/Style & Voice Presets -->
         <div class="d-pane active" data-pane="voice" role="tabpanel">
-          <div class="d-card tts-mode-card" id="tts-mode-card">
-            <div class="d-card-head">
-              <span class="section-label">语音生成模式</span>
-              <span class="d-chip-badge mono" id="tts-mode-badge">流畅极速 (1.0)</span>
-            </div>
-            <div class="tts-mode-seg" id="tts-mode-seg" role="group" aria-label="语音生成模式切换">
-              <div class="goo-layer" aria-hidden="true">
-                <span class="goo-drop goo-trail"></span>
-                <span class="goo-drop goo-mid"></span>
-                <span class="goo-drop goo-lead"></span>
-              </div>
-              <button type="button" class="tts-mode-btn active" id="btn-tts-mode-fast" data-tts-mode="fast" aria-pressed="true">流畅极速 (1.0)</button>
-              <button type="button" class="tts-mode-btn" id="btn-tts-mode-expressive" data-tts-mode="expressive" aria-pressed="false">强表现力 (2.0)</button>
-            </div>
-            <p class="d-target-hint" id="tts-mode-hint">
-              一键切换当前预设引导强度（cfg_scale），绝不更换锁定音色；极速模式推荐用于防卡顿流畅播报。
-            </p>
-          </div>
-
-          <div class="preset-list-head">
-            <span class="section-label">已保存音色预设</span>
-            <button type="button" class="mini-btn" id="btn-new-preset">+ 新建预设</button>
-          </div>
-          <ul class="preset-list" id="preset-list" aria-label="音色预设列表"></ul>
-
-          <form class="preset-form" id="preset-form" novalidate>
-            <div class="field">
-              <label for="f-name">预设名称</label>
-              <input id="f-name" name="name" type="text" maxlength="64" required placeholder="例如：沉稳播报 / 轻快对话" />
-            </div>
-
-            <div class="field voice-library-box" id="voice-library-box">
-              <div class="field-row-label">
-                <label for="f-voice-id">Breeze 持久音色库（锁定声线）</label>
-                <button type="button" class="mini-btn voice-refresh-btn" id="btn-refresh-voices">刷新音色库</button>
-              </div>
-
-              <div class="voice-lib-error" id="voice-library-error" role="alert" hidden>
-                <p class="voice-lib-error-text" id="voice-library-error-text"></p>
-                <button type="button" class="mini-btn" id="btn-retry-voices">重试</button>
-              </div>
-
-              <div class="voice-lib-meta" id="voice-library-meta">正在读取本地 Breeze 已保存音色库…</div>
-              <ul class="voice-lib-list" id="voice-library-list" role="listbox" aria-label="Breeze 音色库已保存音色列表"></ul>
-
-              <select id="f-voice-id" name="voice_id" aria-label="固定参考音色 voice_id">
-                <option value="">（请选择有效参考音色 · 留空将拦截播报）</option>
-              </select>
-              <span class="voice-status-hint" id="voice-id-status" role="status"></span>
-            </div>
-
-            <div class="field">
-              <label for="f-instruction">语气与表达指导（仅调语气，不改声线）</label>
-              <textarea id="f-instruction" name="instruction" rows="2" maxlength="500" placeholder="Speak clearly and naturally at a steady pace."></textarea>
-            </div>
-
-            <div class="field-grid">
-              <div class="field">
-                <label for="f-cfg">引导强度 (<code>cfg_scale</code>)</label>
-                <input id="f-cfg" name="cfg_scale" type="number" min="1" max="10" step="0.5" value="1.0" />
-              </div>
-              <div class="field">
-                <label for="f-seed">随机种子 (<code>seed</code>)</label>
-                <input id="f-seed" name="seed" type="number" min="0" max="2147483647" step="1" value="42" />
-              </div>
-            </div>
-
-            <details class="advanced-box">
-              <summary>高级采样参数（0 = 模型默认）</summary>
-              <div class="field-grid">
-                <div class="field">
-                  <label for="f-temp"><code>temperature</code></label>
-                  <input id="f-temp" name="temperature" type="number" min="0" max="2" step="0.05" value="0" />
-                </div>
-                <div class="field">
-                  <label for="f-topk"><code>top_k</code></label>
-                  <input id="f-topk" name="top_k" type="number" min="0" max="500" step="1" value="0" />
-                </div>
-                <div class="field">
-                  <label for="f-topp"><code>top_p</code></label>
-                  <input id="f-topp" name="top_p" type="number" min="0" max="1" step="0.05" value="0" />
-                </div>
-                <div class="field">
-                  <label for="f-rep"><code>repetition_penalty</code></label>
-                  <input id="f-rep" name="repetition_penalty" type="number" min="0" max="3" step="0.05" value="0" />
-                </div>
-                <div class="field">
-                  <label for="f-split"><code>split_chars</code></label>
-                  <input id="f-split" name="split_chars" type="number" min="0" max="4000" step="50" value="600" />
-                </div>
-                <div class="field">
-                  <label for="f-maxtok"><code>max_new_tokens</code></label>
-                  <input id="f-maxtok" name="max_new_tokens" type="number" min="0" max="2000" step="25" value="0" />
-                </div>
-              </div>
-            </details>
-
-            <div class="field">
-              <label for="f-sample">试听文案</label>
-              <textarea id="f-sample" name="sample_text" rows="2" maxlength="240" placeholder="你好，这是 parasite 的实时音色试听。"></textarea>
-            </div>
-
-            <p class="form-msg" id="preset-form-msg" role="status"></p>
-
-            <div class="form-actions">
-              <button type="button" class="btn-secondary" id="btn-audition">试听音色</button>
-              <button type="submit" class="btn-primary" id="btn-save-preset">保存预设</button>
-              <button type="button" class="btn-danger" id="btn-delete-preset">删除</button>
-            </div>
-          </form>
-        </div>
-
-        <!-- TAB 2: Voice Engine Mode, Conversation, Chat Backend & Microphone -->
-        <div class="d-pane" data-pane="chat" role="tabpanel" hidden>
           <div class="d-card voice-engine-card" id="voice-engine-card">
             <div class="d-card-head">
-              <span class="section-label">语音引擎模式</span>
+              <span class="section-label">语音引擎</span>
               <span class="d-chip-badge mono" id="voice-engine-badge">本地双脑模式</span>
             </div>
             <div class="voice-engine-seg" id="voice-engine-seg" data-voice-engine="local_dual_brain" role="radiogroup" aria-label="语音引擎模式切换">
@@ -608,12 +494,13 @@
                 <span class="goo-drop goo-mid"></span>
                 <span class="goo-drop goo-lead"></span>
               </div>
-              <button type="button" class="voice-engine-btn active" id="btn-engine-local" data-voice-engine="local_dual_brain" role="radio" aria-checked="true">本地双脑模式</button>
-              <button type="button" class="voice-engine-btn" id="btn-engine-gemini-live" data-voice-engine="gemini_live" role="radio" aria-checked="false">Gemini Live 全双工</button>
+              <button type="button" class="voice-engine-btn active" id="btn-engine-local" data-voice-engine="local_dual_brain" role="radio" aria-checked="true">本地双脑</button>
+              <button type="button" class="voice-engine-btn" id="btn-engine-gemini-live" data-voice-engine="gemini_live" role="radio" aria-checked="false">Gemini Live</button>
             </div>
             <p class="d-target-hint" id="voice-engine-hint">
-              默认「本地双脑模式」（CPU Qwen3-ASR + Breeze TTS + 三层双脑）；切换「Gemini Live 全双工」直连 16kHz/24kHz 原生音频流（零显存、零本地 ASR），采用 v39 嘴脑分离架构：仅注册 5 项高层工具（独立视觉 GUI 操控引擎、按需看屏与 3 项后台 Orca 慢脑工具）。
+              本地双脑：离线识别与定制音色；Gemini Live：低延迟全双工直连。
             </p>
+
             <div class="gemini-live-panel" id="drw-gemini-live-panel" hidden>
               <div class="live-voice-output-box" id="drw-live-voice-output-box">
                 <div class="dual-sub-head dual-sub-divider">
@@ -626,59 +513,14 @@
                     <span class="goo-drop goo-mid"></span>
                     <span class="goo-drop goo-lead"></span>
                   </div>
-                  <button type="button" class="live-voice-output-btn active" id="btn-live-output-native" data-live-output="gemini_native" role="radio" aria-checked="true">Gemini 原生音色</button>
-                  <button type="button" class="live-voice-output-btn" id="btn-live-output-breeze" data-live-output="local_breeze" role="radio" aria-checked="false">本地 Breeze 定制音色</button>
+                  <button type="button" class="live-voice-output-btn active" id="btn-live-output-native" data-live-output="gemini_native" role="radio" aria-checked="true">Gemini 原生</button>
+                  <button type="button" class="live-voice-output-btn" id="btn-live-output-breeze" data-live-output="local_breeze" role="radio" aria-checked="false">本地 Breeze</button>
                 </div>
-                <div class="field live-breeze-voice-picker" id="drw-live-breeze-voice-row" hidden>
-                  <label for="drw-sel-live-breeze-voice">当前本地 Breeze 音色</label>
-                  <div class="live-breeze-voice-controls">
-                    <select id="drw-sel-live-breeze-voice" aria-label="当前本地 Breeze 音色">
-                      <option value="">（正在读取本地 Breeze 音色库…）</option>
-                    </select>
-                    <button
-                      type="button"
-                      class="mini-btn live-breeze-audition-btn"
-                      id="drw-btn-live-breeze-audition"
-                      title="试听当前选中的本地 Breeze 音色（无需重连 Gemini Live）"
-                    >试听</button>
-                  </div>
-                </div>
-                <p class="d-target-hint" id="drw-live-voice-output-hint">
-                  当前生效 Breeze 音色：<span class="mono" id="drw-live-breeze-voice-name">—</span>；支持运行时即时切换无需重启，切到本地 Breeze 后将静默丢弃云端音频并启用流式短句合并播报。
-                </p>
-                <div class="live-breeze-fallback-bar" id="drw-live-breeze-fallback-bar" role="alert" hidden>
-                  <span class="live-breeze-fallback-text" id="drw-live-breeze-fallback-text">本地 Breeze 暂不可用，Live 会话仍在线。</span>
-                  <button type="button" class="mini-btn" id="drw-btn-live-fallback-native">一键切回 Gemini 原生音色</button>
-                </div>
-              </div>
-              <div class="dual-sub-head dual-sub-divider">
-                <span class="dual-sub-title">Gemini Live 直连参数</span>
-                <div class="d-card-head-right">
-                  <span class="d-chip-badge mono" id="drw-live-conn-badge">未连接</span>
-                  <button type="button" class="mini-btn" id="drw-btn-refresh-live-models" title="使用 GEMINI_API_KEY 探测真实可用 Live 模型">刷新模型</button>
-                </div>
-              </div>
-              <div class="field">
-                <label for="drw-sel-live-model-preset">推荐 Live 模型（支持 BidiGenerateContent）</label>
-                <select id="drw-sel-live-model-preset" aria-label="选择推荐 Gemini Live 模型">
-                  <option value="gemini-4-live">gemini-4-live（首选 · 实时全双工）</option>
-                  <option value="gemini-3.8-live">gemini-3.8-live（次选 · 极速全双工）</option>
-                  <option value="gemini-2.5-flash-native-audio-preview-12-2025">gemini-2.5-flash-native-audio-preview-12-2025（2.5 原生音频）</option>
-                  <option value="gemini-2.5-flash-native-audio-latest">gemini-2.5-flash-native-audio-latest（2.5 原生音频最新别名）</option>
-                  <option value="gemini-3.1-flash-live-preview">gemini-3.1-flash-live-preview（3.1 Live 预览）</option>
-                  <option value="gemini-2.5-flash-native-audio-preview-09-2025">gemini-2.5-flash-native-audio-preview-09-2025（2.5 原生音频备选）</option>
-                  <option value="__custom__">自定义模型 ID…</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="drw-f-live-model">Live 模型 ID（可直接自定义输入）</label>
-                <input type="text" id="drw-f-live-model" value="gemini-4-live" placeholder="gemini-4-live" autocomplete="off" />
-              </div>
-              <div class="field-grid">
-                <div class="field">
+
+                <div class="field live-native-voice-row" id="drw-live-native-voice-row">
                   <label for="drw-sel-live-voice">内置声线</label>
                   <select id="drw-sel-live-voice" aria-label="Gemini Live 内置声线">
-                    <option value="Puck">Puck（默认 · 轻快自然）</option>
+                    <option value="Puck">Puck（轻快自然）</option>
                     <option value="Charon">Charon（沉稳低音）</option>
                     <option value="Kore">Kore（清晰明亮）</option>
                     <option value="Fenrir">Fenrir（厚重有力）</option>
@@ -688,544 +530,775 @@
                     <option value="Zephyr">Zephyr</option>
                   </select>
                 </div>
-                <div class="field">
-                  <label for="drw-sel-live-thinking">thinkingLevel</label>
-                  <select id="drw-sel-live-thinking" aria-label="Gemini Live thinkingLevel">
-                    <option value="minimal">minimal（推荐）</option>
-                    <option value="low">low</option>
-                    <option value="medium">medium</option>
-                    <option value="high">high</option>
-                    <option value="">不传</option>
-                  </select>
+
+                <div class="field live-breeze-voice-picker" id="drw-live-breeze-voice-row" hidden>
+                  <label for="drw-sel-live-breeze-voice">本地 Breeze 音色</label>
+                  <div class="live-breeze-voice-controls">
+                    <select id="drw-sel-live-breeze-voice" aria-label="当前本地 Breeze 音色">
+                      <option value="">（正在读取音色库…）</option>
+                    </select>
+                    <button
+                      type="button"
+                      class="mini-btn live-breeze-audition-btn"
+                      id="drw-btn-live-breeze-audition"
+                      title="试听当前选中的本地 Breeze 音色"
+                    >试听</button>
+                  </div>
+                  <p class="d-target-hint" id="drw-live-voice-output-hint">
+                    当前生效：<span class="mono" id="drw-live-breeze-voice-name">—</span>（即时生效无需重连）
+                  </p>
+                </div>
+
+                <div class="live-breeze-fallback-bar" id="drw-live-breeze-fallback-bar" role="alert" hidden>
+                  <span class="live-breeze-fallback-text" id="drw-live-breeze-fallback-text">本地 Breeze 暂不可用，Live 会话仍在线。</span>
+                  <button type="button" class="mini-btn" id="drw-btn-live-fallback-native">切回 Gemini 原生</button>
                 </div>
               </div>
-              <div class="field-grid">
-                <div class="field">
-                  <label for="drw-f-live-api-key-env">密钥环境变量名</label>
-                  <input type="text" id="drw-f-live-api-key-env" value="GEMINI_API_KEY" placeholder="GEMINI_API_KEY" autocomplete="off" />
+
+              <details class="adv-sub-details" id="drw-live-adv-details">
+                <summary class="adv-sub-summary">
+                  <span>Live 模型与密钥设置</span>
+                  <span class="d-chip-badge mono" id="drw-live-conn-badge">未连接</span>
+                </summary>
+                <div class="adv-sub-body">
+                  <div class="dual-sub-head">
+                    <span class="dual-sub-title">直连模型</span>
+                    <button type="button" class="mini-btn" id="drw-btn-refresh-live-models" title="探测可用 Gemini Live 模型">刷新模型</button>
+                  </div>
+                  <div class="field">
+                    <label for="drw-sel-live-model-preset">推荐 Live 模型</label>
+                    <select id="drw-sel-live-model-preset" aria-label="选择推荐 Gemini Live 模型">
+                      <option value="gemini-4-live">gemini-4-live（首选 · 实时全双工）</option>
+                      <option value="gemini-3.8-live">gemini-3.8-live（次选 · 极速全双工）</option>
+                      <option value="gemini-2.5-flash-native-audio-preview-12-2025">gemini-2.5-flash-native-audio-preview-12-2025</option>
+                      <option value="gemini-2.5-flash-native-audio-latest">gemini-2.5-flash-native-audio-latest</option>
+                      <option value="gemini-3.1-flash-live-preview">gemini-3.1-flash-live-preview</option>
+                      <option value="gemini-2.5-flash-native-audio-preview-09-2025">gemini-2.5-flash-native-audio-preview-09-2025</option>
+                      <option value="__custom__">自定义模型 ID…</option>
+                    </select>
+                  </div>
+                  <div class="field-grid">
+                    <div class="field">
+                      <label for="drw-f-live-model">Live 模型 ID</label>
+                      <input type="text" id="drw-f-live-model" value="gemini-4-live" placeholder="gemini-4-live" autocomplete="off" />
+                    </div>
+                    <div class="field">
+                      <label for="drw-sel-live-thinking">thinkingLevel</label>
+                      <select id="drw-sel-live-thinking" aria-label="Gemini Live thinkingLevel">
+                        <option value="minimal">minimal（推荐）</option>
+                        <option value="low">low</option>
+                        <option value="medium">medium</option>
+                        <option value="high">high</option>
+                        <option value="">不传</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="field-grid">
+                    <div class="field">
+                      <label for="drw-f-live-api-key-env">密钥环境变量名</label>
+                      <input type="text" id="drw-f-live-api-key-env" value="GEMINI_API_KEY" placeholder="GEMINI_API_KEY" autocomplete="off" />
+                    </div>
+                    <div class="field">
+                      <label for="drw-f-live-api-key">临时内存密钥（不落盘）</label>
+                      <input type="password" id="drw-f-live-api-key" placeholder="留空读环境变量" autocomplete="off" />
+                    </div>
+                  </div>
+                  <div class="backend-cfg-actions">
+                    <span class="backend-cfg-msg" id="drw-live-config-msg" role="status"></span>
+                    <button type="button" class="mini-btn" id="drw-btn-save-gemini-live">应用 Live 配置</button>
+                  </div>
                 </div>
-                <div class="field">
-                  <label for="drw-f-live-api-key">临时内存密钥（绝不落盘）</label>
-                  <input type="password" id="drw-f-live-api-key" placeholder="留空读环境变量" autocomplete="off" />
-                </div>
-              </div>
-              <div class="backend-cfg-actions">
-                <span class="backend-cfg-msg" id="drw-live-config-msg" role="status"></span>
-                <button type="button" class="mini-btn" id="drw-btn-save-gemini-live">应用 Live 配置</button>
-              </div>
+              </details>
             </div>
           </div>
 
+          <div class="d-card tts-mode-card" id="tts-mode-card">
+            <div class="d-card-head">
+              <span class="section-label">播报与音色预设</span>
+              <span class="d-chip-badge mono" id="tts-mode-badge">流畅极速 (1.0)</span>
+            </div>
+            <div class="tts-mode-seg" id="tts-mode-seg" role="group" aria-label="语速与表达风格切换">
+              <div class="goo-layer" aria-hidden="true">
+                <span class="goo-drop goo-trail"></span>
+                <span class="goo-drop goo-mid"></span>
+                <span class="goo-drop goo-lead"></span>
+              </div>
+              <button type="button" class="tts-mode-btn active" id="btn-tts-mode-fast" data-tts-mode="fast" aria-pressed="true">流畅极速</button>
+              <button type="button" class="tts-mode-btn" id="btn-tts-mode-expressive" data-tts-mode="expressive" aria-pressed="false">强表现力</button>
+            </div>
+
+            <div class="preset-list-head preset-list-head-spaced">
+              <span class="dual-sub-title">已保存音色预设</span>
+              <button type="button" class="mini-btn" id="btn-audition">试听当前音色</button>
+            </div>
+            <ul class="preset-list" id="preset-list" aria-label="音色预设列表"></ul>
+            <p class="form-msg" id="preset-form-msg" role="status"></p>
+          </div>
+
+          <!-- Advanced Voice & Audio Engineering (Collapsed by Default) -->
+          <details class="adv-drawer-group" id="drw-voice-adv-details">
+            <summary class="adv-drawer-summary">
+              <span class="adv-drawer-title">高级设置 · 音色编辑与音频调优</span>
+              <span class="adv-drawer-caret" aria-hidden="true"></span>
+            </summary>
+            <div class="adv-drawer-body">
+              <form class="preset-form" id="preset-form" novalidate>
+                <div class="d-card-head">
+                  <span class="section-label">编辑音色预设</span>
+                  <button type="button" class="mini-btn" id="btn-new-preset">+ 新建预设</button>
+                </div>
+
+                <div class="field">
+                  <label for="f-name">预设名称</label>
+                  <input id="f-name" name="name" type="text" maxlength="64" required placeholder="例如：沉稳播报 / 轻快对话" />
+                </div>
+
+                <div class="field voice-library-box" id="voice-library-box">
+                  <div class="field-row-label">
+                    <label for="f-voice-id">Breeze 持久音色（锁定声线）</label>
+                    <button type="button" class="mini-btn voice-refresh-btn" id="btn-refresh-voices">刷新音色库</button>
+                  </div>
+                  <div class="voice-lib-error" id="voice-library-error" role="alert" hidden>
+                    <p class="voice-lib-error-text" id="voice-library-error-text"></p>
+                    <button type="button" class="mini-btn" id="btn-retry-voices">重试</button>
+                  </div>
+                  <select id="f-voice-id" name="voice_id" aria-label="固定参考音色 voice_id">
+                    <option value="">（请选择有效参考音色 · 留空将拦截播报）</option>
+                  </select>
+                  <span class="voice-status-hint" id="voice-id-status" role="status"></span>
+                </div>
+
+                <div class="field">
+                  <label for="f-instruction">语气与表达指导</label>
+                  <textarea id="f-instruction" name="instruction" rows="2" maxlength="500" placeholder="Speak clearly and naturally at a steady pace."></textarea>
+                </div>
+
+                <div class="field">
+                  <label for="f-sample">试听文案</label>
+                  <textarea id="f-sample" name="sample_text" rows="2" maxlength="240" placeholder="你好，这是 parasite 的实时音色试听。"></textarea>
+                </div>
+
+                <details class="advanced-box">
+                  <summary>TTS 底层采样参数（cfg / seed / top_p 等）</summary>
+                  <div class="field-grid">
+                    <div class="field">
+                      <label for="f-cfg"><code>cfg_scale</code></label>
+                      <input id="f-cfg" name="cfg_scale" type="number" min="1" max="10" step="0.5" value="1.0" />
+                    </div>
+                    <div class="field">
+                      <label for="f-seed"><code>seed</code></label>
+                      <input id="f-seed" name="seed" type="number" min="0" max="2147483647" step="1" value="42" />
+                    </div>
+                    <div class="field">
+                      <label for="f-temp"><code>temperature</code></label>
+                      <input id="f-temp" name="temperature" type="number" min="0" max="2" step="0.05" value="0" />
+                    </div>
+                    <div class="field">
+                      <label for="f-topk"><code>top_k</code></label>
+                      <input id="f-topk" name="top_k" type="number" min="0" max="500" step="1" value="0" />
+                    </div>
+                    <div class="field">
+                      <label for="f-topp"><code>top_p</code></label>
+                      <input id="f-topp" name="top_p" type="number" min="0" max="1" step="0.05" value="0" />
+                    </div>
+                    <div class="field">
+                      <label for="f-rep"><code>repetition_penalty</code></label>
+                      <input id="f-rep" name="repetition_penalty" type="number" min="0" max="3" step="0.05" value="0" />
+                    </div>
+                    <div class="field">
+                      <label for="f-split"><code>split_chars</code></label>
+                      <input id="f-split" name="split_chars" type="number" min="0" max="4000" step="50" value="600" />
+                    </div>
+                    <div class="field">
+                      <label for="f-maxtok"><code>max_new_tokens</code></label>
+                      <input id="f-maxtok" name="max_new_tokens" type="number" min="0" max="2000" step="25" value="0" />
+                    </div>
+                  </div>
+                </details>
+
+                <div class="form-actions">
+                  <button type="submit" class="btn-primary" id="btn-save-preset">保存预设</button>
+                  <button type="button" class="btn-danger" id="btn-delete-preset">删除</button>
+                </div>
+              </form>
+
+              <div
+                class="d-card audio-purifier-card"
+                id="audio-purifier-card"
+                data-aec="true"
+                data-ns="true"
+                data-voiceprint="false"
+                data-enrolled="false"
+                data-enrolling="false"
+              >
+                <div class="d-card-head">
+                  <span class="section-label">音频净化与声纹门禁</span>
+                  <span class="d-chip-badge mono" id="audio-purifier-badge">AEC + NS · 声纹未录</span>
+                </div>
+                <div class="dc-toggle-list">
+                  <div class="dc-toggle-row">
+                    <div class="dc-toggle-copy">
+                      <span class="dc-toggle-title">防外放串麦（AEC 回声消除）</span>
+                      <span class="dc-toggle-desc">纯 CPU 回采抵消电脑外放音乐与视频串音</span>
+                    </div>
+                    <label class="switch switch-compact" title="防外放串麦开关">
+                      <input type="checkbox" id="drw-chk-ap-aec" checked />
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                  <div class="dc-toggle-row">
+                    <div class="dc-toggle-copy">
+                      <span class="dc-toggle-title">环境降噪（NS · 纯 CPU）</span>
+                      <span class="dc-toggle-desc">滤除低频嗡嗡与风扇、键盘环境杂音</span>
+                    </div>
+                    <label class="switch switch-compact" title="环境降噪开关">
+                      <input type="checkbox" id="drw-chk-ap-ns" checked />
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                  <div class="dc-toggle-row">
+                    <div class="dc-toggle-copy">
+                      <span class="dc-toggle-title">只认主人声纹（声纹门禁）</span>
+                      <span class="dc-toggle-desc">本地校验，录入后自动拦截旁人/电视人声</span>
+                    </div>
+                    <label class="switch switch-compact" title="只认主人声纹门禁开关">
+                      <input type="checkbox" id="drw-chk-ap-voiceprint" />
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                </div>
+                <div class="ap-threshold-wrap">
+                  <div class="field-row-label">
+                    <span class="ap-sub-label">声纹严格度</span>
+                    <span class="ap-threshold-val mono" id="ap-threshold-val">均衡 · 0.60</span>
+                  </div>
+                  <div class="ap-threshold-seg" id="ap-threshold-seg" role="radiogroup" aria-label="声纹门禁阈值档位">
+                    <button type="button" class="ap-thresh-btn" id="btn-ap-thresh-strict" data-ap-threshold="strict" role="radio" aria-checked="false">严格 (0.72)</button>
+                    <button type="button" class="ap-thresh-btn active" id="btn-ap-thresh-balanced" data-ap-threshold="balanced" role="radio" aria-checked="true">均衡 (0.60)</button>
+                    <button type="button" class="ap-thresh-btn" id="btn-ap-thresh-relaxed" data-ap-threshold="relaxed" role="radio" aria-checked="false">宽松 (0.48)</button>
+                  </div>
+                </div>
+                <div class="ap-enroll-countdown" id="ap-enroll-countdown" role="status" hidden>
+                  <span class="ap-enroll-dot" aria-hidden="true"></span>
+                  <span class="ap-enroll-text" id="ap-enroll-countdown-text">正在录制主人声纹… 请自然说出 3 句话（剩余 8.0s）</span>
+                </div>
+                <div class="ap-actions-row">
+                  <button type="button" class="mini-btn ap-enroll-btn" id="drw-btn-ap-enroll">录入主人声纹（说 3 句话，约 8 秒）</button>
+                  <button type="button" class="mini-btn ap-clear-btn" id="drw-btn-ap-clear" hidden>清除声纹</button>
+                </div>
+                <p class="sv-privacy-note" id="audio-purifier-privacy-note">
+                  主人声纹仅存于本机 <code>%LOCALAPPDATA%</code>，绝不上传云端。
+                </p>
+                <div class="dc-status-bar" id="audio-purifier-status-bar" data-status="idle" role="status">
+                  <span class="dc-status-dot" aria-hidden="true"></span>
+                  <span class="dc-status-text" id="audio-purifier-status-text">声纹未录入（默认放行） · 已拦截非主人 0 次 · 回声抑制待命</span>
+                </div>
+              </div>
+
+              <div class="d-card" id="pause-tolerance-card">
+                <div class="d-card-head">
+                  <label class="section-label" for="drw-rng-silence-s">停顿容忍时长</label>
+                  <span class="d-chip-badge mono" id="pause-tolerance-badge">1.5s</span>
+                </div>
+                <input
+                  type="range"
+                  class="d-range-slider"
+                  id="drw-rng-silence-s"
+                  min="0.8"
+                  max="3.0"
+                  step="0.1"
+                  value="1.5"
+                  aria-label="停顿容忍时长（0.8 秒至 3.0 秒）"
+                />
+                <div class="d-range-scale" aria-hidden="true">
+                  <span>0.8s 紧凑</span>
+                  <span>1.5s 默认</span>
+                  <span>3.0s 从容</span>
+                </div>
+                <p class="d-target-hint" id="pause-tolerance-hint">
+                  连续对话静音超过该时长才切句；未说完自动宽限续说。
+                </p>
+              </div>
+
+              <div class="d-toggle-card" id="smart-turn-card">
+                <div class="d-toggle-info">
+                  <div class="d-toggle-title-row">
+                    <h4>Smart Turn v3 语义断句</h4>
+                    <span class="d-chip-badge mono" id="smart-turn-badge">CPU 检测中…</span>
+                  </div>
+                  <p id="smart-turn-desc">纯 CPU 语义端预测：说完约 0.5s 快切，思考停顿自动续听。</p>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="drw-chk-smart-turn" checked />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+
+              <div class="d-card" id="hotwords-card">
+                <div class="d-card-head">
+                  <span class="section-label">个人专名热词与同音纠错</span>
+                  <div class="d-card-head-right">
+                    <span class="d-chip-badge mono" id="hotwords-badge">读取中…</span>
+                    <label class="switch switch-compact" title="启用专名热词与同音规范化">
+                      <input type="checkbox" id="drw-chk-hotwords" checked />
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                </div>
+                <p class="d-target-hint" id="hotwords-hint">
+                  自定义规则每行一条（<code>错词 =&gt; 正词</code> 或单独专名）。
+                </p>
+                <textarea
+                  id="drw-f-hotwords-rules"
+                  class="hotwords-textarea"
+                  rows="3"
+                  placeholder="例如：&#10;白龙马 => WhiteHorse&#10;MyProject"
+                  aria-label="自定义热词与同音纠错规则"
+                ></textarea>
+                <div class="hotwords-actions">
+                  <span class="backend-cfg-msg" id="drw-hotwords-msg" role="status"></span>
+                  <button type="button" class="mini-btn" id="drw-btn-save-hotwords">保存热词</button>
+                </div>
+              </div>
+
+              <div class="d-toggle-card" id="thinking-filler-card">
+                <div class="d-toggle-info">
+                  <div class="d-toggle-title-row">
+                    <h4>思考过渡语气词</h4>
+                    <span class="d-chip-badge" id="thinking-filler-badge">读取中…</span>
+                  </div>
+                  <p id="thinking-filler-desc">思考超过 2.2 秒未出声时播放当前音色短过渡词，正文到达立即切停。</p>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="drw-chk-thinking-filler" checked />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <!-- TAB 2: Desktop Control, GUI Vision Model & Screen Vision -->
+        <div class="d-pane" data-pane="chat" role="tabpanel" hidden>
           <div class="d-card desktop-control-card" id="desktop-control-card" data-enabled="true">
             <div class="d-card-head">
-              <span class="section-label">桌面快手操控（Computer Use）</span>
+              <span class="section-label">桌面操控</span>
               <span class="d-chip-badge mono" id="desktop-control-badge">已启用 · 护栏开启</span>
             </div>
+
             <div class="dc-toggle-list">
               <div class="dc-toggle-row">
                 <div class="dc-toggle-copy">
-                  <span class="dc-toggle-title">允许 Gemini Live 操控本机桌面</span>
-                  <span class="dc-toggle-desc">通过独立视觉引擎（operate_desktop）闭环执行桌面操控与屏幕标注；关闭后全量拦截</span>
+                  <span class="dc-toggle-title">允许操控本机桌面</span>
+                  <span class="dc-toggle-desc">开启后可通过视觉引擎执行点击、输入与窗口操作</span>
                 </div>
-                <label class="switch switch-compact" title="桌面快手操控总开关">
+                <label class="switch switch-compact" title="桌面操控总开关">
                   <input type="checkbox" id="drw-chk-desktop-control" checked />
                   <span class="switch-track"></span>
                 </label>
               </div>
-              <div class="dc-toggle-row">
-                <div class="dc-toggle-copy">
-                  <span class="dc-toggle-title">高风险动作口头二次确认</span>
-                  <span class="dc-toggle-desc">付款/删除/清空回收站/对外发送/优雅关窗须先口头确认并校验 30 秒令牌</span>
-                </div>
-                <label class="switch switch-compact" title="高风险动作确认开关">
-                  <input type="checkbox" id="drw-chk-desktop-confirm-high-risk" checked />
-                  <span class="switch-track"></span>
-                </label>
-              </div>
-              <div class="dc-toggle-row dc-speculative-row" id="drw-speculative-row">
-                <div class="dc-toggle-copy">
-                  <span class="dc-toggle-title-row">
-                    <span class="dc-toggle-title">边说边抢跑</span>
-                    <span class="d-chip-badge mono dc-speculative-hits-badge" id="drw-speculative-hits-badge" data-hits="0">命中 0 次</span>
-                  </span>
-                  <span class="dc-toggle-desc">说话中途提前执行可逆首步，如先开浏览器（零模型费用 · 遇否定词自动抑制）</span>
-                </div>
-                <label class="switch switch-compact" title="边说边抢跑预执行开关">
-                  <input type="checkbox" id="drw-chk-speculative-early-act" checked />
-                  <span class="switch-track"></span>
-                </label>
-              </div>
             </div>
+
             <div class="dc-gui-engine-box" id="drw-gui-engine-box" data-provider="gemini_native">
               <div class="dual-sub-head">
-                <span class="dual-sub-title">GUI 视觉操控引擎</span>
+                <span class="dual-sub-title">GUI 视觉引擎</span>
                 <span class="d-chip-badge mono" id="drw-gui-provider-badge">Gemini 原生 · 1067px</span>
               </div>
               <div class="field dc-gui-model-field">
-                <label for="drw-sel-gui-provider">视觉引擎协议</label>
+                <label for="drw-sel-gui-provider">视觉服务商</label>
                 <select id="drw-sel-gui-provider" aria-label="GUI 视觉引擎协议">
-                  <option value="gemini_native">Gemini 原生免费（429/503 自动兜底）</option>
-                  <option value="openai_compat">OpenAI · CPA 中转站（支持 gpt-6.1-terra）</option>
+                  <option value="gemini_native">Gemini 原生免费（自动兜底）</option>
+                  <option value="openai_compat">OpenAI · CPA 中转站（支持 cpa/gpt-6.1-sol）</option>
                 </select>
               </div>
               <div id="drw-gui-gemini-panel">
                 <div class="field dc-gui-model-field">
-                  <label for="drw-sel-gui-model">GUI 视觉操控模型（默认免费 · 429/503 自动兜底）</label>
+                  <label for="drw-sel-gui-model">视觉模型</label>
                   <select id="drw-sel-gui-model" aria-label="GUI 视觉操控模型">
-                    <option value="gemini-3-flash-preview">gemini-3-flash-preview（默认免费 · 推荐）</option>
-                    <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（免费兜底 · 极速）</option>
-                    <option value="gemini-3.1-flash-lite-preview">gemini-3.1-flash-lite-preview（3.1 轻量预览）</option>
-                    <option value="gemini-3.5-flash">gemini-3.5-flash（3.5 标准视觉）</option>
+                    <option value="gemini-3-flash-preview">gemini-3-flash-preview（推荐 · 免费）</option>
+                    <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（极速兜底）</option>
+                    <option value="gemini-3.1-flash-lite-preview">gemini-3.1-flash-lite-preview（轻量预览）</option>
+                    <option value="gemini-3.5-flash">gemini-3.5-flash（标准视觉）</option>
                   </select>
                 </div>
               </div>
               <div id="drw-gui-openai-panel" class="dc-gui-openai-panel" hidden>
                 <div class="field dc-gui-model-field">
-                  <label for="drw-f-gui-openai-base-url">Base URL（OpenAI 官方或 CPA 中转站）</label>
-                  <input type="url" id="drw-f-gui-openai-base-url" value="https://api.openai.com/v1" placeholder="https://api.openai.com/v1 或 http://127.0.0.1:8317/v1" autocomplete="off" />
+                  <label for="drw-sel-gui-openai-model-preset">推荐视觉模型</label>
+                  <select id="drw-sel-gui-openai-model-preset" aria-label="OpenAI / CPA 推荐视觉模型">
+                    <option value="cpa/gpt-6.1-sol">cpa/gpt-6.1-sol（CPA 优先推荐）</option>
+                    <option value="gpt-6.1-terra">gpt-6.1-terra（极速推荐）</option>
+                    <option value="gpt-5.4">gpt-5.4（高精度）</option>
+                    <option value="gpt-4o">gpt-4o（经典稳定）</option>
+                    <option value="deepseek-vl">deepseek-vl（开源兼容）</option>
+                    <option value="__custom__">自定义模型 ID…</option>
+                  </select>
                 </div>
-                <div class="field-grid">
-                  <div class="field dc-gui-model-field">
-                    <label for="drw-sel-gui-openai-model-preset">推荐视觉模型</label>
-                    <select id="drw-sel-gui-openai-model-preset" aria-label="OpenAI / CPA 推荐视觉模型">
-                      <option value="gpt-6.1-terra">gpt-6.1-terra（极速推荐）</option>
-                      <option value="gpt-5.4">gpt-5.4（高精度）</option>
-                      <option value="gpt-4o">gpt-4o（经典稳定）</option>
-                      <option value="deepseek-vl">deepseek-vl（开源兼容）</option>
-                      <option value="__custom__">自定义模型 ID…</option>
-                    </select>
-                  </div>
-                  <div class="field dc-gui-model-field">
-                    <label for="drw-f-gui-openai-model">模型 ID</label>
-                    <input type="text" id="drw-f-gui-openai-model" value="gpt-6.1-terra" placeholder="gpt-6.1-terra" autocomplete="off" />
-                  </div>
-                </div>
-                <div class="field-grid">
-                  <div class="field dc-gui-model-field">
-                    <label for="drw-sel-gui-effort">reasoning_effort</label>
-                    <select id="drw-sel-gui-effort" aria-label="GUI 视觉模型 reasoning_effort">
-                      <option value="auto">自动（复杂任务首轮轻思考）</option>
-                      <option value="none">none（极速推荐）</option>
-                      <option value="minimal">minimal</option>
-                      <option value="low">low（轻度思考）</option>
-                      <option value="medium">medium</option>
-                      <option value="high">high</option>
-                      <option value="">不传</option>
-                    </select>
-                  </div>
-                  <div class="field dc-gui-model-field">
-                    <label for="drw-sel-gui-api-format">接口协议</label>
-                    <select id="drw-sel-gui-api-format" aria-label="OpenAI 兼容接口协议">
-                      <option value="auto">auto（自动适配）</option>
-                      <option value="chat_completions">/v1/chat/completions</option>
-                      <option value="responses">/v1/responses</option>
-                    </select>
-                  </div>
-                </div>
-                <div class="field-grid">
-                  <div class="field dc-gui-model-field">
-                    <label for="drw-sel-gui-service-tier">service_tier</label>
-                    <select id="drw-sel-gui-service-tier" aria-label="OpenAI service_tier">
-                      <option value="auto">auto（默认）</option>
-                      <option value="fast">fast（极速通道）</option>
-                      <option value="priority">priority</option>
-                    </select>
-                  </div>
-                  <div class="field dc-gui-model-field">
-                    <label for="drw-f-gui-openai-key-env">密钥环境变量名</label>
-                    <input type="text" id="drw-f-gui-openai-key-env" value="OPENAI_API_KEY" placeholder="OPENAI_API_KEY / CPA_API_KEY" autocomplete="off" />
-                  </div>
-                </div>
-                <div class="field dc-gui-model-field">
-                  <label for="drw-f-gui-openai-key">临时内存密钥（仅当前会话 · 绝不落盘）</label>
-                  <input type="password" id="drw-f-gui-openai-key" placeholder="留空读取上方环境变量" autocomplete="off" />
-                </div>
-              </div>
-              <div class="dc-gui-engine-actions">
-                <button type="button" class="mini-btn" id="drw-btn-save-gui-engine" hidden>应用引擎配置</button>
-                <button type="button" class="mini-btn" id="drw-btn-test-gui-model" title="发送最小文本探针验证当前视觉模型连通性与延迟（绝不落盘密钥）">测试连通性</button>
-                <span class="dc-gui-test-msg" id="drw-gui-test-msg" role="status"></span>
               </div>
             </div>
+
             <div class="dc-actions-row">
-              <button type="button" class="btn-danger dc-emergency-btn" id="drw-btn-desktop-emergency-stop" title="立即清空待确认令牌并中止排队桌面动作（同 Esc）">紧急停止 · Esc</button>
-              <span class="dc-handoff-note">写代码与深度长任务自动转派后台 Orca 执行</span>
+              <button type="button" class="btn-danger dc-emergency-btn" id="drw-btn-desktop-emergency-stop" title="立即中止排队桌面动作并清空确认令牌 (Esc)">紧急停止 · Esc</button>
+              <span class="dc-handoff-note">长任务自动转派后台 Orca</span>
             </div>
             <div class="dc-status-bar" id="desktop-action-status-bar" data-status="idle" role="status">
               <span class="dc-status-dot" aria-hidden="true"></span>
-              <span class="dc-status-text" id="desktop-action-status-text">就绪：GUI 视觉引擎待命（gemini-3-flash-preview · 自动兜底 gemini-3.5-flash-lite）</span>
+              <span class="dc-status-text" id="desktop-action-status-text">就绪：GUI 视觉引擎待命（gemini-3-flash-preview）</span>
             </div>
-          </div>
-
-          <div class="d-card user-habits-card" id="user-habits-card">
-            <details class="user-habits-details" id="drw-user-habits-details">
-              <summary class="user-habits-summary" id="drw-user-habits-summary">
-                <span class="section-label">个人习惯与软件经验（本地保存）</span>
-                <span class="d-chip-badge mono" id="user-habits-badge">5 场景 · 7 条笔记</span>
-              </summary>
-              <div class="user-habits-body">
-                <p class="d-target-hint">
-                  纯本地三层记忆（存 <code>%LOCALAPPDATA%</code>，绝不进 git、不存个人路径）：成功操控同场景软件 &ge; 2 次自动学成默认偏好，支持手动覆盖锁定与单软件小笔记按需注入。
-                </p>
-                <div class="dual-sub-head">
-                  <span class="dual-sub-title">场景默认软件（自动学习 / 手动锁定）</span>
-                </div>
-                <div class="habits-intents-list" id="drw-habits-intents-list" aria-label="场景默认软件列表"></div>
-
-                <div class="dual-sub-head dual-sub-divider">
-                  <span class="dual-sub-title">单软件经验笔记</span>
-                  <label class="switch switch-compact" title="允许保存和使用软件经验笔记">
-                    <input type="checkbox" id="drw-chk-app-notes" aria-label="允许保存和使用软件经验笔记" checked />
-                    <span class="switch-track"></span>
-                  </label>
-                </div>
-                <p class="d-target-hint">保存会替换同名笔记。也可在输入栏键入 <code>/take_note Chrome：按 Ctrl+L 聚焦地址栏</code> 确认追加。仅匹配的笔记会随请求发给 GUI 模型；关闭后保留查看和删除。</p>
-                <div class="habits-notes-list" id="drw-habits-notes-list" aria-label="单软件经验笔记列表"></div>
-                <div class="habits-add-row">
-                  <input type="text" id="drw-f-habit-note-app" placeholder="软件名（如 QQ音乐）" maxlength="48" autocomplete="off" aria-label="经验笔记软件名" />
-                  <input type="text" id="drw-f-habit-note-text" placeholder="1-2 行精简防踩坑诀窍…" maxlength="220" autocomplete="off" aria-label="经验笔记内容" />
-                  <button type="button" class="mini-btn" id="drw-btn-add-habit-note">保存笔记</button>
-                </div>
-                <div class="habits-actions-row">
-                  <span class="backend-cfg-msg" id="drw-habits-msg" role="status"></span>
-                  <div class="habits-btn-group">
-                    <button type="button" class="mini-btn" id="drw-btn-reset-habits" title="恢复内置默认场景与通用经验笔记">恢复默认</button>
-                    <button type="button" class="mini-btn habits-clear-btn" id="drw-btn-clear-habits" title="一键清空所有自动学习计数、默认偏好与经验笔记">一键清空</button>
-                  </div>
-                </div>
-              </div>
-            </details>
+            <div class="dc-token-bar" id="drw-gui-token-bar" data-has-usage="false" role="status" aria-live="polite">
+              <span class="dc-token-summary mono" id="drw-gui-token-summary">Token 总计 0 · 输入 0 (缓存 0%) · 输出 0 · 最近 0</span>
+              <button
+                type="button"
+                class="mini-btn dc-token-reset-btn"
+                id="drw-btn-reset-gui-tokens"
+                title="清零本会话 GUI 视觉模型 Token 统计"
+                disabled
+              >清零</button>
+            </div>
           </div>
 
           <div class="d-card screen-vision-card" id="screen-vision-card" data-enabled="true" data-watch="false">
             <div class="d-card-head">
-              <span class="section-label">屏幕视觉（Gemini Live）</span>
+              <span class="section-label">屏幕视觉</span>
               <span class="d-chip-badge mono" id="screen-vision-badge">按需看屏就绪</span>
             </div>
-            <div class="dc-toggle-list">
-              <div class="dc-toggle-row">
-                <div class="dc-toggle-copy">
-                  <span class="dc-toggle-title">允许按需看屏（look_at_screen）</span>
-                  <span class="dc-toggle-desc">仅当你提到屏幕、报错或说「你看」时截 1 帧；自动跳过 parasite 自身与密码管理器窗口</span>
-                </div>
-                <label class="switch switch-compact" title="屏幕视觉按需看屏总开关">
-                  <input type="checkbox" id="drw-chk-screen-vision" checked />
-                  <span class="switch-track"></span>
-                </label>
+            <div class="dc-toggle-row">
+              <div class="dc-toggle-copy">
+                <span class="dc-toggle-title">允许按需看屏</span>
+                <span class="dc-toggle-desc">仅在你提到屏幕内容时截 1 帧，自动跳过密码管理器</span>
               </div>
-              <div class="dc-toggle-row">
-                <div class="dc-toggle-copy">
-                  <span class="dc-toggle-title">持续盯屏（每 0.8s 变化推帧）</span>
-                  <span class="dc-toggle-desc">默认关闭；开启后顶栏与悬浮球亮脉冲红灯，画面静止自动去重，断连或切本地立即退出</span>
-                </div>
-                <label class="switch switch-compact" title="持续盯屏开关（默认关闭）">
-                  <input type="checkbox" id="drw-chk-screen-watch" />
-                  <span class="switch-track"></span>
-                </label>
-              </div>
+              <label class="switch switch-compact" title="屏幕视觉总开关">
+                <input type="checkbox" id="drw-chk-screen-vision" checked />
+                <span class="switch-track"></span>
+              </label>
             </div>
-            <div class="field sv-scope-field">
-              <label for="drw-sel-screen-scope">默认截取范围</label>
-              <select id="drw-sel-screen-scope" aria-label="屏幕视觉截取范围">
-                <option value="window">活动业务窗口（推荐 · 字更清、省 Token）</option>
-                <option value="screen">全屏（多显示器全景）</option>
-              </select>
-            </div>
-            <div class="dc-actions-row">
-              <button type="button" class="mini-btn" id="drw-btn-capture-screen-once" title="手动向当前 Gemini Live 会话推送 1 帧画面">看一眼屏幕 · 喂 1 帧</button>
-              <span class="sv-frames-meta mono" id="screen-vision-frames-meta">已发 0 帧 · 压缩续命已开</span>
-            </div>
-            <p class="sv-privacy-note" id="screen-vision-privacy-note">
-              隐私说明：截帧仅在内存中流转，绝不落盘或写入日志；Google 免费层数据可能用于改进服务，处理敏感信息建议关闭看屏或改用付费层。
-            </p>
-            <div class="dc-status-bar" id="screen-vision-status-bar" data-status="idle" role="status">
-              <span class="dc-status-dot" aria-hidden="true"></span>
-              <span class="dc-status-text" id="screen-vision-status-text">就绪：按需看屏已开启（持续盯屏关闭 · 敏感窗口黑名单生效）</span>
-            </div>
+            <p class="sv-privacy-note" id="visual-memory-answer" role="status" hidden></p>
           </div>
 
-          <div
-            class="d-card audio-purifier-card"
-            id="audio-purifier-card"
-            data-aec="true"
-            data-ns="true"
-            data-voiceprint="false"
-            data-enrolled="false"
-            data-enrolling="false"
-          >
-            <div class="d-card-head">
-              <span class="section-label">音频净化与主人声纹门禁</span>
-              <span class="d-chip-badge mono" id="audio-purifier-badge">AEC + NS · 声纹未录</span>
-            </div>
-            <div class="dc-toggle-list">
-              <div class="dc-toggle-row">
-                <div class="dc-toggle-copy">
-                  <span class="dc-toggle-title">防外放串麦（AEC 回声消除）</span>
-                  <span class="dc-toggle-desc">WASAPI 实时回采电脑外放，纯 CPU 自适应抵消音乐/视频串音并保留近端人声</span>
+          <!-- Advanced Desktop Control, Vision & Backend Routing (Collapsed by Default) -->
+          <details class="adv-drawer-group" id="drw-control-adv-details">
+            <summary class="adv-drawer-summary">
+              <span class="adv-drawer-title">高级设置 · 操控细项与连接后端</span>
+              <span class="adv-drawer-caret" aria-hidden="true"></span>
+            </summary>
+            <div class="adv-drawer-body">
+              <div class="d-card">
+                <div class="d-card-head">
+                  <span class="section-label">安全护栏与抢跑</span>
                 </div>
-                <label class="switch switch-compact" title="防外放串麦开关（默认开启）">
-                  <input type="checkbox" id="drw-chk-ap-aec" checked />
-                  <span class="switch-track"></span>
-                </label>
-              </div>
-              <div class="dc-toggle-row">
-                <div class="dc-toggle-copy">
-                  <span class="dc-toggle-title">环境降噪（NS · 纯 CPU）</span>
-                  <span class="dc-toggle-desc">80Hz 高通滤除低频嗡嗡与敲桌声 + 自适应维纳滤波压制风扇/空调/键盘杂音</span>
+                <div class="dc-toggle-list">
+                  <div class="dc-toggle-row">
+                    <div class="dc-toggle-copy">
+                      <span class="dc-toggle-title">高风险动作口头二次确认</span>
+                      <span class="dc-toggle-desc">付款、删除、对外发送或关窗前需确认并校验 30 秒令牌</span>
+                    </div>
+                    <label class="switch switch-compact" title="高风险动作确认开关">
+                      <input type="checkbox" id="drw-chk-desktop-confirm-high-risk" checked />
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                  <div class="dc-toggle-row dc-speculative-row" id="drw-speculative-row">
+                    <div class="dc-toggle-copy">
+                      <span class="dc-toggle-title-row">
+                        <span class="dc-toggle-title">边说边抢跑</span>
+                        <span class="d-chip-badge mono dc-speculative-hits-badge" id="drw-speculative-hits-badge" data-hits="0">命中 0 次</span>
+                      </span>
+                      <span class="dc-toggle-desc">说话中途提前执行可逆首步（遇否定词自动抑制）</span>
+                    </div>
+                    <label class="switch switch-compact" title="边说边抢跑预执行开关">
+                      <input type="checkbox" id="drw-chk-speculative-early-act" checked />
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
                 </div>
-                <label class="switch switch-compact" title="环境降噪开关（默认开启）">
-                  <input type="checkbox" id="drw-chk-ap-ns" checked />
-                  <span class="switch-track"></span>
-                </label>
               </div>
-              <div class="dc-toggle-row">
-                <div class="dc-toggle-copy">
-                  <span class="dc-toggle-title">只认主人声纹（声纹门禁）</span>
-                  <span class="dc-toggle-desc">本地 3D-Speaker CPU 校验，未录入时默认放行，录入后自动拦截旁人/电视人声</span>
+
+              <div class="d-card">
+                <div class="d-card-head">
+                  <span class="section-label">GUI 引擎连接与推理参数</span>
                 </div>
-                <label class="switch switch-compact" title="只认主人声纹门禁开关">
-                  <input type="checkbox" id="drw-chk-ap-voiceprint" />
-                  <span class="switch-track"></span>
-                </label>
+                <div id="drw-gui-openai-adv-panel" class="dc-gui-openai-panel" hidden>
+                  <div class="field dc-gui-model-field">
+                    <label for="drw-f-gui-openai-base-url">Base URL（OpenAI 官方或 CPA 中转站）</label>
+                    <input type="url" id="drw-f-gui-openai-base-url" value="https://api.openai.com/v1" placeholder="https://api.openai.com/v1 或 http://127.0.0.1:8317/v1" autocomplete="off" />
+                  </div>
+                  <div class="field dc-gui-model-field">
+                    <label for="drw-f-gui-openai-model">自定义模型 ID</label>
+                    <input type="text" id="drw-f-gui-openai-model" value="gpt-6.1-terra" placeholder="cpa/gpt-6.1-sol" autocomplete="off" />
+                  </div>
+                  <div class="field-grid">
+                    <div class="field dc-gui-model-field">
+                      <label for="drw-sel-gui-effort">reasoning_effort</label>
+                      <select id="drw-sel-gui-effort" aria-label="GUI 视觉模型 reasoning_effort">
+                        <option value="auto">自动（首轮轻思考）</option>
+                        <option value="none">none（极速推荐）</option>
+                        <option value="minimal">minimal</option>
+                        <option value="low">low</option>
+                        <option value="medium">medium</option>
+                        <option value="high">high</option>
+                        <option value="">不传</option>
+                      </select>
+                    </div>
+                    <div class="field dc-gui-model-field">
+                      <label for="drw-sel-gui-api-format">接口协议</label>
+                      <select id="drw-sel-gui-api-format" aria-label="OpenAI 兼容接口协议">
+                        <option value="auto">auto（自动适配）</option>
+                        <option value="chat_completions">/v1/chat/completions</option>
+                        <option value="responses">/v1/responses</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="field-grid">
+                    <div class="field dc-gui-model-field">
+                      <label for="drw-sel-gui-service-tier">service_tier</label>
+                      <select id="drw-sel-gui-service-tier" aria-label="OpenAI service_tier">
+                        <option value="auto">auto（默认）</option>
+                        <option value="fast">fast（极速通道）</option>
+                        <option value="priority">priority</option>
+                      </select>
+                    </div>
+                    <div class="field dc-gui-model-field">
+                      <label for="drw-f-gui-openai-key-env">密钥环境变量名</label>
+                      <input type="text" id="drw-f-gui-openai-key-env" value="OPENAI_API_KEY" placeholder="OPENAI_API_KEY / CPA_API_KEY" autocomplete="off" />
+                    </div>
+                  </div>
+                  <div class="field dc-gui-model-field">
+                    <label for="drw-f-gui-openai-key">临时内存密钥（仅当前会话 · 不落盘）</label>
+                    <input type="password" id="drw-f-gui-openai-key" placeholder="留空读取上方环境变量" autocomplete="off" />
+                  </div>
+                </div>
+                <div class="dc-gui-engine-actions">
+                  <button type="button" class="mini-btn" id="drw-btn-save-gui-engine" hidden>应用引擎配置</button>
+                  <button type="button" class="mini-btn" id="drw-btn-test-gui-model" title="探针验证当前视觉模型连通性与延迟">测试连通性</button>
+                  <span class="dc-gui-test-msg" id="drw-gui-test-msg" role="status"></span>
+                </div>
               </div>
-            </div>
 
-            <div class="ap-threshold-wrap">
-              <div class="field-row-label">
-                <span class="ap-sub-label">声纹门禁严格度</span>
-                <span class="ap-threshold-val mono" id="ap-threshold-val">均衡 · 0.60</span>
-              </div>
-              <div class="ap-threshold-seg" id="ap-threshold-seg" role="radiogroup" aria-label="声纹门禁阈值档位">
-                <button type="button" class="ap-thresh-btn" id="btn-ap-thresh-strict" data-ap-threshold="strict" role="radio" aria-checked="false">严格 (0.72)</button>
-                <button type="button" class="ap-thresh-btn active" id="btn-ap-thresh-balanced" data-ap-threshold="balanced" role="radio" aria-checked="true">均衡 (0.60)</button>
-                <button type="button" class="ap-thresh-btn" id="btn-ap-thresh-relaxed" data-ap-threshold="relaxed" role="radio" aria-checked="false">宽松 (0.48)</button>
-              </div>
-            </div>
-
-            <div class="ap-enroll-countdown" id="ap-enroll-countdown" role="status" hidden>
-              <span class="ap-enroll-dot" aria-hidden="true"></span>
-              <span class="ap-enroll-text" id="ap-enroll-countdown-text">正在录制主人声纹… 请自然说出 3 句话（剩余 8.0s）</span>
-            </div>
-
-            <div class="ap-actions-row">
-              <button type="button" class="mini-btn ap-enroll-btn" id="drw-btn-ap-enroll">录入主人声纹（说 3 句话，约 8 秒）</button>
-              <button type="button" class="mini-btn ap-clear-btn" id="drw-btn-ap-clear" hidden>清除声纹</button>
-            </div>
-
-            <p class="sv-privacy-note" id="audio-purifier-privacy-note">
-              隐私说明：主人声纹特征向量仅存于本机 <code>%LOCALAPPDATA%</code>，绝不上传云端；全程纯 CPU 零显存运行。
-            </p>
-            <div class="dc-status-bar" id="audio-purifier-status-bar" data-status="idle" role="status">
-              <span class="dc-status-dot" aria-hidden="true"></span>
-              <span class="dc-status-text" id="audio-purifier-status-text">声纹未录入（默认放行） · 已拦截非主人 0 次 · 回声抑制待命</span>
-            </div>
-          </div>
-
-          <div class="d-card">
-            <div class="d-card-head">
-              <span class="section-label">对话后端</span>
-              <button type="button" class="mini-btn" id="drw-btn-backend-config" aria-expanded="false" hidden>配置参数</button>
-            </div>
-            <div class="field">
-              <select id="drw-sel-chat-backend" aria-label="选择对话后端">
-                <option value="orca">Orca Agent / Bot 会话（默认）</option>
-                <option value="gemini_native">Gemini 原生（SSE · Keep-Alive）</option>
-                <option value="openai_compat">OpenAI 兼容（SSE 流式）</option>
-                <option value="ollama">Ollama 本地（流式）</option>
-              </select>
-            </div>
-            <div class="backend-config-panel" id="drw-backend-config-panel" hidden>
-              <div class="field">
-                <label for="drw-f-backend-base-url">Base URL</label>
-                <input type="text" id="drw-f-backend-base-url" placeholder="http://127.0.0.1:11434" autocomplete="off" />
-              </div>
-              <div class="field">
-                <label for="drw-f-backend-model">Model</label>
-                <input type="text" id="drw-f-backend-model" placeholder="qwen3.5:4b" autocomplete="off" />
-              </div>
-              <div class="field" id="drw-wrap-backend-api-key" hidden>
-                <label for="drw-f-backend-api-key">API Key（仅内存不落盘，留空读环境变量）</label>
-                <input type="password" id="drw-f-backend-api-key" placeholder="留空读 OPENAI_API_KEY" autocomplete="off" />
-              </div>
-              <div class="backend-cfg-actions">
-                <span class="backend-cfg-msg" id="drw-backend-config-msg"></span>
-                <button type="button" class="mini-btn" id="drw-btn-save-backend-config">应用配置</button>
-              </div>
-            </div>
-          </div>
-
-          <div class="d-card" id="drw-orca-target-card">
-            <div class="d-card-head">
-              <span class="section-label">Orca 目标会话 / Bot</span>
-              <div class="d-card-head-right">
-                <span class="d-chip-badge" id="drw-orca-mode-chip">读取中…</span>
-                <button type="button" class="mini-btn voice-refresh-btn" id="drw-btn-refresh-targets">刷新列表</button>
-              </div>
-            </div>
-            <div class="field">
-              <select id="drw-sel-orca-target" aria-label="选择 Orca 目标会话或 Bot">
-                <option value="isolated:dedicated">隔离纯聊会话（TEST · 禁工具）</option>
-              </select>
-            </div>
-            <p class="d-target-hint" id="drw-orca-target-hint">
-              默认优先自动绑定专属语音 Bot「parasite」（未创建时回退「agent 开发」），手动切换后持久化优先。
-            </p>
-          </div>
-
-          <div class="d-card dual-brain-card" id="dual-brain-card">
-            <div class="d-card-head">
-              <span class="section-label">双脑分流（决策层 + 快脑 + 后台 Orca）</span>
-              <div class="d-card-head-right">
-                <span class="d-chip-badge mono" id="dual-brain-badge">已关闭</span>
-                <label class="switch switch-compact" title="启用双脑分流编排">
-                  <input type="checkbox" id="drw-chk-dual-brain" />
-                  <span class="switch-track"></span>
-                </label>
-              </div>
-            </div>
-            <p class="d-target-hint" id="dual-brain-hint">
-              前置决策层精准分流（提醒/实时/代码/画图并行派后台 Orca），快脑支持 Gemini 原生 Keep-Alive 主力与备选 429/5xx 自动切换，未配置时优雅回退单脑。
-            </p>
-            <div class="dual-brain-config-panel" id="drw-dual-brain-config">
-              <div class="dual-sub-head">
-                <span class="dual-sub-title">前置决策层</span>
-                <span class="d-chip-badge mono" id="drw-decision-router-badge">rules</span>
-              </div>
-              <div class="field-grid">
-                <div class="field">
-                  <label for="drw-sel-decision-router">决策后端</label>
-                  <select id="drw-sel-decision-router" aria-label="决策分流层后端">
-                    <option value="rules">rules · 毫秒规则（默认）</option>
-                    <option value="ollama_d1_omni">ollama_d1_omni · 纯 CPU</option>
-                    <option value="jev_compat">jev_compat · 云端预留</option>
+              <div class="d-card">
+                <div class="d-card-head">
+                  <span class="section-label">屏幕视觉进阶</span>
+                  <span class="sv-frames-meta mono" id="screen-vision-frames-meta">已发 0 帧 · 压缩续命已开</span>
+                </div>
+                <div class="dc-toggle-list">
+                  <div class="dc-toggle-row">
+                    <div class="dc-toggle-copy">
+                      <span class="dc-toggle-title">持续盯屏（每 0.8s 变化推帧）</span>
+                      <span class="dc-toggle-desc">开启后顶栏亮红灯，静止自动去重，断连自动退出</span>
+                    </div>
+                    <label class="switch switch-compact" title="持续盯屏开关（默认关闭）">
+                      <input type="checkbox" id="drw-chk-screen-watch" />
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                </div>
+                <div class="field sv-scope-field">
+                  <label for="drw-sel-screen-scope">默认截取范围</label>
+                  <select id="drw-sel-screen-scope" aria-label="屏幕视觉截取范围">
+                    <option value="window">活动业务窗口（推荐 · 字更清）</option>
+                    <option value="screen">全屏（多显示器全景）</option>
                   </select>
                 </div>
-                <div class="field">
-                  <label for="drw-f-decision-timeout">超时(ms)</label>
-                  <input type="number" id="drw-f-decision-timeout" min="100" max="3000" step="50" value="800" autocomplete="off" />
+                <div class="dc-actions-row">
+                  <button type="button" class="mini-btn" id="drw-btn-capture-screen-once" title="向当前 Gemini Live 会话手动推送 1 帧">看一眼屏幕 · 喂 1 帧</button>
                 </div>
-              </div>
-              <div class="field-grid" id="drw-wrap-decision-ollama" hidden>
-                <div class="field">
-                  <label for="drw-f-decision-ollama-url">Ollama 地址（强制 num_gpu=0）</label>
-                  <input type="text" id="drw-f-decision-ollama-url" placeholder="http://127.0.0.1:11434" autocomplete="off" />
-                </div>
-                <div class="field">
-                  <label for="drw-f-decision-ollama-model">决策模型</label>
-                  <input type="text" id="drw-f-decision-ollama-model" placeholder="d1-omni:600m" autocomplete="off" />
-                </div>
-              </div>
-              <div class="field-grid" id="drw-wrap-decision-jev" hidden>
-                <div class="field">
-                  <label for="drw-f-decision-jev-url">Jev 端点</label>
-                  <input type="text" id="drw-f-decision-jev-url" placeholder="https://api.typesafe.ai/v1/systemone" autocomplete="off" />
-                </div>
-                <div class="field">
-                  <label for="drw-f-decision-jev-key-env">Jev 密钥环境变量名</label>
-                  <input type="text" id="drw-f-decision-jev-key-env" placeholder="JEV_API_KEY" autocomplete="off" />
+                <p class="sv-privacy-note" id="screen-vision-privacy-note">
+                  截帧仅在内存中流转，绝不落盘或写入日志；敏感窗口黑名单默认生效。
+                </p>
+                <div class="dc-status-bar" id="screen-vision-status-bar" data-status="idle" role="status">
+                  <span class="dc-status-dot" aria-hidden="true"></span>
+                  <span class="dc-status-text" id="screen-vision-status-text">就绪：按需看屏已开启（持续盯屏关闭）</span>
                 </div>
               </div>
 
-              <div class="dual-sub-head dual-sub-divider">
-                <span class="dual-sub-title">主力快脑</span>
-                <button type="button" class="mini-btn" id="drw-btn-apply-recommended-fast" title="填充 Gemini 原生主力 + GLM 备选推荐模板">推荐模板</button>
+              <div class="d-card user-habits-card" id="user-habits-card">
+                <details class="user-habits-details" id="drw-user-habits-details">
+                  <summary class="user-habits-summary" id="drw-user-habits-summary">
+                    <span class="section-label">个人习惯与软件经验（本地）</span>
+                    <span class="d-chip-badge mono" id="user-habits-badge">5 场景 · 7 条笔记</span>
+                  </summary>
+                  <div class="user-habits-body">
+                    <p class="d-target-hint">
+                      纯本地保存（<code>%LOCALAPPDATA%</code>）：同场景成功操控 &ge; 2 次自动学成默认偏好，支持手动锁定与单软件经验笔记。
+                    </p>
+                    <div class="dual-sub-head">
+                      <span class="dual-sub-title">场景默认软件</span>
+                    </div>
+                    <div class="habits-intents-list" id="drw-habits-intents-list" aria-label="场景默认软件列表"></div>
+
+                    <div class="dual-sub-head dual-sub-divider">
+                      <span class="dual-sub-title">单软件经验笔记</span>
+                      <label class="switch switch-compact" title="允许保存和使用软件经验笔记">
+                        <input type="checkbox" id="drw-chk-app-notes" aria-label="允许保存和使用软件经验笔记" checked />
+                        <span class="switch-track"></span>
+                      </label>
+                    </div>
+                    <p class="d-target-hint">也可在输入栏键入 <code>/take_note Chrome：按 Ctrl+L 聚焦地址栏</code> 追加。</p>
+                    <div class="habits-notes-list" id="drw-habits-notes-list" aria-label="单软件经验笔记列表"></div>
+                    <div class="habits-add-row">
+                      <input type="text" id="drw-f-habit-note-app" placeholder="软件名（如 QQ音乐）" maxlength="48" autocomplete="off" aria-label="经验笔记软件名" />
+                      <input type="text" id="drw-f-habit-note-text" placeholder="1-2 行精简防踩坑诀窍…" maxlength="220" autocomplete="off" aria-label="经验笔记内容" />
+                      <button type="button" class="mini-btn" id="drw-btn-add-habit-note">保存笔记</button>
+                    </div>
+                    <div class="habits-actions-row">
+                      <span class="backend-cfg-msg" id="drw-habits-msg" role="status"></span>
+                      <div class="habits-btn-group">
+                        <button type="button" class="mini-btn" id="drw-btn-reset-habits" title="恢复默认">恢复默认</button>
+                        <button type="button" class="mini-btn habits-clear-btn" id="drw-btn-clear-habits" title="清空全部习惯与笔记">一键清空</button>
+                      </div>
+                    </div>
+                  </div>
+                </details>
               </div>
-              <div class="field-grid">
+
+              <div class="d-card">
+                <div class="d-card-head">
+                  <span class="section-label">对话后端</span>
+                  <button type="button" class="mini-btn" id="drw-btn-backend-config" aria-expanded="false" hidden>配置参数</button>
+                </div>
                 <div class="field">
-                  <label for="drw-sel-fast-backend">快脑协议</label>
-                  <select id="drw-sel-fast-backend" aria-label="快脑流式协议">
-                    <option value="openai_compat">OpenAI 兼容 SSE</option>
-                    <option value="gemini_native">Gemini 原生 SSE</option>
-                    <option value="ollama">Ollama 本地流式</option>
+                  <select id="drw-sel-chat-backend" aria-label="选择对话后端">
+                    <option value="orca">Orca Agent / Bot 会话（默认）</option>
+                    <option value="gemini_native">Gemini 原生（SSE · Keep-Alive）</option>
+                    <option value="openai_compat">OpenAI 兼容（SSE 流式）</option>
+                    <option value="ollama">Ollama 本地（流式）</option>
                   </select>
                 </div>
-                <div class="field">
-                  <label for="drw-f-fast-model">快脑模型</label>
-                  <input type="text" id="drw-f-fast-model" placeholder="gemini-3.5-flash-lite / glm-5.3-flash" autocomplete="off" />
-                </div>
-              </div>
-              <div class="field">
-                <label for="drw-f-fast-base-url">快脑流式端点（Base URL，留空则回退单脑）</label>
-                <input type="text" id="drw-f-fast-base-url" placeholder="https://generativelanguage.googleapis.com/v1beta" autocomplete="off" />
-              </div>
-              <div class="field-grid" id="drw-wrap-fast-thinking" hidden>
-                <div class="field">
-                  <label for="drw-sel-fast-thinking-level">thinkingLevel</label>
-                  <select id="drw-sel-fast-thinking-level" aria-label="Gemini thinkingLevel">
-                    <option value="minimal">minimal（推荐）</option>
-                    <option value="low">low</option>
-                    <option value="medium">medium</option>
-                    <option value="high">high</option>
-                    <option value="">不传</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label for="drw-f-fast-thinking-budget">thinkingBudget（可选）</label>
-                  <input type="number" id="drw-f-fast-thinking-budget" min="0" step="64" placeholder="留空默认" autocomplete="off" />
-                </div>
-              </div>
-              <div class="field-grid" id="drw-wrap-fast-reasoning">
-                <div class="field">
-                  <label for="drw-sel-fast-reasoning-effort">reasoning_effort</label>
-                  <select id="drw-sel-fast-reasoning-effort" aria-label="主力 reasoning_effort">
-                    <option value="">默认不传</option>
-                    <option value="low">low（GLM 推荐）</option>
-                    <option value="minimal">minimal</option>
-                    <option value="medium">medium</option>
-                    <option value="high">high</option>
-                    <option value="none">none</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label for="drw-sel-fast-enable-thinking">enable_thinking</label>
-                  <select id="drw-sel-fast-enable-thinking" aria-label="主力 enable_thinking">
-                    <option value="">默认不传</option>
-                    <option value="false">false（百炼/Qwen）</option>
-                    <option value="true">true</option>
-                  </select>
-                </div>
-              </div>
-              <div class="field-grid" id="drw-wrap-fast-keys">
-                <div class="field" id="drw-wrap-fast-api-key-env">
-                  <label for="drw-f-fast-api-key-env">密钥环境变量名</label>
-                  <input type="text" id="drw-f-fast-api-key-env" placeholder="GEMINI_API_KEY" autocomplete="off" />
-                </div>
-                <div class="field" id="drw-wrap-fast-api-key">
-                  <label for="drw-f-fast-api-key">临时内存密钥（不落盘）</label>
-                  <input type="password" id="drw-f-fast-api-key" placeholder="留空读环境变量" autocomplete="off" />
+                <div class="backend-config-panel" id="drw-backend-config-panel" hidden>
+                  <div class="field">
+                    <label for="drw-f-backend-base-url">Base URL</label>
+                    <input type="text" id="drw-f-backend-base-url" placeholder="http://127.0.0.1:11434" autocomplete="off" />
+                  </div>
+                  <div class="field">
+                    <label for="drw-f-backend-model">Model</label>
+                    <input type="text" id="drw-f-backend-model" placeholder="qwen3.5:4b" autocomplete="off" />
+                  </div>
+                  <div class="field" id="drw-wrap-backend-api-key" hidden>
+                    <label for="drw-f-backend-api-key">API Key（仅内存不落盘）</label>
+                    <input type="password" id="drw-f-backend-api-key" placeholder="留空读 OPENAI_API_KEY" autocomplete="off" />
+                  </div>
+                  <div class="backend-cfg-actions">
+                    <span class="backend-cfg-msg" id="drw-backend-config-msg"></span>
+                    <button type="button" class="mini-btn" id="drw-btn-save-backend-config">应用配置</button>
+                  </div>
                 </div>
               </div>
 
-              <details class="dual-fallback-details" id="drw-fallback-details">
-                <summary class="dual-fallback-summary">
-                  <span>备选快脑（超时 / 429 / 5xx 自动故障转移）</span>
-                  <span class="d-chip-badge mono" id="drw-fallback-badge">未配置</span>
-                </summary>
-                <div class="dual-fallback-body">
+              <div class="d-card" id="drw-orca-target-card">
+                <div class="d-card-head">
+                  <span class="section-label">Orca 目标会话 / Bot</span>
+                  <div class="d-card-head-right">
+                    <span class="d-chip-badge" id="drw-orca-mode-chip">读取中…</span>
+                    <button type="button" class="mini-btn voice-refresh-btn" id="drw-btn-refresh-targets">刷新列表</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <select id="drw-sel-orca-target" aria-label="选择 Orca 目标会话或 Bot">
+                    <option value="isolated:dedicated">隔离纯聊会话（TEST · 禁工具）</option>
+                  </select>
+                </div>
+                <p class="d-target-hint" id="drw-orca-target-hint">
+                  优先绑定专属语音 Bot，手动切换后持久化生效。
+                </p>
+              </div>
+
+              <div class="d-card dual-brain-card" id="dual-brain-card">
+                <div class="d-card-head">
+                  <span class="section-label">双脑分流（快脑 + 后台 Orca）</span>
+                  <div class="d-card-head-right">
+                    <span class="d-chip-badge mono" id="dual-brain-badge">已关闭</span>
+                    <label class="switch switch-compact" title="启用双脑分流编排">
+                      <input type="checkbox" id="drw-chk-dual-brain" />
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                </div>
+                <p class="d-target-hint" id="dual-brain-hint">
+                  前置决策层分流轻重任务，未配置快脑端点时自动回退单脑。
+                </p>
+                <div class="dual-brain-config-panel" id="drw-dual-brain-config">
+                  <div class="dual-sub-head">
+                    <span class="dual-sub-title">前置决策层</span>
+                    <span class="d-chip-badge mono" id="drw-decision-router-badge">rules</span>
+                  </div>
                   <div class="field-grid">
                     <div class="field">
-                      <label for="drw-sel-fallback-backend">备选协议</label>
-                      <select id="drw-sel-fallback-backend" aria-label="备选快脑协议">
+                      <label for="drw-sel-decision-router">决策后端</label>
+                      <select id="drw-sel-decision-router" aria-label="决策分流层后端">
+                        <option value="rules">rules · 毫秒规则（默认）</option>
+                        <option value="ollama_d1_omni">ollama_d1_omni · 纯 CPU</option>
+                        <option value="jev_compat">jev_compat · 云端预留</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="drw-f-decision-timeout">超时(ms)</label>
+                      <input type="number" id="drw-f-decision-timeout" min="100" max="3000" step="50" value="800" autocomplete="off" />
+                    </div>
+                  </div>
+                  <div class="field-grid" id="drw-wrap-decision-ollama" hidden>
+                    <div class="field">
+                      <label for="drw-f-decision-ollama-url">Ollama 地址（强制 num_gpu=0）</label>
+                      <input type="text" id="drw-f-decision-ollama-url" placeholder="http://127.0.0.1:11434" autocomplete="off" />
+                    </div>
+                    <div class="field">
+                      <label for="drw-f-decision-ollama-model">决策模型</label>
+                      <input type="text" id="drw-f-decision-ollama-model" placeholder="d1-omni:600m" autocomplete="off" />
+                    </div>
+                  </div>
+                  <div class="field-grid" id="drw-wrap-decision-jev" hidden>
+                    <div class="field">
+                      <label for="drw-f-decision-jev-url">Jev 端点</label>
+                      <input type="text" id="drw-f-decision-jev-url" placeholder="https://api.typesafe.ai/v1/systemone" autocomplete="off" />
+                    </div>
+                    <div class="field">
+                      <label for="drw-f-decision-jev-key-env">Jev 密钥环境变量名</label>
+                      <input type="text" id="drw-f-decision-jev-key-env" placeholder="JEV_API_KEY" autocomplete="off" />
+                    </div>
+                  </div>
+
+                  <div class="dual-sub-head dual-sub-divider">
+                    <span class="dual-sub-title">主力快脑</span>
+                    <button type="button" class="mini-btn" id="drw-btn-apply-recommended-fast" title="填充 Gemini 原生主力 + GLM 备选推荐模板">推荐模板</button>
+                  </div>
+                  <div class="field-grid">
+                    <div class="field">
+                      <label for="drw-sel-fast-backend">快脑协议</label>
+                      <select id="drw-sel-fast-backend" aria-label="快脑流式协议">
                         <option value="openai_compat">OpenAI 兼容 SSE</option>
                         <option value="gemini_native">Gemini 原生 SSE</option>
                         <option value="ollama">Ollama 本地流式</option>
                       </select>
                     </div>
                     <div class="field">
-                      <label for="drw-f-fallback-model">备选模型</label>
-                      <input type="text" id="drw-f-fallback-model" placeholder="glm-5.3-flash" autocomplete="off" />
+                      <label for="drw-f-fast-model">快脑模型</label>
+                      <input type="text" id="drw-f-fast-model" placeholder="gemini-3.5-flash-lite / glm-5.3-flash" autocomplete="off" />
                     </div>
                   </div>
                   <div class="field">
-                    <label for="drw-f-fallback-base-url">备选端点（留空不启用备选）</label>
-                    <input type="text" id="drw-f-fallback-base-url" placeholder="https://open.bigmodel.cn/api/paas/v4" autocomplete="off" />
+                    <label for="drw-f-fast-base-url">快脑流式端点（Base URL）</label>
+                    <input type="text" id="drw-f-fast-base-url" placeholder="https://generativelanguage.googleapis.com/v1beta" autocomplete="off" />
                   </div>
-                  <div class="field-grid">
+                  <div class="field-grid" id="drw-wrap-fast-thinking" hidden>
                     <div class="field">
-                      <label for="drw-sel-fallback-reasoning-effort">reasoning_effort</label>
-                      <select id="drw-sel-fallback-reasoning-effort" aria-label="备选 reasoning_effort">
-                        <option value="low">low（推荐）</option>
+                      <label for="drw-sel-fast-thinking-level">thinkingLevel</label>
+                      <select id="drw-sel-fast-thinking-level" aria-label="Gemini thinkingLevel">
+                        <option value="minimal">minimal（推荐）</option>
+                        <option value="low">low</option>
+                        <option value="medium">medium</option>
+                        <option value="high">high</option>
+                        <option value="">不传</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="drw-f-fast-thinking-budget">thinkingBudget（可选）</label>
+                      <input type="number" id="drw-f-fast-thinking-budget" min="0" step="64" placeholder="留空默认" autocomplete="off" />
+                    </div>
+                  </div>
+                  <div class="field-grid" id="drw-wrap-fast-reasoning">
+                    <div class="field">
+                      <label for="drw-sel-fast-reasoning-effort">reasoning_effort</label>
+                      <select id="drw-sel-fast-reasoning-effort" aria-label="主力 reasoning_effort">
                         <option value="">默认不传</option>
+                        <option value="low">low（GLM 推荐）</option>
                         <option value="minimal">minimal</option>
                         <option value="medium">medium</option>
                         <option value="high">high</option>
@@ -1233,168 +1306,108 @@
                       </select>
                     </div>
                     <div class="field">
-                      <label for="drw-sel-fallback-enable-thinking">enable_thinking</label>
-                      <select id="drw-sel-fallback-enable-thinking" aria-label="备选 enable_thinking">
+                      <label for="drw-sel-fast-enable-thinking">enable_thinking</label>
+                      <select id="drw-sel-fast-enable-thinking" aria-label="主力 enable_thinking">
                         <option value="">默认不传</option>
                         <option value="false">false（百炼/Qwen）</option>
                         <option value="true">true</option>
                       </select>
                     </div>
                   </div>
-                  <div class="field-grid" id="drw-wrap-fallback-keys">
-                    <div class="field" id="drw-wrap-fallback-api-key-env">
-                      <label for="drw-f-fallback-api-key-env">备选密钥环境变量名</label>
-                      <input type="text" id="drw-f-fallback-api-key-env" placeholder="ZHIPU_API_KEY" autocomplete="off" />
+                  <div class="field-grid" id="drw-wrap-fast-keys">
+                    <div class="field" id="drw-wrap-fast-api-key-env">
+                      <label for="drw-f-fast-api-key-env">密钥环境变量名</label>
+                      <input type="text" id="drw-f-fast-api-key-env" placeholder="GEMINI_API_KEY" autocomplete="off" />
                     </div>
-                    <div class="field" id="drw-wrap-fallback-api-key">
-                      <label for="drw-f-fallback-api-key">备选内存密钥（不落盘）</label>
-                      <input type="password" id="drw-f-fallback-api-key" placeholder="留空读环境变量" autocomplete="off" />
+                    <div class="field" id="drw-wrap-fast-api-key">
+                      <label for="drw-f-fast-api-key">临时内存密钥（不落盘）</label>
+                      <input type="password" id="drw-f-fast-api-key" placeholder="留空读环境变量" autocomplete="off" />
                     </div>
                   </div>
+
+                  <details class="dual-fallback-details" id="drw-fallback-details">
+                    <summary class="dual-fallback-summary">
+                      <span>备选快脑（故障自动转移）</span>
+                      <span class="d-chip-badge mono" id="drw-fallback-badge">未配置</span>
+                    </summary>
+                    <div class="dual-fallback-body">
+                      <div class="field-grid">
+                        <div class="field">
+                          <label for="drw-sel-fallback-backend">备选协议</label>
+                          <select id="drw-sel-fallback-backend" aria-label="备选快脑协议">
+                            <option value="openai_compat">OpenAI 兼容 SSE</option>
+                            <option value="gemini_native">Gemini 原生 SSE</option>
+                            <option value="ollama">Ollama 本地流式</option>
+                          </select>
+                        </div>
+                        <div class="field">
+                          <label for="drw-f-fallback-model">备选模型</label>
+                          <input type="text" id="drw-f-fallback-model" placeholder="glm-5.3-flash" autocomplete="off" />
+                        </div>
+                      </div>
+                      <div class="field">
+                        <label for="drw-f-fallback-base-url">备选端点</label>
+                        <input type="text" id="drw-f-fallback-base-url" placeholder="https://open.bigmodel.cn/api/paas/v4" autocomplete="off" />
+                      </div>
+                      <div class="field-grid">
+                        <div class="field">
+                          <label for="drw-sel-fallback-reasoning-effort">reasoning_effort</label>
+                          <select id="drw-sel-fallback-reasoning-effort" aria-label="备选 reasoning_effort">
+                            <option value="low">low（推荐）</option>
+                            <option value="">默认不传</option>
+                            <option value="minimal">minimal</option>
+                            <option value="medium">medium</option>
+                            <option value="high">high</option>
+                            <option value="none">none</option>
+                          </select>
+                        </div>
+                        <div class="field">
+                          <label for="drw-sel-fallback-enable-thinking">enable_thinking</label>
+                          <select id="drw-sel-fallback-enable-thinking" aria-label="备选 enable_thinking">
+                            <option value="">默认不传</option>
+                            <option value="false">false（百炼/Qwen）</option>
+                            <option value="true">true</option>
+                          </select>
+                        </div>
+                      </div>
+                      <div class="field-grid" id="drw-wrap-fallback-keys">
+                        <div class="field" id="drw-wrap-fallback-api-key-env">
+                          <label for="drw-f-fallback-api-key-env">备选密钥环境变量名</label>
+                          <input type="text" id="drw-f-fallback-api-key-env" placeholder="ZHIPU_API_KEY" autocomplete="off" />
+                        </div>
+                        <div class="field" id="drw-wrap-fallback-api-key">
+                          <label for="drw-f-fallback-api-key">备选内存密钥（不落盘）</label>
+                          <input type="password" id="drw-f-fallback-api-key" placeholder="留空读环境变量" autocomplete="off" />
+                        </div>
+                      </div>
+                    </div>
+                  </details>
+
+                  <div class="backend-cfg-actions">
+                    <span class="backend-cfg-msg" id="drw-dual-brain-msg" role="status"></span>
+                    <button type="button" class="mini-btn" id="drw-btn-save-dual-brain">应用双脑配置</button>
+                  </div>
                 </div>
-              </details>
-
-              <div class="backend-cfg-actions">
-                <span class="backend-cfg-msg" id="drw-dual-brain-msg" role="status"></span>
-                <button type="button" class="mini-btn" id="drw-btn-save-dual-brain">应用双脑配置</button>
               </div>
-            </div>
-          </div>
 
-          <div class="d-toggle-card" id="chat-policy-card">
-            <div class="d-toggle-info">
-              <div class="d-toggle-title-row">
-                <h4>普通对话模式</h4>
-                <span class="d-chip-badge" id="drw-chat-mode-badge">读取模式…</span>
-              </div>
-              <p id="ordinary-send-rule">普通对话发送方式读取中。</p>
-            </div>
-            <label class="switch">
-              <input type="checkbox" id="drw-chk-allow-chat" disabled />
-              <span class="switch-track"></span>
-            </label>
-          </div>
-
-          <div class="d-toggle-card">
-            <div class="d-toggle-info">
-              <div class="d-toggle-title-row">
-                <h4>连续对话（Silero VAD）</h4>
-                <span class="d-chip-badge" id="continuous-mode-badge">已关闭 · F8 按住</span>
-              </div>
-              <p>免按键端点检测，说完自动识别；思考、合成与播报阶段均支持开口打断。</p>
-            </div>
-            <label class="switch">
-              <input type="checkbox" id="drw-chk-continuous-mode" />
-              <span class="switch-track"></span>
-            </label>
-          </div>
-
-          <div class="d-toggle-card" id="dnd-policy-card">
-            <div class="d-toggle-info">
-              <div class="d-toggle-title-row">
-                <h4>专注防打扰（产物交付不自动切窗）</h4>
-                <span class="d-chip-badge" id="dnd-mode-badge">已关闭</span>
-              </div>
-              <p>开启后后台产物交付仅语音播报与轻提示，绝不强行切走当前游戏或全屏窗口。</p>
-            </div>
-            <label class="switch">
-              <input type="checkbox" id="drw-chk-do-not-disturb" />
-              <span class="switch-track"></span>
-            </label>
-          </div>
-
-          <div class="d-card" id="pause-tolerance-card">
-            <div class="d-card-head">
-              <label class="section-label" for="drw-rng-silence-s">停顿容忍时长</label>
-              <span class="d-chip-badge mono" id="pause-tolerance-badge">1.5s</span>
-            </div>
-            <input
-              type="range"
-              class="d-range-slider"
-              id="drw-rng-silence-s"
-              min="0.8"
-              max="3.0"
-              step="0.1"
-              value="1.5"
-              aria-label="停顿容忍时长（0.8 秒至 3.0 秒）"
-            />
-            <div class="d-range-scale" aria-hidden="true">
-              <span>0.8s 紧凑</span>
-              <span>1.5s 默认</span>
-              <span>3.0s 从容</span>
-            </div>
-            <p class="d-target-hint" id="pause-tolerance-hint">
-              连续对话静音超过该时长才切句；未说完的句子自动再宽限约 1.0 秒合并续说。
-            </p>
-          </div>
-
-          <div class="d-toggle-card" id="smart-turn-card">
-            <div class="d-toggle-info">
-              <div class="d-toggle-title-row">
-                <h4>Smart Turn v3 语义断句</h4>
-                <span class="d-chip-badge mono" id="smart-turn-badge">CPU 检测中…</span>
-              </div>
-              <p id="smart-turn-desc">纯 CPU 语义端预测（零显存）：说完约 0.5s 立即切句；思考停顿自动续听至停顿上限兜底。</p>
-            </div>
-            <label class="switch">
-              <input type="checkbox" id="drw-chk-smart-turn" checked />
-              <span class="switch-track"></span>
-            </label>
-          </div>
-
-          <div class="d-card" id="hotwords-card">
-            <div class="d-card-head">
-              <span class="section-label">个人专名热词与同音纠错</span>
-              <div class="d-card-head-right">
-                <span class="d-chip-badge mono" id="hotwords-badge">读取中…</span>
-                <label class="switch switch-compact" title="启用专名热词与精准同音规范化">
-                  <input type="checkbox" id="drw-chk-hotwords" checked />
+              <div class="d-toggle-card" id="chat-policy-card">
+                <div class="d-toggle-info">
+                  <div class="d-toggle-title-row">
+                    <h4>普通对话模式</h4>
+                    <span class="d-chip-badge" id="drw-chat-mode-badge">读取模式…</span>
+                  </div>
+                  <p id="ordinary-send-rule">普通对话发送方式读取中。</p>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="drw-chk-allow-chat" disabled />
                   <span class="switch-track"></span>
                 </label>
               </div>
             </div>
-            <p class="d-target-hint" id="hotwords-hint">
-              已内置 Orca / parasite / Muse / Breeze / 鹈鹕 / Anthropic / Gemini / Tauri / Rust / sherpa-onnx / FunASR / GitHub 等专名；自定义规则每行一条（<code>错词 =&gt; 正词</code> 或单独专名）。
-            </p>
-            <textarea
-              id="drw-f-hotwords-rules"
-              class="hotwords-textarea"
-              rows="3"
-              placeholder="例如：&#10;白龙马 => WhiteHorse&#10;MyProject"
-              aria-label="自定义热词与同音纠错规则"
-            ></textarea>
-            <div class="hotwords-actions">
-              <span class="backend-cfg-msg" id="drw-hotwords-msg" role="status"></span>
-              <button type="button" class="mini-btn" id="drw-btn-save-hotwords">保存热词</button>
-            </div>
-          </div>
-
-          <div class="d-toggle-card" id="thinking-filler-card">
-            <div class="d-toggle-info">
-              <div class="d-toggle-title-row">
-                <h4>思考过渡语气词</h4>
-                <span class="d-chip-badge" id="thinking-filler-badge">读取中…</span>
-              </div>
-              <p id="thinking-filler-desc">思考超过 2.2 秒仍未出声时，按意图（查资料/画图/写代码/思考）自动播放当前音色缓存短句；正文到达或开口打断立即切停。</p>
-            </div>
-            <label class="switch">
-              <input type="checkbox" id="drw-chk-thinking-filler" checked />
-              <span class="switch-track"></span>
-            </label>
-          </div>
-
-          <div class="d-card d-privacy-card">
-            <div class="d-card-head">
-              <span class="section-label">麦克风与本地隐私</span>
-              <button type="button" class="mini-btn" id="drw-btn-redetect-mic">重新检测麦克风</button>
-            </div>
-            <p class="d-privacy-note">
-              默认不开麦 · 单次最长 15s · 失焦自动丢弃；录音与离线识别留在本机，停止键不取消后台任务。
-            </p>
-          </div>
+          </details>
         </div>
 
-        <!-- TAB 3: Appearance, Motion, Demo & Live Audio Diagnostics -->
+        <!-- TAB 3: General Preferences & Developer Diagnostics -->
         <div class="d-pane" data-pane="diag" role="tabpanel" hidden>
           <div class="d-card theme-mode-card" id="theme-mode-card">
             <div class="d-card-head">
@@ -1411,130 +1424,173 @@
               <button type="button" class="theme-mode-btn active" id="btn-theme-dark" data-theme-mode="dark" role="radio" aria-checked="true">黑夜</button>
               <button type="button" class="theme-mode-btn" id="btn-theme-system" data-theme-mode="system" role="radio" aria-checked="false">跟随系统</button>
             </div>
-            <p class="d-target-hint" id="theme-mode-hint">
-              自动高对比适配圆脸、粒子球、Japlos 环与 62px 悬浮球；跟随系统实时响应操作系统深浅色切换。
-            </p>
           </div>
 
           <div class="d-toggle-card">
             <div class="d-toggle-info">
-              <h4>粒子响应幅度：强烈</h4>
-              <p>3 态核心舞台对人声强弱呈现更鲜明律动；关闭则切换为沉稳柔和幅度。</p>
+              <div class="d-toggle-title-row">
+                <h4>连续对话（免按键）</h4>
+                <span class="d-chip-badge" id="continuous-mode-badge">已关闭 · F8 按住</span>
+              </div>
+              <p>开启后说完自动识别；思考与播报期间开口可随时打断。</p>
             </div>
             <label class="switch">
-              <input type="checkbox" id="drw-chk-motion-strong" checked />
+              <input type="checkbox" id="drw-chk-continuous-mode" />
               <span class="switch-track"></span>
             </label>
           </div>
 
-          <div class="d-toggle-card">
-            <div class="d-toggle-info">
-              <h4>降动效模式（Reduced Motion）</h4>
-              <p>关闭高速旋转与湍流，仅保留平静色温与清晰状态反馈。</p>
-            </div>
-            <label class="switch">
-              <input type="checkbox" id="drw-chk-reduced-motion" />
-              <span class="switch-track"></span>
-            </label>
-          </div>
-
-          <div class="d-card">
-            <div class="d-card-head">
-              <span class="section-label">视觉状态演示（不出声不开麦）</span>
-            </div>
-            <div class="demo-buttons" role="group" aria-label="视觉状态预览">
-              <button type="button" class="chip-btn chip-accent" id="drw-btn-vortex-demo">静默涡旋：等待 → 播报</button>
-              <button type="button" class="chip-btn" data-drw-demo-state="idle">待机</button>
-              <button type="button" class="chip-btn" data-drw-demo-state="recording">聆听</button>
-              <button type="button" class="chip-btn" data-drw-demo-state="transcribing">识别</button>
-              <button type="button" class="chip-btn" data-drw-demo-state="waiting">思考(静音)</button>
-              <button type="button" class="chip-btn" data-drw-demo-state="stopped">暂停</button>
-              <button type="button" class="chip-btn" data-drw-demo-state="error">异常</button>
-              <button type="button" class="chip-btn chip-accent" id="drw-btn-quick-audition">真实 Breeze 试听</button>
-            </div>
-          </div>
-
-          <div class="d-card">
-            <div class="d-card-head">
-              <span class="section-label">实时音频与服务诊断</span>
-              <span class="mono gen-tag" id="gen-tag">G0</span>
-            </div>
-            <div class="d-tele-box">
-              <div class="d-tele-row">
-                <span>语音服务</span>
-                <b id="breeze-status">Breeze 检测中…</b>
-              </div>
-              <div class="d-tele-row">
-                <span>当前音色</span>
-                <b class="active-preset-pill" id="active-preset-pill">预设：—</b>
-              </div>
-              <div class="d-tele-row">
-                <span>音源</span>
-                <b id="tele-source">静音基线</b>
-              </div>
-              <div class="d-tele-row">
-                <span>电平 RMS</span>
-                <div class="meter-track" aria-hidden="true"><div class="meter-fill" id="tele-rms-bar"></div></div>
-                <b class="mono" id="tele-rms">0.00</b>
-              </div>
-              <div class="d-tele-row">
-                <span>三频段 / 基频</span>
-                <div class="band-bars" aria-hidden="true">
-                  <span class="band-col"><i id="band-low"></i></span>
-                  <span class="band-col"><i id="band-mid"></i></span>
-                  <span class="band-col"><i id="band-high"></i></span>
+          <!-- Advanced Preferences & Developer Options (Collapsed by Default) -->
+          <details class="adv-drawer-group" id="drw-dev-diag-details">
+            <summary class="adv-drawer-summary">
+              <span class="adv-drawer-title">高级设置 · 动效与开发者选项</span>
+              <span class="adv-drawer-caret" aria-hidden="true"></span>
+            </summary>
+            <div class="adv-drawer-body">
+              <div class="d-toggle-card" id="dnd-policy-card">
+                <div class="d-toggle-info">
+                  <div class="d-toggle-title-row">
+                    <h4>专注防打扰（不自动切窗）</h4>
+                    <span class="d-chip-badge" id="dnd-mode-badge">已关闭</span>
+                  </div>
+                  <p>后台完成交付仅播报与轻提示，不强切当前全屏窗口。</p>
                 </div>
-                <b class="mono" id="tele-pitch">F0 —</b>
+                <label class="switch">
+                  <input type="checkbox" id="drw-chk-do-not-disturb" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+
+              <div class="d-toggle-card">
+                <div class="d-toggle-info">
+                  <h4>粒子响应幅度：强烈</h4>
+                  <p>核心舞台对人声强弱呈现更鲜明律动。</p>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="drw-chk-motion-strong" checked />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+
+              <div class="d-toggle-card">
+                <div class="d-toggle-info">
+                  <h4>降动效模式（Reduced Motion）</h4>
+                  <p>关闭高速旋转与湍流，仅保留平静状态反馈。</p>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="drw-chk-reduced-motion" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+
+              <div class="d-card d-privacy-card">
+                <div class="d-card-head">
+                  <span class="section-label">麦克风与本地隐私</span>
+                  <button type="button" class="mini-btn" id="drw-btn-redetect-mic">重新检测麦克风</button>
+                </div>
+                <p class="d-privacy-note">
+                  默认不开麦 · 单次最长 15s · 失焦自动丢弃；录音与离线识别留在本机。
+                </p>
+              </div>
+
+              <div class="d-card">
+                <div class="d-card-head">
+                  <span class="section-label">视觉状态演示（不出声不开麦）</span>
+                </div>
+                <div class="demo-buttons" role="group" aria-label="视觉状态预览">
+                  <button type="button" class="chip-btn chip-accent" id="drw-btn-vortex-demo">静默涡旋：等待 → 播报</button>
+                  <button type="button" class="chip-btn" data-drw-demo-state="idle">待机</button>
+                  <button type="button" class="chip-btn" data-drw-demo-state="recording">聆听</button>
+                  <button type="button" class="chip-btn" data-drw-demo-state="transcribing">识别</button>
+                  <button type="button" class="chip-btn" data-drw-demo-state="waiting">思考(静音)</button>
+                  <button type="button" class="chip-btn" data-drw-demo-state="stopped">暂停</button>
+                  <button type="button" class="chip-btn" data-drw-demo-state="error">异常</button>
+                </div>
+              </div>
+
+              <div class="d-card">
+                <div class="d-card-head">
+                  <span class="section-label">实时音频与服务诊断</span>
+                  <span class="mono gen-tag" id="gen-tag">G0</span>
+                </div>
+                <div class="d-tele-box">
+                  <div class="d-tele-row">
+                    <span>语音服务</span>
+                    <b id="breeze-status">Breeze 检测中…</b>
+                  </div>
+                  <div class="d-tele-row">
+                    <span>当前音色</span>
+                    <b class="active-preset-pill" id="active-preset-pill">预设：—</b>
+                  </div>
+                  <div class="d-tele-row">
+                    <span>音源</span>
+                    <b id="tele-source">静音基线</b>
+                  </div>
+                  <div class="d-tele-row">
+                    <span>电平 RMS</span>
+                    <div class="meter-track" aria-hidden="true"><div class="meter-fill" id="tele-rms-bar"></div></div>
+                    <b class="mono" id="tele-rms">0.00</b>
+                  </div>
+                  <div class="d-tele-row">
+                    <span>三频段 / 基频</span>
+                    <div class="band-bars" aria-hidden="true">
+                      <span class="band-col"><i id="band-low"></i></span>
+                      <span class="band-col"><i id="band-mid"></i></span>
+                      <span class="band-col"><i id="band-high"></i></span>
+                    </div>
+                    <b class="mono" id="tele-pitch">F0 —</b>
+                  </div>
+                </div>
+              </div>
+
+              <div class="d-card" id="latency-profiler-card">
+                <div class="d-card-head">
+                  <span class="section-label">全链路分段耗时</span>
+                  <span class="d-chip-badge mono" id="latency-window-badge">0/10 轮</span>
+                </div>
+                <table class="latency-table" aria-label="全链路分段延迟统计">
+                  <thead>
+                    <tr>
+                      <th>阶段</th>
+                      <th>本轮</th>
+                      <th>近 10 轮均值</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td>断句等待</td>
+                      <td class="mono" id="lat-last-endpoint">—</td>
+                      <td class="mono" id="lat-avg-endpoint">—</td>
+                    </tr>
+                    <tr>
+                      <td>本地识别</td>
+                      <td class="mono" id="lat-last-asr">—</td>
+                      <td class="mono" id="lat-avg-asr">—</td>
+                    </tr>
+                    <tr>
+                      <td>对话响应</td>
+                      <td class="mono" id="lat-last-backend">—</td>
+                      <td class="mono" id="lat-avg-backend">—</td>
+                    </tr>
+                    <tr>
+                      <td>语音首包</td>
+                      <td class="mono" id="lat-last-tts">—</td>
+                      <td class="mono" id="lat-avg-tts">—</td>
+                    </tr>
+                    <tr class="latency-row-total">
+                      <td>全链路</td>
+                      <td class="mono" id="lat-last-total">—</td>
+                      <td class="mono" id="lat-avg-total">—</td>
+                    </tr>
+                  </tbody>
+                </table>
+                <div class="d-tele-row latency-foot-row">
+                  <span>Smart Turn v3</span>
+                  <b class="mono" id="lat-smart-turn-status">CPU 检测中…</b>
+                </div>
               </div>
             </div>
-          </div>
-
-          <div class="d-card" id="latency-profiler-card">
-            <div class="d-card-head">
-              <span class="section-label">全链路分段耗时</span>
-              <span class="d-chip-badge mono" id="latency-window-badge">0/10 轮</span>
-            </div>
-            <table class="latency-table" aria-label="全链路分段延迟统计">
-              <thead>
-                <tr>
-                  <th>阶段</th>
-                  <th>本轮</th>
-                  <th>近 10 轮均值</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td>断句等待</td>
-                  <td class="mono" id="lat-last-endpoint">—</td>
-                  <td class="mono" id="lat-avg-endpoint">—</td>
-                </tr>
-                <tr>
-                  <td>本地识别</td>
-                  <td class="mono" id="lat-last-asr">—</td>
-                  <td class="mono" id="lat-avg-asr">—</td>
-                </tr>
-                <tr>
-                  <td>对话响应</td>
-                  <td class="mono" id="lat-last-backend">—</td>
-                  <td class="mono" id="lat-avg-backend">—</td>
-                </tr>
-                <tr>
-                  <td>语音首包</td>
-                  <td class="mono" id="lat-last-tts">—</td>
-                  <td class="mono" id="lat-avg-tts">—</td>
-                </tr>
-                <tr class="latency-row-total">
-                  <td>全链路</td>
-                  <td class="mono" id="lat-last-total">—</td>
-                  <td class="mono" id="lat-avg-total">—</td>
-                </tr>
-              </tbody>
-            </table>
-            <div class="d-tele-row latency-foot-row">
-              <span>Smart Turn v3</span>
-              <b class="mono" id="lat-smart-turn-status">CPU 检测中…</b>
-            </div>
-          </div>
+          </details>
         </div>
       </div>
     </aside>

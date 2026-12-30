@@ -179,13 +179,25 @@ from user_habits import (  # noqa: E402
     UserHabitsManager,
     local_user_habits_config_path,
 )
+from skill_teaching import (  # noqa: E402
+    SkillTeachingManager,
+    local_taught_skills_path,
+)
+from skill_library import (  # noqa: E402
+    SkillLibraryManager,
+)
 from desktop_actions import (  # noqa: E402
     DESKTOP_TOOL_NAMES,
+    QUICK_DESKTOP_ACTION_TOOL_NAME,
     DesktopActionManager,
     NullBlockedDesktopExecutor,
     local_desktop_control_config_path,
 )
 from screen_frames import (  # noqa: E402
+    DEFAULT_LIVE_VISION_MAX_FPS,
+    DEFAULT_LOOK_AT_SCREEN_JPEG_QUALITY,
+    DEFAULT_LOOK_AT_SCREEN_MAX_WIDTH,
+    EventGatedLiveVisionStream,
     NullBlockedScreenGrabber,
     SCREEN_VISION_TOOL_NAME,
     ScreenVisionManager,
@@ -200,6 +212,7 @@ from gui_agent import (  # noqa: E402
     GuiAgentManager,
     OPERATE_DESKTOP_TOOL_NAME,
 )
+from session_action_ledger import SessionActionLedger  # noqa: E402
 from speculative_early_act import (  # noqa: E402
     DEFAULT_SPECULATIVE_DEBOUNCE_MS,
     SpeculativeEarlyActManager,
@@ -1050,6 +1063,77 @@ class CompanionOrca(proto_relay.Orca):
         return str(extracted["reply"])
 
 
+def _desktop_stop_intent(text: str, finished: bool) -> str:
+    """Only standalone imperatives. A bare partial 停 may still become 停车场."""
+    phrase = re.sub(r"\s+", "", str(text or "")).lower()
+    if "..." in phrase or not re.fullmatch(
+        r"(?:请)?(?:先|马上|立即|立刻)?(?:停|停停停|停下|停一下|停一停|停手|住手|急停|紧急停止(?:操作)?|"
+        r"停止(?:操作|操控|点击|控制|执行|桌面操作|鼠标操作)?|别动|别点了|别操作了|不要操作了|"
+        r"算了|算了吧|别弄了|不用弄了|"
+        r"暂停操作|取消操作|我来接管|我来操作|停下来|别再点了|别再操作了|不要点了|不要动|stop|stopnow)[。！!.]*", phrase,
+    ):
+        return ""
+    urgent = phrase in {"立即停止操作", "紧急停止操作", "马上停手", "立刻停手", "别再点了", "我来接管"}
+    return "stop" if urgent or finished or phrase[-1] in "。！!." else "pending"
+
+
+_MID_TASK_FILLER_RE = re.compile(
+    r"^(?:嗯+|哦+|啊+|好|好的|好吧|行|行的|可以|是的|是|对|对的|明白|知道了|ok|okay|yes|yeah)[。！!？?，,\s]*$",
+    re.I,
+)
+
+_MID_TASK_STEER_GOAL_RE = re.compile(
+    r"(?:顺便|顺带|另外|再查|也查|也看看|也帮我|补查|加一个|加上|改查|改成|改为|改点|不对|错了|换成|"
+    r"还要|还得|再帮我|帮我找出|找出|挑出|选出|筛选|看下评分|看评分|评分|口碑|排片|场次|影评|补充|推荐几|"
+    r"点右边|点左边|点上面|点下面|点旁边|点那个|点第二个|点第三个|别点那个|不要点那个|"
+    r"换右边|换左边|换一个|不用翻|别翻了|不要翻|别滚了|直接总结|直接汇总|直接给结论|先总结|"
+    r"跳过|算了直接|不用再|同时查|同时看|plus\s|instead|click\s+the\s+(?:right|left|other)|summarize\s+now)",
+    re.I,
+)
+
+_MID_TASK_CORRECTION_PARTIAL_RE = re.compile(
+    r"(?:不对|错了|换成|改成|改为|改查|改点|别点那个|不要点那个|换右边|换左边|换一个|"
+    r"不用翻|别翻了|不要翻|别滚了|直接总结|直接汇总|直接给结论|先总结|顺便查|顺带查|"
+    r"instead|wrong\s+one|switch\s+to|summarize\s+now)",
+    re.I,
+)
+
+
+def _is_mid_task_correction_partial(text: str) -> bool:
+    """Return True when an in-progress partial utterance clearly signals a mid-task redirect/correction."""
+    clean = str(text or "").strip()
+    if len(clean) < 2:
+        return False
+    if _desktop_stop_intent(clean, True) == "stop":
+        return False
+    return bool(_MID_TASK_CORRECTION_PARTIAL_RE.search(clean))
+
+
+def _is_mid_task_steer_utterance(text: str) -> bool:
+    """Return True if `text` is a substantive mid-task supplement/correction (not a stop word or pure filler)."""
+    clean = str(text or "").strip()
+    if len(clean) < 2:
+        return False
+    if _desktop_stop_intent(clean, True) == "stop":
+        return False
+    if _MID_TASK_FILLER_RE.fullmatch(clean):
+        return False
+    return True
+
+
+def _is_steer_goal_for_active_task(new_goal: str, active_goal: str, params: Optional[Dict[str, Any]] = None) -> bool:
+    """Decide whether a new `operate_desktop` call while one is running should steer losslessly instead of killing."""
+    p = params if isinstance(params, dict) else {}
+    if p.get("confirmed") or p.get("confirmation_token") or p.get("selection_token") or p.get("supersede") is True:
+        return False
+    clean = str(new_goal or "").strip()
+    if not clean or _desktop_stop_intent(clean, True) == "stop":
+        return False
+    if p.get("steer") is True:
+        return True
+    return bool(_MID_TASK_STEER_GOAL_RE.search(clean))
+
+
 def classify_utterance(raw_text: str, *, command_mode: bool = False) -> Dict[str, Any]:
     """Classify local ASR text into a typed read-only Action, chat/agent command, or rejection.
 
@@ -1371,6 +1455,7 @@ class VoiceCompanionBridge:
         speculative_early_act_config_path: Optional[Path] = None,
         speculative_debounce_ms: int = DEFAULT_SPECULATIVE_DEBOUNCE_MS,
         user_habits_config_path: Optional[Path] = None,
+        skill_teaching_config_path: Optional[Path] = None,
         focus_prefs_path: Optional[Path] = None,
         smart_turn_model_path: Optional[Path] = None,
         skip_smart_turn_warm: bool = False,
@@ -1526,6 +1611,8 @@ class VoiceCompanionBridge:
             backend=effective_ov_backend,
             get_last_capture_meta=lambda: self.screen_vision.get_last_capture_meta(),
             on_event=self._on_screen_overlay_event,
+            on_emergency_stop=self._on_overlay_emergency_stop,
+            headless=True if self.fake_mic else None,
         )
         effective_habits_cfg = (
             Path(user_habits_config_path)
@@ -1537,6 +1624,7 @@ class VoiceCompanionBridge:
             auto_detect_installed=not self.fake_mic,
             on_changed=self._on_user_habits_changed,
         )
+        self.session_ledger = SessionActionLedger()
         self.desktop_actions = DesktopActionManager(
             config_path=effective_dc_cfg,
             executor=effective_dc_exec,
@@ -1546,12 +1634,24 @@ class VoiceCompanionBridge:
             compare_patch_at=lambda px, py, radius=32, threshold=25.0: self.screen_vision.compare_patch_at(
                 px, py, radius=radius, threshold=threshold
             ),
-            wait_for_screen_settle=lambda quiet_ms=350, max_settle_ms=2000: self.screen_vision.wait_for_screen_settle(
+            wait_for_screen_settle=lambda quiet_ms=150, max_settle_ms=700: self.screen_vision.wait_for_screen_settle(
                 quiet_ms=quiet_ms, max_settle_ms=max_settle_ms
             ),
             overlay_manager=self.screen_overlay,
             on_act_state_change=self._on_desktop_act_state_change,
             user_habits=self.user_habits,
+            session_ledger=self.session_ledger,
+        )
+        effective_skills_cfg = (
+            Path(skill_teaching_config_path)
+            if skill_teaching_config_path is not None
+            else (None if self.fake_mic else local_taught_skills_path())
+        )
+        self.skill_teaching = SkillTeachingManager(
+            storage_path=effective_skills_cfg,
+            is_authorized=lambda: bool(self.desktop_actions.desktop_control_enabled),
+            sensitive_keywords_provider=lambda: list(self.screen_vision.sensitive_keywords),
+            on_changed=self._on_skill_teaching_changed,
         )
         effective_spec_cfg = (
             Path(speculative_early_act_config_path)
@@ -1572,6 +1672,9 @@ class VoiceCompanionBridge:
                 or self.desktop_actions.snapshot().get("desktop_act_active")
             ),
             on_event=self._on_speculative_early_act_event,
+            screen_vision=self.screen_vision,
+            get_gui_epoch=lambda: int(getattr(getattr(self, "gui_agent", None), "_abort_epoch", 0)),
+            get_current_hwnd=lambda: int((self.desktop_actions.get_foreground_business_window() or {}).get("hwnd") or 0),
         )
         self.gui_agent = GuiAgentManager(
             desktop_actions=self.desktop_actions,
@@ -1587,13 +1690,42 @@ class VoiceCompanionBridge:
             enable_uia_overlap=not self.fake_mic,
             user_habits=self.user_habits,
             speculative_early_act=self.speculative_early_act,
+            skill_teaching=self.skill_teaching,
+            session_ledger=self.session_ledger,
         )
+        # Wire read-only Round-1 visual pre-inference & compact capture params into `ahead`
+        self.speculative_early_act.set_ahead_capture_params_provider(
+            lambda: (
+                int(self.gui_agent.config.capture_max_width or 1067),
+                int(self.gui_agent.config.capture_quality or 70),
+            )
+        )
+        self.speculative_early_act.set_ahead_vision_warmer(self.gui_agent.warm_ahead_vision)
+        self.skill_library = SkillLibraryManager(
+            skill_teaching=self.skill_teaching,
+            desktop_actions=self.desktop_actions,
+            gui_agent=self.gui_agent,
+            is_authorized=lambda: bool(self.desktop_actions.desktop_control_enabled),
+            sensitive_keywords_provider=lambda: list(self.screen_vision.sensitive_keywords),
+            window_generation_provider=lambda: int(getattr(self.desktop_actions, "_abort_epoch", 0)),
+            is_emergency_stopped=lambda: bool(self.desktop_actions.snapshot().get("emergency_stopped")),
+            is_human_takeover=lambda: bool(
+                getattr(self, "gui_agent", None) is not None
+                and self.gui_agent.snapshot().get("last_status") == "paused_by_user"
+            ),
+            on_changed=self._on_skill_library_changed,
+        )
+        self.gui_agent.skill_library = self.skill_library
         self._watch_lock = threading.RLock()
         self._watch_stop_evt = threading.Event()
         self._watch_thread: Optional[threading.Thread] = None
         self._live_lock = threading.RLock()
         self._live_input_text: str = ""
         self._live_input_logged: bool = False
+        self._live_input_finished = False
+        self._live_desktop_stopped = False
+        self._live_stop_pending = False
+        self._live_stop_consumed = False
         self._live_output_text: str = ""
         self._live_speaking_gen: Optional[int] = None
         self._live_muted_until_turn_complete: bool = False
@@ -1615,6 +1747,21 @@ class VoiceCompanionBridge:
         }
         self._live_operate_lock = threading.Lock()
         self._active_live_operate: Optional[_ActiveLiveOperateTask] = None
+        self._recent_operate_ids = deque(maxlen=256)
+        self._active_live_quick_action_evt: Optional[threading.Event] = None
+        self._active_live_quick_action_id: str = ""
+        self._recent_quick_action_ids = deque(maxlen=256)
+        self._live_quick_action_stats_lock = threading.Lock()
+        self._live_quick_action_stats: Dict[str, Any] = {
+            "calls": 0,
+            "succeeded": 0,
+            "blocked": 0,
+            "failed": 0,
+            "total_ms": 0.0,
+            "last_ms": 0.0,
+            "last_action": "",
+            "by_action": {},
+        }
         self._live_client = GeminiLiveClient(
             self.voice_engine.gemini_live,
             allow_external=not self.fake_mic,
@@ -1628,12 +1775,25 @@ class VoiceCompanionBridge:
             on_interrupted=self._on_live_interrupted,
             on_turn_complete=self._on_live_turn_complete,
             on_tool_call=self._on_live_tool_call,
+            accept_desktop_call=self._accept_live_desktop_call,
             on_tool_call_cancellation=self._on_live_tool_call_cancellation,
             on_resumption_update=self._on_live_resumption_update,
             on_go_away=self._on_live_go_away,
             on_resumed=self._on_live_resumed,
             on_stale_handle_cleared=self._on_live_stale_handle_cleared,
-            system_prompt_suffix_provider=self.user_habits.build_live_prompt_section,
+            system_prompt_suffix_provider=self._build_live_system_prompt_suffix,
+        )
+        self.live_vision_stream = EventGatedLiveVisionStream(
+            screen_vision=self.screen_vision,
+            send_frame=lambda jpg, mime: self._live_client.send_image_frame(
+                jpg,
+                mime_type=mime,
+                wait=True,
+                timeout_s=1.5,
+                drop_if_busy=True,
+            ),
+            is_allowed=self._is_live_vision_stream_allowed,
+            on_visual_change=self._on_live_vision_visual_change,
         )
         self._fg_idle_cond = threading.Condition()
         self._active_fg_turns: int = 0
@@ -2118,13 +2278,24 @@ class VoiceCompanionBridge:
             confirmed_rev = revision if (allow_chat and self.auto_send_on_release) else None
         self._cancel_aborts(reason=f"{source}_new_turn", keep_generation=token)
         self.desktop_actions.reset_turn_click_budget(reason=f"{source}_new_turn")
+        if _desktop_stop_intent(clean, True) == "stop":
+            self._stop_desktop_from_input(token, clean)
+            return {"ok": True, "generation": token, "text": clean, "source": source, "emergency_stopped": True}
         self._maybe_apply_verbal_habit(clean, token)
         self._append_session_log("文本", clean, kind="user", generation=token)
         if self.is_gemini_live_mode():
             self._abort_live_breeze_stream(reason="new_text_turn", record_interrupt=False)
+            clear_dc = getattr(self.desktop_actions, "clear_emergency_stop", None)
+            if callable(clear_dc):
+                clear_dc()
+            try:
+                self.speculative_early_act.reset_turn(clear_emergency=True)
+            except TypeError:
+                self.speculative_early_act.reset_turn()
             with self._live_lock:
+                self._live_desktop_stopped = self._live_stop_pending = self._live_stop_consumed = False
                 self._live_input_text = clean
-                self._live_input_logged = True
+                self._live_input_logged = self._live_input_finished = True
                 self._live_output_text = ""
                 self._live_speaking_gen = None
                 self._live_muted_until_turn_complete = False
@@ -2895,6 +3066,46 @@ class VoiceCompanionBridge:
     def get_user_habits_snapshot(self) -> Dict[str, Any]:
         return self.user_habits.snapshot()
 
+    def _on_skill_teaching_changed(self, snap: Dict[str, Any]) -> None:
+        if self._shutdown.is_set():
+            return
+        with self.epoch.lock:
+            gen = self.epoch.value
+        self._broadcast_json(
+            {
+                "type": "skill_teaching_updated",
+                "generation": gen,
+                "skill_teaching": snap,
+                "mono_ms": self._now_ms(),
+            }
+        )
+
+    def get_skill_teaching_snapshot(self) -> Dict[str, Any]:
+        return self.skill_teaching.snapshot()
+
+    def handle_skill_teaching_action(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self.skill_teaching.handle_action(payload)
+
+    def _on_skill_library_changed(self, snap: Dict[str, Any]) -> None:
+        if self._shutdown.is_set():
+            return
+        with self.epoch.lock:
+            gen = self.epoch.value
+        self._broadcast_json(
+            {
+                "type": "skill_library_updated",
+                "generation": gen,
+                "skill_library": snap,
+                "mono_ms": self._now_ms(),
+            }
+        )
+
+    def get_skill_library_snapshot(self) -> Dict[str, Any]:
+        return self.skill_library.snapshot()
+
+    def handle_skill_library_action(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self.skill_library.handle_action(payload)
+
     def update_user_habits(
         self,
         *,
@@ -3078,6 +3289,8 @@ class VoiceCompanionBridge:
             clear_api_key=clear_api_key,
             system_prompt=system_prompt,
         )
+        if mode_changed or reconnect_needed:
+            self.screen_vision.memory.end()
         self._live_client.update_config(self.voice_engine.gemini_live)
         if reconnect_needed:
             self._live_client.clear_resumption_handle(reason="config_changed")
@@ -3091,12 +3304,14 @@ class VoiceCompanionBridge:
             self._abort_live_breeze_stream(reason="voice_engine_mode_switch", record_interrupt=False)
             with self._live_lock:
                 self._live_input_text = ""
-                self._live_input_logged = False
+                self._live_input_logged = self._live_input_finished = False
+                self._live_stop_pending = self._live_stop_consumed = False
                 self._live_output_text = ""
                 self._live_speaking_gen = None
                 self._live_muted_until_turn_complete = False
             if was_live and not now_live:
                 self._stop_continuous_watch(reason="switched_to_local_mode")
+                self._stop_live_vision_stream(reason="switched_to_local_mode")
                 self._live_client.disconnect(clear_handle=True)
             with self.epoch.lock:
                 tok = self.epoch.next()
@@ -3115,11 +3330,13 @@ class VoiceCompanionBridge:
             self._abort_live_breeze_stream(reason="voice_engine_reconnect", record_interrupt=False)
             with self._live_lock:
                 self._live_input_text = ""
-                self._live_input_logged = False
+                self._live_input_logged = self._live_input_finished = False
+                self._live_stop_pending = self._live_stop_consumed = False
                 self._live_output_text = ""
                 self._live_speaking_gen = None
                 self._live_muted_until_turn_complete = False
             self._live_client.clear_resumption_handle(reason="config_changed")
+            self._stop_live_vision_stream(reason="voice_engine_reconnect")
             self._live_client.disconnect(clear_handle=True)
         elif live_output_changed:
             # Instant runtime switch between Gemini Native <-> Local Breeze without reconnecting Live WS!
@@ -3143,6 +3360,7 @@ class VoiceCompanionBridge:
                 reconnected = bool(reconnect_needed and was_connected)
             else:
                 connect_err = err
+        self._sync_live_vision_stream(reason="voice_engine_updated")
 
         with self.epoch.lock:
             gen = self.epoch.value
@@ -3177,7 +3395,9 @@ class VoiceCompanionBridge:
         }
 
     def disconnect_gemini_live(self) -> Dict[str, Any]:
+        self.screen_vision.memory.end()
         self._stop_continuous_watch(reason="manual_disconnect")
+        self._stop_live_vision_stream(reason="manual_disconnect")
         self._live_client.disconnect()
         self._broadcast_voice_engine_updated()
         return {
@@ -3204,6 +3424,14 @@ class VoiceCompanionBridge:
         }
 
     def _on_live_connected(self) -> None:
+        self.screen_vision.memory.end()
+        if not self.fake_mic:
+            warm_fn = getattr(self.desktop_actions, "warm_app_index_async", None)
+            if callable(warm_fn):
+                try:
+                    warm_fn()
+                except Exception:
+                    pass
         with self.epoch.lock:
             gen = self.epoch.value
         self._record_telemetry(
@@ -3213,17 +3441,29 @@ class VoiceCompanionBridge:
             voice_name=self.voice_engine.gemini_live.voice_name,
         )
         self._sync_continuous_watch_thread()
+        self._sync_live_vision_stream(reason="live_connected")
+        self._sync_skydive_overlay()
         self._broadcast_voice_engine_updated()
 
     def _on_live_disconnected(self, reason: str) -> None:
-        self.speculative_early_act.reset_turn()
+        self._ahead_overlay_hit_until = 0.0
+        self.screen_vision.memory.end()
+        discard_ahead = getattr(self.speculative_early_act, "discard_ahead", None)
+        if callable(discard_ahead):
+            try:
+                discard_ahead(reason=f"live_disconnected:{reason}")
+            except Exception:
+                pass
+        self.speculative_early_act.reset_turn(preserve_unverified=True)
         self._stop_continuous_watch(reason=f"live_disconnected:{reason}")
+        self._stop_live_vision_stream(reason=f"live_disconnected:{reason}")
         self._abort_live_breeze_stream(reason=f"live_disconnected:{reason}", record_interrupt=False)
         with self._live_lock:
             self._live_speaking_gen = None
         with self.epoch.lock:
             gen = self.epoch.value
         self._record_telemetry("gemini_live_disconnected", gen, reason=reason)
+        self._sync_skydive_overlay()
         self._broadcast_voice_engine_updated()
 
     def _on_live_resumption_update(self, _handle: str, resumable: bool) -> None:
@@ -3279,6 +3519,7 @@ class VoiceCompanionBridge:
             bg_task_id=(bg.task_id if bg is not None else ""),
         )
         self._sync_continuous_watch_thread()
+        self._sync_live_vision_stream(reason="live_resumed")
         self._broadcast_voice_engine_updated()
 
     def _on_live_error(self, err: str) -> None:
@@ -3321,13 +3562,81 @@ class VoiceCompanionBridge:
         frame = pack_pcm_frame(speak_gen, seq, "live", pcm_bytes, flags=PCM_FLAG_PIPELINED)
         self._broadcast_bytes(frame)
 
+    def _filter_live_mic_pcm_with_keyboard_guard(self, pcm_chunk: bytes) -> Tuple[bytes, bool]:
+        """Apply 1.25s physical-keyboard mic guard; returns `(pcm_out, suppressed)`.
+
+        When user is physically typing (excluding AI-injected keys and Esc emergency stop)
+        and not mid-utterance, replaces outgoing Live PCM with same-length silence so the
+        WebSocket stream stays healthy while keyboard clicks cannot trigger false barge-ins.
+        """
+        dc = getattr(self, "desktop_actions", None)
+        kb_guard = getattr(dc, "keyboard_audio_guard", None)
+        if kb_guard is None:
+            return pcm_chunk, False
+        with self._live_lock:
+            speech_active = bool(str(getattr(self, "_live_input_text", "") or "").strip())
+        try:
+            kb_guard.poll_physical_keyboard(executor=getattr(dc, "_executor", None))
+            suppressed, _meta = kb_guard.is_mic_suppressed(
+                speech_active=speech_active,
+                count_chunk=True,
+            )
+        except Exception:
+            return pcm_chunk, False
+        if suppressed:
+            return (bytes(len(pcm_chunk)) if pcm_chunk else b""), True
+        return pcm_chunk, False
+
+    def notify_live_transient_speech_activity(self, *, reason: str = "live_transient_audio") -> Dict[str, Any]:
+        """Trigger softPause (380ms noise auto-recovery) on transient Live speech activity during an active GUI task."""
+        dc = getattr(self, "desktop_actions", None)
+        ga = getattr(self, "gui_agent", None)
+        gate = getattr(dc, "dispatch_gate", None)
+        if gate is None or ga is None or not getattr(ga, "active", False):
+            return {"soft_paused": False, "suppressed_by_keyboard": False, "mode": gate.mode if gate is not None else "none"}
+        kb_guard = getattr(dc, "keyboard_audio_guard", None)
+        with self._live_lock:
+            speech_active = bool(str(getattr(self, "_live_input_text", "") or "").strip())
+        if kb_guard is not None and not speech_active:
+            try:
+                kb_guard.poll_physical_keyboard(executor=getattr(dc, "_executor", None))
+                suppressed, meta = kb_guard.is_mic_suppressed(speech_active=False, count_interrupt=True)
+            except Exception:
+                suppressed, meta = False, {}
+            if suppressed:
+                return {"soft_paused": False, "suppressed_by_keyboard": True, "mode": gate.mode, **meta}
+        res = gate.soft_pause(reason=reason)
+        return {**res, "suppressed_by_keyboard": False}
+
+    def _stop_desktop_from_input(self, gen: int, text: str) -> None:
+        if self._shutdown.is_set() or self.epoch.value != gen:
+            return
+        gate = getattr(getattr(self, "desktop_actions", None), "dispatch_gate", None)
+        if gate is not None:
+            gate.hard_pause(reason="voice_stop")
+        self.emergency_stop_desktop(reason="voice_stop")
+        self._emit_turn(gen, transcript=text, result="已停止桌面操作，已发出的操作请先核实。",
+                        route="desktop_stop", reason_code="voice_stop")
+
     def _on_live_input_transcription(self, text: str, finished: bool) -> None:
         if not self.is_gemini_live_mode() or self._shutdown.is_set():
             return
+        gen = self.epoch.value
         started_new_user_turn = False
+        dc = getattr(self, "desktop_actions", None)
+        gate = getattr(dc, "dispatch_gate", None)
+        ga = getattr(self, "gui_agent", None)
+        ga_active = bool(ga is not None and getattr(ga, "active", False))
         with self._live_lock:
+            if gen != self.epoch.value or getattr(self, "_live_stop_consumed", False):
+                return
             self._live_muted_until_turn_complete = False
             if text:
+                # A new finished utterance can barge in before model turnComplete.
+                if getattr(self, "_live_input_finished", False) and text != self._live_input_text:
+                    self._live_input_text = ""
+                    self._live_input_logged = False
+                    self._live_early_steered_text = ""
                 if not self._live_input_text.strip() and text.strip():
                     started_new_user_turn = True
                 if self._live_input_text and text.startswith(self._live_input_text):
@@ -3335,26 +3644,215 @@ class VoiceCompanionBridge:
                 else:
                     self._live_input_text += text
             snapshot_text = self._live_input_text.strip()
+            self._live_input_finished = finished
+            intent = _desktop_stop_intent(snapshot_text, finished)
+            self._live_stop_pending = intent == "pending"
+            unlocked_live_desktop = False
+            if intent == "stop":
+                self._live_stop_consumed = True
+            elif snapshot_text and not intent:
+                # Any fresh non-stop user utterance (even when Gemini Live omits finished=True)
+                # releases a previous stop/pause hold so subsequent commands execute smoothly.
+                if getattr(self, "_live_desktop_stopped", False):
+                    self._live_desktop_stopped = False
+                    unlocked_live_desktop = True
+                    started_new_user_turn = True
             should_log = bool(finished and snapshot_text and not self._live_input_logged)
             if should_log:
                 self._live_input_logged = True
+        if intent == "stop":
+            if gate is not None:
+                gate.hard_pause(reason="voice_stop")
+            self._stop_desktop_from_input(gen, snapshot_text)
+            return
+        if intent == "pending" and gate is not None and ga_active:
+            gate.soft_pause(reason="pending_stop_prefix")
         if started_new_user_turn:
+            self._ahead_overlay_hit_until = 0.0
             self.desktop_actions.reset_turn_click_budget(reason="live_user_speech")
-        with self.epoch.lock:
-            gen = self.epoch.value
+            dc_stopped = getattr(self.desktop_actions, "is_emergency_stopped", False) is True
+            spec_stopped = getattr(self.speculative_early_act, "_emergency_stopped", False) is True
+            if unlocked_live_desktop or dc_stopped or spec_stopped:
+                clear_dc = getattr(self.desktop_actions, "clear_emergency_stop", None)
+                if callable(clear_dc):
+                    clear_dc()
+                clear_spec = getattr(self.speculative_early_act, "clear_emergency_stop", None)
+                if callable(clear_spec):
+                    clear_spec()
+                self._sync_live_vision_stream(reason="live_user_speech_resume")
+        if intent or gen != self.epoch.value or getattr(self, "_live_desktop_stopped", False):
+            return
+        if started_new_user_turn:
+            self._notify_live_vision_user_speech()
+        # Dual-layer softPause / hardPause routing while gui_agent is actively running
+        early_steer_fired = False
+        if ga_active and snapshot_text:
+            is_harmless_filler = bool(_MID_TASK_FILLER_RE.fullmatch(snapshot_text))
+            if is_harmless_filler:
+                if finished and gate is not None and gate.mode == "soft_paused":
+                    gate.resume_soft_pause(reason="harmless_filler")
+            elif not finished and _is_mid_task_correction_partial(snapshot_text):
+                prev_early = str(getattr(self, "_live_early_steered_text", "") or "")
+                if snapshot_text != prev_early:
+                    if gate is not None:
+                        gate.escalate_soft_pause_to_hard(reason="voice_steer")
+                    steer_fn = getattr(ga, "inject_steer_message", None)
+                    if callable(steer_fn):
+                        try:
+                            steer_res = steer_fn(snapshot_text, source="live_voice_partial")
+                            if isinstance(steer_res, dict) and steer_res.get("steered"):
+                                early_steer_fired = True
+                                self._live_early_steered_text = snapshot_text
+                                self._record_telemetry(
+                                    "gemini_live_operate_desktop_steered",
+                                    gen,
+                                    source="live_voice_partial",
+                                    steer_message=snapshot_text[:80],
+                                )
+                        except Exception:
+                            pass
+                    if gate is not None:
+                        gate.clear_hard_pause(reason="steer_injected")
+            elif not finished and gate is not None:
+                # Ambiguous/transient partial speech: soft-freeze briefly (380ms auto-recover if noise/murmur)
+                gate.soft_pause(reason="live_partial_speech")
         if snapshot_text:
             self._emit_turn(gen, transcript=snapshot_text, route="gemini_live", reason_code="gemini_live")
             try:
-                self.speculative_early_act.feed_partial(
+                spec_res = self.speculative_early_act.feed_partial(
                     snapshot_text,
                     finished=bool(finished),
                     new_turn=started_new_user_turn,
                 )
+                if isinstance(spec_res, dict) and spec_res.get("ahead_started"):
+                    self._sync_skydive_overlay()
             except Exception:
                 pass
         if should_log:
+            self._maybe_retire_stale_confirmations_on_new_utterance(snapshot_text)
+            prev_early = str(getattr(self, "_live_early_steered_text", "") or "")
+            if (
+                ga_active
+                and _is_mid_task_steer_utterance(snapshot_text)
+                and not (early_steer_fired and snapshot_text == prev_early)
+                and snapshot_text != prev_early
+            ):
+                if gate is not None:
+                    gate.escalate_soft_pause_to_hard(reason="voice_steer")
+                steer_fn = getattr(self.gui_agent, "inject_steer_message", None)
+                if callable(steer_fn):
+                    try:
+                        steer_res = steer_fn(snapshot_text, source="live_voice")
+                        if isinstance(steer_res, dict) and steer_res.get("steered"):
+                            self._live_early_steered_text = snapshot_text
+                            self._record_telemetry(
+                                "gemini_live_operate_desktop_steered",
+                                gen,
+                                source="live_voice",
+                                steer_message=snapshot_text[:80],
+                            )
+                            self._broadcast_json(
+                                {
+                                    "type": "operate_desktop_steered",
+                                    "generation": gen,
+                                    "mono_ms": self._now_ms(),
+                                    "steer_message": snapshot_text[:120],
+                                    "source": "live_voice",
+                                }
+                            )
+                    except Exception:
+                        pass
+                if gate is not None:
+                    gate.clear_hard_pause(reason="steer_injected")
+            elif ga_active and gate is not None and gate.mode == "soft_paused":
+                gate.resume_soft_pause(reason="turn_finished_no_stop")
             self._maybe_apply_verbal_habit(snapshot_text, gen)
             self._append_session_log("语音", snapshot_text, kind="user", generation=gen)
+
+    def steer_active_desktop_task(self, text: str, *, source: str = "voice") -> Dict[str, Any]:
+        """Route mid-task user speech: stop phrases -> true emergency_stop; supplements/corrections -> lossless steer."""
+        clean = str(text or "").strip()
+        if not clean:
+            return {"ok": False, "action": "none", "emergency_stopped": False, "steered": False}
+        if _desktop_stop_intent(clean, True) == "stop":
+            self.emergency_stop_desktop(reason="voice_stop")
+            return {"ok": True, "action": "emergency_stop", "emergency_stopped": True, "steered": False}
+        ga = getattr(self, "gui_agent", None)
+        if ga is not None and getattr(ga, "active", False) and _is_mid_task_steer_utterance(clean):
+            steer_fn = getattr(ga, "inject_steer_message", None)
+            if callable(steer_fn):
+                res = steer_fn(clean, source=source)
+                if isinstance(res, dict) and res.get("steered"):
+                    return {**res, "action": "steer", "emergency_stopped": False}
+        return {"ok": False, "action": "none", "emergency_stopped": False, "steered": False}
+
+    _CONFIRM_TOKEN_PAT = (
+        r"(?:嗯+|啊+|哦+|好|好的|好吧|行|行的|可以|是的|是|对|对的|确认|确定|同意|批准|允许|执行|执行吧|继续|继续吧|没问题|"
+        r"确认执行|确定执行|确认关闭|确认删除|确认发送|确认付款|就这么办|点吧|关吧|发吧|"
+        r"yes|yeah|yep|ok|okay|sure|confirm|confirmed|proceed|go\s*ahead|do\s*it)"
+    )
+    _CONFIRM_REPLY_RE = re.compile(
+        rf"^(?:{_CONFIRM_TOKEN_PAT}(?:[，,\s]+{_CONFIRM_TOKEN_PAT}){{0,2}})[。！!？?，,\s]*$",
+        re.I,
+    )
+
+    def _build_live_system_prompt_suffix(self) -> str:
+        parts: List[str] = []
+        uh = getattr(self, "user_habits", None)
+        if uh is not None:
+            try:
+                sec = str(uh.build_live_prompt_section() or "").strip()
+                if sec:
+                    parts.append(sec)
+            except Exception:
+                pass
+        ledger = getattr(self, "session_ledger", None)
+        if ledger is not None:
+            try:
+                lsec = str(ledger.build_live_context_section() or "").strip()
+                if lsec:
+                    parts.append(lsec)
+            except Exception:
+                pass
+        dc = getattr(self, "desktop_actions", None)
+        if dc is not None:
+            disc_fn = getattr(dc, "build_live_discovery_context", None)
+            if callable(disc_fn):
+                try:
+                    dsec = str(disc_fn(max_apps=20, max_windows=8, max_bytes=960) or "").strip()
+                    if dsec:
+                        parts.append(dsec)
+                except Exception:
+                    pass
+        return "\n\n".join(parts)
+
+    def _maybe_retire_stale_confirmations_on_new_utterance(self, text: str) -> bool:
+        """Auto-void stale pending confirmations when the user issues a fresh non-confirm instruction."""
+        clean = str(text or "").strip()
+        if not clean or self._CONFIRM_REPLY_RE.fullmatch(clean):
+            return False
+        retired = False
+        ga = getattr(self, "gui_agent", None)
+        if ga is not None:
+            retire_ga = getattr(ga, "retire_pending_confirmations", None)
+            if callable(retire_ga):
+                try:
+                    if int(retire_ga() or 0) > 0:
+                        retired = True
+                except Exception:
+                    pass
+        dc = getattr(self, "desktop_actions", None)
+        if dc is not None:
+            retire_dc = getattr(dc, "retire_pending_actions", None)
+            if callable(retire_dc):
+                try:
+                    snap = dc.snapshot() if callable(getattr(dc, "snapshot", None)) else {}
+                    if int(snap.get("pending_confirmation_count") or 0) > 0:
+                        retire_dc()
+                        retired = True
+                except Exception:
+                    pass
+        return retired
 
     def _on_live_output_transcription(self, text: str, finished: bool) -> None:
         if not self.is_gemini_live_mode() or self._shutdown.is_set():
@@ -3438,6 +3936,10 @@ class VoiceCompanionBridge:
             return
         with self.epoch.lock:
             gen = self.epoch.value
+        det = evt.get("detail") if isinstance(evt.get("detail"), dict) else {}
+        if det.get("ahead_reused"):
+            self._ahead_overlay_hit_until = time.monotonic() + 3.5
+            self._sync_skydive_overlay()
         snap = self.get_desktop_control_snapshot()
         self._record_telemetry(
             "gui_agent_event",
@@ -3463,6 +3965,11 @@ class VoiceCompanionBridge:
             self._notify_fg_gui_idle()
         if self._shutdown.is_set():
             return
+        last_st = str((info or {}).get("last_status") or "").strip().lower()
+        if not active and last_st in ("paused_by_user", "emergency_stopped"):
+            self._sync_skydive_overlay(force_hide_reason=f"gui_agent:{last_st}")
+        else:
+            self._sync_skydive_overlay()
         with self.epoch.lock:
             gen = self.epoch.value
         self._broadcast_json(
@@ -3498,6 +4005,24 @@ class VoiceCompanionBridge:
                 "mono_ms": self._now_ms(),
             }
         )
+        det = evt.get("detail") if isinstance(evt.get("detail"), dict) else {}
+        if evt.get("status") == "executed":
+            act_name = str(det.get("action") or "").strip().lower()
+            hk_name = str(det.get("keys") or "").strip().lower()
+            if act_name == "scroll" or hk_name in ("pageup", "pagedown"):
+                ov = getattr(self, "screen_overlay", None)
+                if ov is not None and ov.has_active_annotations():
+                    try:
+                        hwnd_v = int(det.get("hwnd") or 0)
+                    except (TypeError, ValueError):
+                        hwnd_v = 0
+                    try:
+                        ov.notify_window_scroll(
+                            hwnd=hwnd_v if hwnd_v > 0 else None,
+                            reason="desktop_scroll" if act_name == "scroll" else f"desktop_hotkey:{hk_name}",
+                        )
+                    except Exception:
+                        pass
         if evt.get("status") == "disambiguation_required":
             det = evt.get("detail") if isinstance(evt.get("detail"), dict) else {}
             self._broadcast_json(
@@ -3530,6 +4055,7 @@ class VoiceCompanionBridge:
             self._notify_fg_gui_idle()
         if self._shutdown.is_set():
             return
+        self._sync_skydive_overlay()
         with self.epoch.lock:
             gen = self.epoch.value
         self._broadcast_json(
@@ -3540,6 +4066,95 @@ class VoiceCompanionBridge:
                 "mono_ms": self._now_ms(),
             }
         )
+
+    def _on_overlay_emergency_stop(self, reason: str = "overlay_stop_button") -> Dict[str, Any]:
+        """Triggered when user clicks the top '正在监控' status capsule's '停止' button."""
+        clean_reason = str(reason or "overlay_stop_button").strip() or "overlay_stop_button"
+        if getattr(self, "_shutdown", None) is not None and self._shutdown.is_set():
+            return {"ok": False, "error_code": "shutdown"}
+        return self.emergency_stop_desktop(reason=clean_reason)
+
+    def _sync_skydive_overlay(self, *, force_hide_reason: str = "") -> None:
+        """Synchronize Skydive 4-edge ambient glow + top '正在监控' capsule with live Parasite state."""
+        ov = getattr(self, "screen_overlay", None)
+        if ov is None:
+            return
+        set_mode_fn = getattr(ov, "set_mode", None)
+        hide_fn = getattr(ov, "hide", None)
+        if not callable(set_mode_fn) or not callable(hide_fn):
+            return
+        try:
+            shutdown_evt = getattr(self, "_shutdown", None)
+            if shutdown_evt is not None and shutdown_evt.is_set():
+                hide_fn(reason="shutdown")
+                return
+            if force_hide_reason:
+                self._ahead_overlay_hit_until = 0.0
+                hide_fn(reason=force_hide_reason)
+                return
+
+            da = getattr(self, "desktop_actions", None)
+            if da is not None and getattr(da, "is_emergency_stopped", False) is True:
+                self._ahead_overlay_hit_until = 0.0
+                hide_fn(reason="emergency_stopped")
+                return
+
+            spec = getattr(self, "speculative_early_act", None)
+            ahead_hit_active = time.monotonic() < float(getattr(self, "_ahead_overlay_hit_until", 0.0) or 0.0)
+            has_ahead_fn = getattr(spec, "has_active_ahead", None) if spec is not None else None
+            ahead_preflight_active = bool(callable(has_ahead_fn) and has_ahead_fn())
+
+            ga = getattr(self, "gui_agent", None)
+            acting = bool(
+                (ga is not None and getattr(ga, "active", False))
+                or (da is not None and getattr(da, "_desktop_act_active", False))
+                or (getattr(self, "_active_live_operate", None) is not None)
+            )
+            if acting:
+                if ahead_hit_active:
+                    set_mode_fn("acting", "正在监控 · 抢跑命中")
+                else:
+                    set_mode_fn("acting", "正在监控 · 执行中")
+                return
+
+            ui_state = str(getattr(self, "ui_state", "idle") or "idle").strip().lower()
+            ui_phase = str(getattr(self, "ui_phase", "") or "").strip().lower()
+            live_mode_fn = getattr(self, "is_gemini_live_mode", None)
+            is_live_mode = bool(live_mode_fn()) if callable(live_mode_fn) else False
+            live_client = getattr(self, "_live_client", None)
+            live_connected = bool(live_client is not None and getattr(live_client, "is_connected", False))
+            cont_mode = bool(getattr(self, "continuous_mode", False))
+
+            if ui_state in ("stopped", "error"):
+                self._ahead_overlay_hit_until = 0.0
+                hide_fn(reason=f"ui_state:{ui_state}")
+                return
+            if ahead_hit_active:
+                set_mode_fn("acting", "正在监控 · 抢跑命中")
+                return
+            if ahead_preflight_active:
+                set_mode_fn("ahead", "正在监控 · 抢跑预热")
+                return
+            if ui_state == "waiting" or ui_phase in ("thinking", "live_thinking"):
+                set_mode_fn("thinking", "正在监控 · 思考中")
+                return
+            if ui_state == "speaking" and is_live_mode:
+                set_mode_fn("thinking", "正在监控 · 思考中")
+                return
+            if (
+                ui_state == "recording"
+                or cont_mode
+                or (is_live_mode and live_connected)
+            ):
+                set_mode_fn("listening", "正在监控 · 聆听中")
+                return
+            has_ann_fn = getattr(ov, "has_active_annotations", None)
+            if callable(has_ann_fn) and has_ann_fn():
+                set_mode_fn("annotating", "正在监控 · 标注中")
+                return
+            set_mode_fn("idle")
+        except Exception:
+            pass
 
     def _on_screen_overlay_event(self, evt: Dict[str, Any]) -> None:
         if self._shutdown.is_set():
@@ -3585,6 +4200,15 @@ class VoiceCompanionBridge:
             canonical_target=str(evt.get("canonical_target") or ""),
             summary=str(evt.get("summary") or "")[:160],
         )
+        ev_status = str(evt.get("status") or "").strip().lower()
+        if ev_status in ("executed", "ahead_hit"):
+            self._ahead_overlay_hit_until = time.monotonic() + 3.5
+            self._sync_skydive_overlay()
+        elif ev_status == "ahead_started":
+            self._sync_skydive_overlay()
+        elif ev_status == "blocked_negation":
+            self._ahead_overlay_hit_until = 0.0
+            self._sync_skydive_overlay()
         if evt.get("status") == "executed" and evt.get("summary"):
             self._append_session_log("半句抢跑", str(evt["summary"]), kind="route", generation=gen)
         self._broadcast_json(
@@ -3612,7 +4236,9 @@ class VoiceCompanionBridge:
             "remaining_s": float(ga_snap.get("primary_cooldown_remaining_s", 0.0) or 0.0),
             "model": str(ga_snap.get("primary_cooldown_model") or ""),
             "reason": str(ga_snap.get("primary_cooldown_reason") or ""),
-            "window_s": float(ga_snap.get("primary_cooldown_window_s", 600.0) or 600.0),
+            "window_s": float(ga_snap.get("primary_cooldown_window_s", 30.0) or 30.0),
+            "steps_s": list(ga_snap.get("primary_cooldown_steps_s") or [30.0, 60.0, 120.0]),
+            "consecutive_429": int(ga_snap.get("primary_429_consecutive", 0) or 0),
             "primary_429_hits": int(ga_stats.get("primary_429_hits", 0) or 0),
             "cooldown_skips": int(ga_stats.get("cooldown_skips", 0) or 0),
         }
@@ -3707,10 +4333,16 @@ class VoiceCompanionBridge:
                 confirm_high_risk=confirm_high_risk,
             )
             if desktop_control_enabled is False:
+                self.screen_vision.memory.end()
+                self.skill_teaching.revoke_and_clear(reason="desktop_control_disabled")
+                if getattr(self, "skill_library", None) is not None:
+                    self.skill_library.revoke_and_clear(reason="desktop_control_disabled")
                 self.speculative_early_act.emergency_stop(reason="desktop_control_disabled")
                 self.gui_agent.emergency_stop(reason="desktop_control_disabled")
+                self._sync_skydive_overlay(force_hide_reason="desktop_control_disabled")
             elif desktop_control_enabled is True:
                 self.speculative_early_act.clear_emergency_stop()
+            self._sync_live_vision_stream(reason="desktop_control_updated")
         if speculative_early_act_enabled is not None:
             self.speculative_early_act.set_enabled(speculative_early_act_enabled)
         ga_dict = gui_agent if isinstance(gui_agent, dict) else {}
@@ -3798,6 +4430,26 @@ class VoiceCompanionBridge:
         )
         return snap
 
+    def reset_gui_token_usage(self, reason: str = "manual_reset") -> Dict[str, Any]:
+        res = self.gui_agent.reset_token_usage()
+        snap = self.get_desktop_control_snapshot()
+        with self.epoch.lock:
+            gen = self.epoch.value
+        self._record_telemetry(
+            "gui_token_usage_reset",
+            gen,
+            reason=str(reason or "manual_reset"),
+        )
+        self._broadcast_json(
+            {
+                "type": "desktop_control_updated",
+                "generation": gen,
+                "desktop_control": snap,
+                "mono_ms": self._now_ms(),
+            }
+        )
+        return {**res, "desktop_control": snap}
+
     def test_gui_model(
         self,
         *,
@@ -3823,10 +4475,28 @@ class VoiceCompanionBridge:
             timeout_s=timeout_s,
         )
 
+    def _hold_live_desktop(self) -> None:
+        with self._live_lock:
+            self._live_desktop_stopped = True
+            # A suffix or revised final of this utterance is not fresh authority.
+            # A new PTT/text turn or turnComplete ends quarantine, not the stop latch.
+            if getattr(self, "_live_input_text", ""):
+                self._live_stop_consumed = True
+                self._live_stop_pending = False
+
     def emergency_stop_desktop(self, reason: str = "manual_emergency_stop") -> Dict[str, Any]:
+        self._hold_live_desktop()
         self.speculative_early_act.emergency_stop(reason=reason)
         ga_res = self.gui_agent.emergency_stop(reason=reason)
         res = self.desktop_actions.emergency_stop(reason=reason)
+        if getattr(self, "screen_vision", None) is not None:
+            self.screen_vision.memory.end()
+        self._stop_live_vision_stream(reason=f"emergency_stop:{reason}")
+        if getattr(self, "skill_teaching", None) is not None:
+            self.skill_teaching.revoke_and_clear(reason=reason)
+        if getattr(self, "skill_library", None) is not None:
+            self.skill_library.revoke_and_clear(reason=reason)
+        self._sync_skydive_overlay(force_hide_reason=f"emergency_stop:{reason}")
         self._notify_fg_gui_idle()
         merged_dc = self.get_desktop_control_snapshot()
         res["desktop_control"] = merged_dc
@@ -3856,6 +4526,32 @@ class VoiceCompanionBridge:
         snap["live_mode_active"] = self.is_gemini_live_mode()
         snap["live_connected"] = self._live_client.is_connected
         return snap
+
+    def _on_live_vision_visual_change(self, info: Dict[str, Any]) -> None:
+        """Auto-clear bound annotations when a bound page undergoes a large visual jump (e.g. manual scrolling)."""
+        if self._shutdown.is_set():
+            return
+        ov = getattr(self, "screen_overlay", None)
+        if ov is None or not ov.has_active_annotations():
+            return
+        try:
+            mad = float(info.get("mad") or 0.0)
+        except (TypeError, ValueError):
+            mad = 0.0
+        # Require a substantial content shift (>= 16.0 MAD) to avoid false clears on blinking cursors/small animations
+        if mad < 16.0:
+            return
+        try:
+            hwnd_v = int(info.get("hwnd") or 0)
+        except (TypeError, ValueError):
+            hwnd_v = 0
+        try:
+            ov.notify_window_scroll(
+                hwnd=hwnd_v if hwnd_v > 0 else None,
+                reason="window_content_scrolled",
+            )
+        except Exception:
+            pass
 
     def _on_screen_vision_event(self, evt: Dict[str, Any]) -> None:
         if self._shutdown.is_set():
@@ -3996,7 +4692,21 @@ class VoiceCompanionBridge:
             watch_interval_s=watch_interval_s,
             sensitive_keywords=sensitive_keywords,
         )
+        if screen_vision_enabled is False or sensitive_keywords is not None:
+            self.skill_teaching.revoke_and_clear(reason="screen_vision_policy_changed")
+            if getattr(self, "skill_library", None) is not None:
+                self.skill_library.revoke_and_clear(reason="screen_vision_policy_changed")
+            discard_ahead = getattr(self.speculative_early_act, "discard_ahead", None)
+            if callable(discard_ahead):
+                try:
+                    discard_ahead(reason="screen_vision_policy_changed")
+                except Exception:
+                    pass
         self._sync_continuous_watch_thread()
+        if screen_vision_enabled is False:
+            self._stop_live_vision_stream(reason="screen_vision_disabled")
+        else:
+            self._sync_live_vision_stream(reason="screen_vision_updated")
         snap = self.get_screen_vision_snapshot()
         with self.epoch.lock:
             gen = self.epoch.value
@@ -4065,12 +4775,155 @@ class VoiceCompanionBridge:
             "screen_vision": self.get_screen_vision_snapshot(),
         }
 
+    def clear_desktop_emergency_stop(self) -> None:
+        with self._live_lock:
+            self._live_desktop_stopped = False
+            self._live_stop_pending = False
+            self._live_stop_consumed = False
+        self.desktop_actions.clear_emergency_stop()
+        self.speculative_early_act.clear_emergency_stop()
+        self._sync_live_vision_stream(reason="emergency_stop_cleared")
+
+    # ── Event-Gated Live Vision Stream (E1) ───────────────────────────────────
+
+    def _is_live_vision_stream_allowed(self) -> bool:
+        if self._shutdown.is_set():
+            return False
+        if not self.is_gemini_live_mode():
+            return False
+        if not self._live_client.is_connected:
+            return False
+        if getattr(self.desktop_actions, "is_emergency_stopped", False) is True:
+            return False
+        if getattr(self, "_live_desktop_stopped", False) is True:
+            return False
+        if getattr(self.screen_vision, "continuous_watch_enabled", False):
+            return False
+        sv_enabled = bool(getattr(self.screen_vision, "screen_vision_enabled", False))
+        dc_enabled = bool(getattr(self.desktop_actions, "desktop_control_enabled", False))
+        return sv_enabled and (sv_enabled or dc_enabled)
+
+    def _stop_live_vision_stream(self, reason: str = "stopped") -> None:
+        lvs = getattr(self, "live_vision_stream", None)
+        if lvs is not None:
+            try:
+                lvs.stop(reason=reason)
+            except Exception:
+                pass
+
+    def _sync_live_vision_stream(self, reason: str = "sync") -> None:
+        lvs = getattr(self, "live_vision_stream", None)
+        if lvs is not None:
+            try:
+                lvs.sync(reason=reason)
+            except Exception:
+                pass
+
+    def _notify_live_vision_user_speech(self) -> None:
+        lvs = getattr(self, "live_vision_stream", None)
+        if lvs is not None:
+            try:
+                lvs.notify_user_speech()
+            except Exception:
+                pass
+
+    def get_live_vision_stream_snapshot(self) -> Dict[str, Any]:
+        lvs = getattr(self, "live_vision_stream", None)
+        if lvs is None:
+            return {
+                "enabled": False,
+                "active": False,
+                "max_fps": DEFAULT_LIVE_VISION_MAX_FPS,
+                "frames_sent": 0,
+                "frames_skipped_unchanged": 0,
+                "frames_skipped_sensitive": 0,
+                "frames_dropped_busy": 0,
+                "last_frame_bytes": 0,
+                "last_trigger": "",
+                "last_sent_age_ms": None,
+            }
+        return lvs.snapshot()
+
     def _on_live_interrupted(self) -> None:
         if not self.is_gemini_live_mode() or self._shutdown.is_set():
             return
-        self.speculative_early_act.emergency_stop(reason="live_interrupted")
+        dc = getattr(self, "desktop_actions", None)
+        kb_guard = getattr(dc, "keyboard_audio_guard", None)
+        with self._live_lock:
+            has_live_speech_text = bool(str(getattr(self, "_live_input_text", "") or "").strip())
+        if kb_guard is not None and not has_live_speech_text:
+            try:
+                kb_guard.poll_physical_keyboard(executor=getattr(dc, "_executor", None))
+                kb_suppressed, kb_meta = kb_guard.is_mic_suppressed(
+                    speech_active=False,
+                    count_interrupt=True,
+                )
+            except Exception:
+                kb_suppressed, kb_meta = False, {}
+            if kb_suppressed:
+                self._record_telemetry(
+                    "gemini_live_interrupted_suppressed_keyboard",
+                    self.epoch.value,
+                    remaining_s=kb_meta.get("remaining_s", 0.0),
+                )
+                return
+
+        with self._live_lock:
+            # Normal full-duplex barge-in: clear stale turn text/quarantine so the incoming
+            # user utterance flows cleanly; NEVER latch _live_desktop_stopped = True here!
+            self._live_input_text = ""
+            self._live_input_logged = self._live_stop_pending = self._live_stop_consumed = False
+            self._live_input_finished = False
+            self._live_early_steered_text = ""
+
+        ga = getattr(self, "gui_agent", None)
+        gate = getattr(dc, "dispatch_gate", None)
+        ga_active = bool(ga is not None and getattr(ga, "active", False))
+        if ga_active and gate is not None:
+            # Dual-layer softPause: brief 380ms freeze WITHOUT killing the running desktop task
+            # or bumping epoch! If no stop/steer speech arrives within 380ms (cough/noise/page flip),
+            # dispatch_gate auto-resumes seamlessly.
+            gate.soft_pause(reason="live_interrupted")
+            drained_breeze = self._abort_live_breeze_stream(reason="live_interrupted_soft_pause", record_interrupt=True)
+            with self._live_lock:
+                self._live_speaking_gen = None
+                self._live_output_text = ""
+                self._live_muted_until_turn_complete = False
+            with self.epoch.lock:
+                cur_gen = self.epoch.value
+                self._clear_audio_queue_locked()
+            self._record_telemetry(
+                "gemini_live_interrupted_soft_pause",
+                cur_gen,
+                continuous_mode=self.continuous_mode,
+                drained_breeze_sentences=drained_breeze,
+            )
+            self._broadcast_json(
+                {
+                    "type": "live_interrupted",
+                    "generation": cur_gen,
+                    "reason": "server_interrupted_soft_pause",
+                    "gate_mode": "soft_paused",
+                    "live_voice_output": self.voice_engine.gemini_live.live_voice_output,
+                    "drained_breeze_sentences": drained_breeze,
+                    "mono_ms": self._now_ms(),
+                }
+            )
+            return
+
+        cancel_spec = getattr(self.speculative_early_act, "cancel_active", None)
+        if callable(cancel_spec):
+            cancel_spec(reason="live_interrupted")
+        else:
+            reset_spec = getattr(self.speculative_early_act, "reset_turn", None)
+            if callable(reset_spec):
+                reset_spec()
         self.gui_agent.emergency_stop(reason="live_interrupted")
-        self.desktop_actions.emergency_stop(reason="live_interrupted")
+        try:
+            self.desktop_actions.emergency_stop(reason="live_interrupted", latch=False)
+        except TypeError:
+            self.desktop_actions.emergency_stop(reason="live_interrupted")
+        self.screen_vision.memory.end()
         self.desktop_actions.reset_turn_click_budget(reason="live_interrupted")
         self._notify_fg_gui_idle()
         drained_breeze = self._abort_live_breeze_stream(reason="live_interrupted", record_interrupt=True)
@@ -4123,6 +4976,9 @@ class VoiceCompanionBridge:
     def _on_live_turn_complete(self) -> None:
         if not self.is_gemini_live_mode() or self._shutdown.is_set():
             return
+        # Some Live senders omit inputTranscription.finished altogether.
+        if getattr(self, "_live_stop_pending", False):
+            self._on_live_input_transcription("", True)
         tail_pieces: List[str] = []
         breeze_pq_to_close: Optional["queue.Queue[Optional[str]]"] = None
         use_local_breeze = self.is_live_local_breeze_output()
@@ -4130,6 +4986,7 @@ class VoiceCompanionBridge:
             pending_user = ""
             if self._live_input_text.strip() and not self._live_input_logged:
                 pending_user = self._live_input_text.strip()
+            self._live_stop_consumed = self._live_stop_pending = self._live_input_finished = False
             out_text = self._live_output_text.strip()
             speak_gen = self._live_speaking_gen
             if use_local_breeze and not self._live_muted_until_turn_complete:
@@ -4138,11 +4995,12 @@ class VoiceCompanionBridge:
                 self._live_breeze_splitter.reset()
             self._live_input_text = ""
             self._live_input_logged = False
+            self._live_early_steered_text = ""
             self._live_output_text = ""
             self._live_speaking_gen = None
             self._live_muted_until_turn_complete = False
             self._live_breeze_turn_has_output_tr = False
-        self.speculative_early_act.reset_turn()
+        self.speculative_early_act.reset_turn(preserve_unverified=True)
         if use_local_breeze:
             if tail_pieces:
                 self._enqueue_live_breeze_pieces(tail_pieces)
@@ -4188,12 +5046,16 @@ class VoiceCompanionBridge:
                 self._live_cancelled_tool_ids.add(cid)
         with self._live_operate_lock:
             cur_op = self._active_live_operate
-            if cur_op is not None and not cur_op.done_event.is_set():
-                if not id_set or cur_op.call_id in id_set:
+            # A delayed cancellation of A must not stop B or clear B's confirmation.
+            latest = cur_op.call_id if cur_op else (self._recent_operate_ids[-1] if self._recent_operate_ids else "")
+            active_quick_id = str(getattr(self, "_active_live_quick_action_id", "") or "")
+            if not id_set or latest in id_set or (active_quick_id and active_quick_id in id_set):
+                self._hold_live_desktop()
+                if cur_op is not None:
                     cur_op.cancelled = True
-        self.speculative_early_act.emergency_stop(reason="tool_call_cancelled")
-        self.gui_agent.emergency_stop(reason="tool_call_cancelled")
-        self.desktop_actions.emergency_stop(reason="tool_call_cancelled")
+                self.speculative_early_act.emergency_stop(reason="tool_call_cancelled")
+                self.gui_agent.emergency_stop(reason="tool_call_cancelled")
+                self.desktop_actions.emergency_stop(reason="tool_call_cancelled")
         self._notify_fg_gui_idle()
         with self.epoch.lock:
             gen = self.epoch.value
@@ -4214,6 +5076,12 @@ class VoiceCompanionBridge:
         params = dict(args) if isinstance(args, dict) else {}
         goal = str(params.get("goal") or "").strip()
         app_hint = str(params.get("app_hint") or "").strip()
+        mark_op = getattr(self.speculative_early_act, "mark_operate_desktop_arrived", None)
+        if callable(mark_op):
+            try:
+                mark_op()
+            except Exception:
+                pass
         run_id = f"op-{gen}-{uuid.uuid4().hex[:6]}"
         run_ctx = _ActiveLiveOperateTask(
             run_id=run_id,
@@ -4223,17 +5091,86 @@ class VoiceCompanionBridge:
             started_at=time.monotonic(),
         )
 
+        def cancelled() -> bool:
+            return (self._shutdown.is_set() or run_ctx.cancelled or run_ctx.superseded
+                    or self.epoch.value != gen)
+
         prev_op: Optional[_ActiveLiveOperateTask] = None
+        prev_quick_evt: Optional[threading.Event] = None
+        steered_payload: Optional[Dict[str, Any]] = None
         with self._live_operate_lock:
+            recent = getattr(self, "_recent_operate_ids", None)
+            if recent is None:
+                recent = self._recent_operate_ids = deque(maxlen=256)
+            if (self._live_desktop_blocked() or cancelled()
+                    or (call_id and (call_id in self._live_cancelled_tool_ids or call_id in recent))):
+                return {"ok": False, "accepted": False, "status": "stale_or_duplicate"}
+            if call_id:
+                recent.append(call_id)
             if self._active_live_operate is not None and not self._active_live_operate.done_event.is_set():
-                prev_op = self._active_live_operate
-                prev_op.superseded = True
-            self._active_live_operate = run_ctx
+                if (
+                    getattr(self.gui_agent, "active", False)
+                    and _is_steer_goal_for_active_task(goal, self._active_live_operate.goal, params)
+                ):
+                    steer_fn = getattr(self.gui_agent, "inject_steer_message", None)
+                    steer_res = steer_fn(goal, source="live_operate_steer") if callable(steer_fn) else None
+                    if isinstance(steer_res, dict) and steer_res.get("steered"):
+                        steered_payload = {
+                            "ok": True,
+                            "accepted": True,
+                            "steered": True,
+                            "async_mode": True,
+                            "status": "steered",
+                            "behavior": "NON_BLOCKING",
+                            "call_id": str(call_id or ""),
+                            "run_id": self._active_live_operate.run_id,
+                            "goal": goal[:120],
+                            "app_hint": app_hint[:60],
+                            "ack_hint": "好，我保留当前进度按你的补充继续处理。",
+                            "superseded_previous": False,
+                        }
+                if steered_payload is None:
+                    prev_op = self._active_live_operate
+                    prev_op.superseded = True
+                    self.gui_agent.emergency_stop(reason="superseded_by_new_operate_desktop")
+                    self.desktop_actions.emergency_stop(reason="superseded_by_new_operate_desktop")
+                    gate = getattr(self.desktop_actions, "dispatch_gate", None)
+                    if gate is not None:
+                        gate.clear_hard_pause(reason="superseded_new_goal")
+            if steered_payload is None:
+                cur_q_evt = getattr(self, "_active_live_quick_action_evt", None)
+                if cur_q_evt is not None and not cur_q_evt.is_set():
+                    prev_quick_evt = cur_q_evt
+                self._active_live_operate = run_ctx
+                admission = self.gui_agent.admit_goal(cancelled)
+
+        if steered_payload is not None:
+            self._record_telemetry(
+                "gemini_live_operate_desktop_steered",
+                gen,
+                call_id=steered_payload["call_id"],
+                run_id=steered_payload["run_id"],
+                source="live_operate_steer",
+                steer_message=goal[:80],
+            )
+            self._broadcast_json(
+                {
+                    "type": "operate_desktop_steered",
+                    "generation": gen,
+                    "mono_ms": self._now_ms(),
+                    **steered_payload,
+                }
+            )
+            if call_id and getattr(self, "_live_client", None) is not None and self._live_client.is_connected:
+                self._live_client.send_tool_response(
+                    call_id,
+                    OPERATE_DESKTOP_TOOL_NAME,
+                    steered_payload,
+                    scheduling="SILENT",
+                )
+            return steered_payload
 
         superseded_prev = prev_op is not None
-        if superseded_prev:
-            self.gui_agent.emergency_stop(reason="superseded_by_new_operate_desktop")
-            self.desktop_actions.emergency_stop(reason="superseded_by_new_operate_desktop")
 
         ack_hint = "好，我马上在屏幕上帮你处理。"
         ack_payload: Dict[str, Any] = {
@@ -4266,34 +5203,47 @@ class VoiceCompanionBridge:
                 **ack_payload,
             }
         )
+        self._sync_skydive_overlay()
+
+        def _retired() -> bool:
+            with self._live_lock:
+                if self._shutdown.is_set() or run_ctx.cancelled or run_ctx.call_id in self._live_cancelled_tool_ids:
+                    return True
+            if run_ctx.superseded:
+                if run_ctx.call_id and self._live_client.is_connected:
+                    self._live_client.send_tool_response(
+                        run_ctx.call_id, OPERATE_DESKTOP_TOOL_NAME,
+                        {"ok": False, "status": "superseded", "superseded": True, "async_mode": True,
+                         "message": "前一次桌面操控已被新的指令替代。"}, scheduling="SILENT",
+                    )
+                return True
+            return cancelled() or (admission.task is not None and admission.task.aborted())
 
         def _worker() -> None:
+            paused_by_user_flag = False
             try:
                 if prev_op is not None:
                     prev_op.done_event.wait(timeout=2.5)
-                with self._live_lock:
-                    was_cancelled_id = bool(run_ctx.call_id and run_ctx.call_id in self._live_cancelled_tool_ids)
-                if self._shutdown.is_set() or run_ctx.cancelled or was_cancelled_id:
+                if prev_quick_evt is not None:
+                    prev_quick_evt.wait(timeout=1.5)
+                if _retired():
                     return
-                if run_ctx.superseded:
-                    if run_ctx.call_id and self._live_client.is_connected:
-                        self._live_client.send_tool_response(
-                            run_ctx.call_id,
-                            OPERATE_DESKTOP_TOOL_NAME,
-                            {
-                                "ok": False,
-                                "status": "superseded",
-                                "superseded": True,
-                                "async_mode": True,
-                                "message": "前一次桌面操控已被新的指令替代。",
-                            },
-                            scheduling="SILENT",
-                        )
+                try:
+                    res = self.gui_agent.handle_tool_call(OPERATE_DESKTOP_TOOL_NAME, params, _admission=admission)
+                except Exception:
+                    # An adapter exception can arrive after dispatch.
+                    res = {"ok": False, "status": "failed", "result_unknown": True, "auto_retry": False,
+                           "recovery": "verify_first", "message": "未收到可靠回执，请先核实界面，禁止重复执行。"}
+                if _retired():
                     return
-
-                res = self.gui_agent.handle_tool_call(OPERATE_DESKTOP_TOOL_NAME, params)
-                with self.epoch.lock:
-                    cur_gen = self.epoch.value
+                if res.get("paused_by_user"):
+                    paused_by_user_flag = True
+                if not res.get("ok") and (res.get("paused_by_user") or res.get("result_unknown")):
+                    # A new model call ID is not consent to retry a possibly delivered failed/paused action.
+                    with self._live_operate_lock:
+                        if not cancelled() and self._active_live_operate is run_ctx:
+                            self._hold_live_desktop()
+                cur_gen = gen
                 self._record_telemetry(
                     "gemini_live_operate_desktop",
                     cur_gen,
@@ -4345,31 +5295,20 @@ class VoiceCompanionBridge:
                         generation=cur_gen,
                     )
 
-                with self._live_lock:
-                    was_cancelled_after = bool(run_ctx.call_id and run_ctx.call_id in self._live_cancelled_tool_ids)
-                if self._shutdown.is_set() or was_cancelled_after:
-                    return
-                if not run_ctx.call_id or not self._live_client.is_connected:
-                    return
-
-                if run_ctx.superseded:
-                    self._live_client.send_tool_response(
-                        run_ctx.call_id,
-                        OPERATE_DESKTOP_TOOL_NAME,
-                        {
-                            "ok": False,
-                            "status": "superseded",
-                            "superseded": True,
-                            "async_mode": True,
-                            "message": "前一次桌面操控已被新的指令替代。",
-                        },
-                        scheduling="SILENT",
-                    )
+                if not run_ctx.call_id or not self._live_client.is_connected or _retired():
                     return
 
                 res_out = dict(res)
                 res_out["async_mode"] = True
                 res_out["run_id"] = run_id
+                ledger = getattr(self, "session_ledger", None) or getattr(self.gui_agent, "session_ledger", None)
+                if ledger is not None:
+                    try:
+                        live_ctx = str(ledger.build_live_context_section() or "").strip()
+                        if live_ctx:
+                            res_out["session_context"] = live_ctx
+                    except Exception:
+                        pass
                 with self._live_lock:
                     self._live_muted_until_turn_complete = False
                 self._live_client.send_tool_response(
@@ -4392,6 +5331,7 @@ class VoiceCompanionBridge:
                             hide_fn(reason="operate_desktop_finished")
                         except Exception:
                             pass
+                    self._sync_skydive_overlay(force_hide_reason="paused_by_user" if paused_by_user_flag else "")
                 self._notify_fg_gui_idle()
 
         threading.Thread(
@@ -4400,6 +5340,401 @@ class VoiceCompanionBridge:
             daemon=True,
         ).start()
         return ack_payload
+
+    def _ensure_live_quick_action_state(self) -> Tuple[threading.Lock, Dict[str, Any]]:
+        lock = getattr(self, "_live_quick_action_stats_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._live_quick_action_stats_lock = lock
+        stats = getattr(self, "_live_quick_action_stats", None)
+        if stats is None:
+            stats = {
+                "calls": 0,
+                "succeeded": 0,
+                "blocked": 0,
+                "failed": 0,
+                "total_ms": 0.0,
+                "last_ms": 0.0,
+                "last_action": "",
+                "by_action": {},
+            }
+            self._live_quick_action_stats = stats
+        return lock, stats
+
+    def _record_live_quick_action_stat(
+        self,
+        action: str,
+        *,
+        ok: bool,
+        blocked: bool,
+        elapsed_ms: float,
+    ) -> None:
+        act = str(action or "unknown").strip().lower() or "unknown"
+        ms = max(0.0, float(elapsed_ms))
+        lock, stats = self._ensure_live_quick_action_state()
+        with lock:
+            stats["calls"] += 1
+            if ok:
+                stats["succeeded"] += 1
+            elif blocked:
+                stats["blocked"] += 1
+            else:
+                stats["failed"] += 1
+            stats["total_ms"] += ms
+            stats["last_ms"] = ms
+            stats["last_action"] = act
+            by_act = stats["by_action"]
+            ent = by_act.get(act)
+            if ent is None:
+                ent = {"calls": 0, "succeeded": 0, "blocked": 0, "failed": 0, "total_ms": 0.0}
+                by_act[act] = ent
+            ent["calls"] += 1
+            if ok:
+                ent["succeeded"] += 1
+            elif blocked:
+                ent["blocked"] += 1
+            else:
+                ent["failed"] += 1
+            ent["total_ms"] += ms
+
+    def get_live_quick_action_stats_snapshot(self) -> Dict[str, Any]:
+        """Return lightweight Arch E2 Cerebellum fast-track telemetry for `/api/status` & `/api/telemetry`."""
+        lock, stats = self._ensure_live_quick_action_state()
+        with lock:
+            calls = int(stats.get("calls") or 0)
+            succeeded = int(stats.get("succeeded") or 0)
+            blocked = int(stats.get("blocked") or 0)
+            failed = int(stats.get("failed") or 0)
+            total_ms = float(stats.get("total_ms") or 0.0)
+            last_ms = float(stats.get("last_ms") or 0.0)
+            last_action = str(stats.get("last_action") or "")
+            by_out: Dict[str, Dict[str, Any]] = {}
+            for act, ent in (stats.get("by_action") or {}).items():
+                ac = int(ent.get("calls") or 0)
+                at = float(ent.get("total_ms") or 0.0)
+                by_out[str(act)] = {
+                    "calls": ac,
+                    "succeeded": int(ent.get("succeeded") or 0),
+                    "blocked": int(ent.get("blocked") or 0),
+                    "failed": int(ent.get("failed") or 0),
+                    "avg_ms": round(at / ac, 2) if ac > 0 else 0.0,
+                }
+            return {
+                "calls": calls,
+                "succeeded": succeeded,
+                "blocked": blocked,
+                "failed": failed,
+                "avg_ms": round(total_ms / calls, 2) if calls > 0 else 0.0,
+                "last_ms": round(last_ms, 2),
+                "last_action": last_action,
+                "by_action": by_out,
+            }
+
+    def _launch_gemini_live_quick_desktop_action(
+        self,
+        *,
+        call_id: str,
+        args: Dict[str, Any],
+        gen: int,
+    ) -> Dict[str, Any]:
+        """Arch E2 Cerebellum fast-track: execute single-step low-risk desktop action directly (<1s, 0 vision calls)."""
+        params = dict(args) if isinstance(args, dict) else {}
+        action = str(params.get("action") or "").strip().lower()
+        target_hint = str(params.get("target") or params.get("query") or params.get("text") or params.get("kind") or "").strip()
+
+        def cancelled() -> bool:
+            return (
+                self._shutdown.is_set()
+                or self.epoch.value != gen
+                or self._live_desktop_blocked()
+                or (bool(call_id) and call_id in getattr(self, "_live_cancelled_tool_ids", set()))
+            )
+
+        op_lock = getattr(self, "_live_operate_lock", None)
+        if op_lock is None:
+            op_lock = threading.Lock()
+            self._live_operate_lock = op_lock
+
+        done_evt = threading.Event()
+        prev_quick_evt: Optional[threading.Event] = None
+        busy_brain = False
+        stale_or_dup = False
+        admission = None
+        with op_lock:
+            recent_q = getattr(self, "_recent_quick_action_ids", None)
+            if recent_q is None:
+                recent_q = self._recent_quick_action_ids = deque(maxlen=256)
+            if cancelled() or (call_id and call_id in recent_q):
+                stale_or_dup = True
+            else:
+                cur_op = getattr(self, "_active_live_operate", None)
+                if cur_op is not None and not cur_op.done_event.is_set():
+                    busy_brain = True
+                else:
+                    if call_id:
+                        recent_q.append(call_id)
+                    cur_q = getattr(self, "_active_live_quick_action_evt", None)
+                    if cur_q is not None and not cur_q.is_set():
+                        prev_quick_evt = cur_q
+                    self._active_live_quick_action_evt = done_evt
+                    self._active_live_quick_action_id = str(call_id or "")
+                    admit_fn = getattr(self.gui_agent, "admit_goal", None)
+                    if callable(admit_fn):
+                        admission = admit_fn(cancelled)
+
+        if stale_or_dup:
+            blocked_res = {
+                "ok": False,
+                "blocked": True,
+                "paused_by_user": bool(self._live_desktop_blocked()),
+                "fast_track": True,
+                "quick_action": action,
+                "bypassed_vision_model": True,
+                "error_code": "paused_by_user" if self._live_desktop_blocked() else "stale_or_duplicate",
+                "message": "已停手，等用户重新指示，禁止重试。" if self._live_desktop_blocked() else "快轨指令已过期或重复。",
+            }
+            self._record_live_quick_action_stat(action, ok=False, blocked=True, elapsed_ms=0.0)
+            if call_id and getattr(self, "_live_client", None) is not None and self._live_client.is_connected:
+                self._live_client.send_tool_response(
+                    call_id,
+                    QUICK_DESKTOP_ACTION_TOOL_NAME,
+                    blocked_res,
+                    scheduling="SILENT",
+                )
+            return blocked_res
+
+        if busy_brain:
+            busy_res = {
+                "ok": False,
+                "blocked": True,
+                "busy": True,
+                "fast_track": True,
+                "quick_action": action,
+                "bypassed_vision_model": True,
+                "error_code": "operate_desktop_active",
+                "error": "重型桌面视觉任务正在执行中，小脑快轨已互斥拦截以避免输入冲突。",
+            }
+            self._record_live_quick_action_stat(action, ok=False, blocked=True, elapsed_ms=0.0)
+            self._record_telemetry(
+                "gemini_live_quick_desktop_action",
+                gen,
+                call_id=call_id,
+                action=action,
+                ok=False,
+                blocked=True,
+                error_code="operate_desktop_active",
+                elapsed_ms=0.0,
+            )
+            if call_id and getattr(self, "_live_client", None) is not None and self._live_client.is_connected:
+                self._live_client.send_tool_response(
+                    call_id,
+                    QUICK_DESKTOP_ACTION_TOOL_NAME,
+                    busy_res,
+                )
+            return busy_res
+
+        def _worker() -> None:
+            t0 = time.perf_counter()
+            res: Dict[str, Any] = {}
+            try:
+                if prev_quick_evt is not None:
+                    prev_quick_evt.wait(timeout=1.5)
+                task = getattr(admission, "task", None) if admission is not None else None
+                if not bool(getattr(self.desktop_actions, "desktop_control_enabled", True)):
+                    res = {
+                        "ok": False,
+                        "blocked": True,
+                        "fast_track": True,
+                        "quick_action": action,
+                        "bypassed_vision_model": True,
+                        "error_code": "desktop_control_disabled",
+                        "error": "桌面控制总开关已关闭，已拦截小脑快轨动作。",
+                    }
+                elif cancelled() or (task is not None and task.aborted()):
+                    res = {
+                        "ok": False,
+                        "blocked": True,
+                        "aborted": True,
+                        "paused_by_user": bool(self._live_desktop_blocked()),
+                        "fast_track": True,
+                        "quick_action": action,
+                        "bypassed_vision_model": True,
+                        "error_code": "emergency_stopped" if not self._live_desktop_blocked() else "paused_by_user",
+                        "message": "小脑快轨动作已中止。",
+                    }
+                else:
+                    lvs = getattr(self, "live_vision_stream", None)
+                    live_meta = None
+                    live_cmp = None
+                    if lvs is not None:
+                        get_meta = getattr(lvs, "get_last_sent_frame_meta", None)
+                        if callable(get_meta):
+                            try:
+                                live_meta = get_meta()
+                            except Exception:
+                                live_meta = None
+                        cmp_fn = getattr(lvs, "compare_patch_at", None)
+                        if callable(cmp_fn):
+                            live_cmp = cmp_fn
+                    try:
+                        if task is not None:
+                            with self.desktop_actions.bind_task(task):
+                                res = self.desktop_actions.quick_desktop_action(
+                                    params,
+                                    live_frame_meta=live_meta,
+                                    live_patch_comparator=live_cmp,
+                                )
+                        else:
+                            res = self.desktop_actions.quick_desktop_action(
+                                params,
+                                live_frame_meta=live_meta,
+                                live_patch_comparator=live_cmp,
+                            )
+                    except Exception:
+                        res = {
+                            "ok": False,
+                            "fast_track": True,
+                            "quick_action": action,
+                            "bypassed_vision_model": True,
+                            "result_unknown": True,
+                            "auto_retry": False,
+                            "error_code": "quick_action_exception",
+                            "message": "未收到可靠回执，请先核实界面，禁止重复执行。",
+                        }
+
+                elapsed_ms = round(max(0.0, (time.perf_counter() - t0) * 1000.0), 2)
+                ok = bool(res.get("ok"))
+                blocked = bool(
+                    res.get("blocked")
+                    or res.get("requires_confirmation")
+                    or res.get("paused_by_user")
+                    or res.get("emergency_stopped")
+                    or res.get("aborted")
+                )
+                self._record_live_quick_action_stat(action, ok=ok, blocked=blocked, elapsed_ms=elapsed_ms)
+
+                if not ok and (res.get("paused_by_user") or res.get("result_unknown")):
+                    if not cancelled():
+                        self._hold_live_desktop()
+
+                ledger = getattr(self, "session_ledger", None) or getattr(self.desktop_actions, "session_ledger", None)
+                if ledger is not None:
+                    try:
+                        hwnd_val = int(res.get("hwnd") or 0)
+                        opened_h = [hwnd_val] if (ok and action in ("open_app", "web_search") and hwnd_val > 0) else []
+                        focused_h = [hwnd_val] if (ok and action == "focus_window" and hwnd_val > 0) else []
+                        closed_h: List[int] = []
+                        if ok and action == "close_window":
+                            if hwnd_val > 0:
+                                closed_h.append(hwnd_val)
+                            for cw in res.get("closed_windows") or ():
+                                if isinstance(cw, dict) and int(cw.get("hwnd") or 0) > 0:
+                                    closed_h.append(int(cw["hwnd"]))
+                        status_str = "done" if ok else ("need_confirm" if res.get("requires_confirmation") else ("blocked" if blocked else "failed"))
+                        ledger.record_task_summary(
+                            goal=f"quick:{action} {target_hint}".strip()[:160],
+                            status=status_str,
+                            summary=str(res.get("message") or res.get("error") or status_str)[:220],
+                            opened_hwnds=opened_h,
+                            focused_hwnds=focused_h,
+                            closed_hwnds=closed_h,
+                        )
+                    except Exception:
+                        pass
+
+                self._record_telemetry(
+                    "gemini_live_quick_desktop_action",
+                    gen,
+                    call_id=call_id,
+                    action=action,
+                    target=target_hint[:60],
+                    ok=ok,
+                    blocked=blocked,
+                    error_code=str(res.get("error_code") or ""),
+                    requires_confirmation=bool(res.get("requires_confirmation")),
+                    paused_by_user=bool(res.get("paused_by_user")),
+                    elapsed_ms=elapsed_ms,
+                    bypassed_vision_model=True,
+                )
+
+                if call_id and getattr(self, "_live_client", None) is not None and self._live_client.is_connected:
+                    res_out = dict(res)
+                    res_out["elapsed_ms"] = elapsed_ms
+                    res_out["fast_track"] = True
+                    res_out["quick_action"] = action
+                    res_out["bypassed_vision_model"] = True
+                    if ledger is not None:
+                        try:
+                            live_ctx = str(ledger.build_live_context_section() or "").strip()
+                            if live_ctx:
+                                res_out["session_context"] = live_ctx
+                        except Exception:
+                            pass
+                    self._live_client.send_tool_response(
+                        call_id,
+                        QUICK_DESKTOP_ACTION_TOOL_NAME,
+                        res_out,
+                    )
+            finally:
+                done_evt.set()
+                with op_lock:
+                    if getattr(self, "_active_live_quick_action_evt", None) is done_evt:
+                        self._active_live_quick_action_evt = None
+                        self._active_live_quick_action_id = ""
+                if action == "click":
+                    hide_fn = getattr(getattr(self, "screen_overlay", None), "hide_cursor", None)
+                    if callable(hide_fn):
+                        try:
+                            hide_fn(reason="quick_click_finished")
+                        except Exception:
+                            pass
+                self._notify_fg_gui_idle()
+
+        threading.Thread(
+            target=_worker,
+            name=f"gemini-live-quick-{action or 'act'}",
+            daemon=True,
+        ).start()
+        return {"ok": True, "accepted": True, "fast_track": True, "quick_action": action}
+
+    def _live_desktop_blocked(self) -> bool:
+        return getattr(self, "_live_desktop_stopped", False) or getattr(self, "_live_stop_pending", False)
+
+    def _accept_live_desktop_call(self, call_id: str, name: str, args: Dict[str, Any]) -> bool:
+        is_desktop = name in (OPERATE_DESKTOP_TOOL_NAME, QUICK_DESKTOP_ACTION_TOOL_NAME) or name in DESKTOP_TOOL_NAMES
+        if is_desktop and self._live_desktop_blocked():
+            if name == QUICK_DESKTOP_ACTION_TOOL_NAME:
+                act_name = str((args or {}).get("action") or "") if isinstance(args, dict) else ""
+                self._record_live_quick_action_stat(act_name, ok=False, blocked=True, elapsed_ms=0.0)
+            if call_id:
+                self._live_cancelled_tool_ids.add(call_id)
+                self._live_client.send_tool_response(call_id, name, {
+                    "ok": False, "blocked": True, "paused_by_user": True, "message": "已停手，等用户重新指示，禁止重试。",
+                }, scheduling="SILENT")
+            return True
+        if name == QUICK_DESKTOP_ACTION_TOOL_NAME:
+            with self.epoch.lock:
+                gen = self.epoch.value
+            self._launch_gemini_live_quick_desktop_action(call_id=call_id, args=args, gen=gen)
+            return True
+        if name == OPERATE_DESKTOP_TOOL_NAME:
+            # _launch_gemini_live_operate_desktop starts its own worker; never queue admission twice.
+            self._on_live_tool_call(call_id, name, args)
+            return True
+        if name not in DESKTOP_TOOL_NAMES:
+            return False
+        # Legacy desktop tools are no longer advertised but can still arrive from a resumed session.
+        gen = self.epoch.value
+        task = self.gui_agent.admit_goal(lambda: self._shutdown.is_set() or self.epoch.value != gen
+                                        or self._live_desktop_blocked() or call_id in self._live_cancelled_tool_ids).task
+
+        def run() -> None:
+            if task is not None and not task.aborted():
+                with self.desktop_actions.bind_task(task):
+                    self._on_live_tool_call(call_id, name, args)
+
+        threading.Thread(target=run, name=f"gemini-live-tool-{name}", daemon=True).start()
+        return True
 
     def _on_live_tool_call(self, call_id: str, name: str, args: Dict[str, Any]) -> None:
         if self._shutdown.is_set():
@@ -4415,6 +5750,14 @@ class VoiceCompanionBridge:
             name=name,
             args_keys=sorted(list(args.keys())),
         )
+        if name == QUICK_DESKTOP_ACTION_TOOL_NAME:
+            self._launch_gemini_live_quick_desktop_action(
+                call_id=call_id,
+                args=args,
+                gen=gen,
+            )
+            return
+
         if name == OPERATE_DESKTOP_TOOL_NAME:
             self._launch_gemini_live_operate_desktop(
                 call_id=call_id,
@@ -4566,12 +5909,22 @@ class VoiceCompanionBridge:
         if name == SCREEN_VISION_TOOL_NAME:
             req_scope = str(args.get("scope") or "").strip() or None
             req_focus = str(args.get("focus") or "").strip()
+            look_max_width = max(
+                int(getattr(self.screen_vision, "max_width", DEFAULT_LOOK_AT_SCREEN_MAX_WIDTH) or DEFAULT_LOOK_AT_SCREEN_MAX_WIDTH),
+                DEFAULT_LOOK_AT_SCREEN_MAX_WIDTH,
+            )
+            look_jpeg_quality = max(
+                int(getattr(self.screen_vision, "jpeg_quality", DEFAULT_LOOK_AT_SCREEN_JPEG_QUALITY) or DEFAULT_LOOK_AT_SCREEN_JPEG_QUALITY),
+                DEFAULT_LOOK_AT_SCREEN_JPEG_QUALITY,
+            )
             cap = self.screen_vision.capture(
                 scope=req_scope,
                 dedupe=False,
                 trigger="tool_look_at_screen",
                 focus=req_focus,
                 grid_overlay=True,
+                max_width=look_max_width,
+                jpeg_quality=look_jpeg_quality,
             )
             if not cap.get("ok") or not cap.get("jpeg_bytes"):
                 err_code = str(cap.get("error_code") or "capture_failed")
@@ -4662,6 +6015,11 @@ class VoiceCompanionBridge:
 
         if name in DESKTOP_TOOL_NAMES:
             res = self.desktop_actions.handle_tool_call(name, args)
+            task = self.desktop_actions.current_task
+            if task is not None and task.aborted():
+                return
+            if res.get("paused_by_user") or res.get("result_unknown"):
+                self._hold_live_desktop()
             self._record_telemetry(
                 "gemini_live_desktop_tool",
                 gen,
@@ -5732,6 +7090,7 @@ class VoiceCompanionBridge:
                 energy_reset=energy_reset,
             )
         self._broadcast_json(payload)
+        self._sync_skydive_overlay(force_hide_reason="stopped" if state == "stopped" else "")
         if state in ("idle", "stopped"):
             self._notify_fg_idle_changed()
         return True
@@ -5839,11 +7198,15 @@ class VoiceCompanionBridge:
                 "voice_engine_mode": self.voice_engine.voice_engine_mode,
                 "gemini_live": self.get_gemini_live_snapshot(),
                 "user_habits": self.get_user_habits_snapshot(),
+                "skill_teaching": self.get_skill_teaching_snapshot(),
+                "skill_library": self.get_skill_library_snapshot(),
                 "audio_purifier": self.get_audio_purifier_snapshot(),
                 "desktop_control": self.get_desktop_control_snapshot(),
                 "speculative_early_act": self.speculative_early_act.snapshot(),
                 "gui_agent": self.gui_agent.snapshot(),
                 "screen_vision": self.get_screen_vision_snapshot(),
+                "live_vision_stream": self.get_live_vision_stream_snapshot(),
+                "live_quick_action_stats": self.get_live_quick_action_stats_snapshot(),
                 "screen_overlay": self.get_screen_overlay_snapshot(),
                 "session_resumption": self._live_client.session_resumption_snapshot(),
                 "do_not_disturb": bool(self.do_not_disturb),
@@ -5975,6 +7338,7 @@ class VoiceCompanionBridge:
         thinking_level: Optional[str] = None,
         thinking_budget: Any = None,
     ) -> Dict[str, Any]:
+        self.screen_vision.memory.end()
         snap = self.chat_backends.configure(
             backend=backend,
             base_url=base_url,
@@ -6029,6 +7393,7 @@ class VoiceCompanionBridge:
         return snap
 
     def set_orca_target(self, target_id: str) -> Dict[str, Any]:
+        self.screen_vision.memory.end()
         snap = self.orca_targets.select_target(target_id)
         with self.epoch.lock:
             gen = self.epoch.value
@@ -6587,9 +7952,13 @@ class VoiceCompanionBridge:
             prelim = (self.asr.transcribe(audio_f32) or "").strip()
         except Exception:
             return False, "", ""
+        if _desktop_stop_intent(prelim, False) == "stop":
+            return False, "", prelim  # Skip continuation grace, not the final speaker/epoch checks.
         prelim_norm = self.hotwords.normalize(prelim, record_stats=False)["text"]
         is_inc, reason = is_likely_incomplete_utterance(prelim_norm)
-        return is_inc, reason, prelim_norm
+        # VAD reuses this as final ASR. Hotwords may guide pause detection but must
+        # neither manufacture nor hide a stop command before _run_utterance.
+        return is_inc, reason, prelim
 
     def _on_continuous_continuation_grace(self, meta: Dict[str, Any]) -> None:
         with self._cont_lock:
@@ -6798,6 +8167,8 @@ class VoiceCompanionBridge:
             )
         if not enabled:
             was_on = self.continuous_mode
+            if was_on:
+                self.screen_vision.memory.end()
             with self._cont_lock:
                 self.continuous_mode = False
                 self.continuous_state = "off"
@@ -6806,6 +8177,7 @@ class VoiceCompanionBridge:
                 gen = self.epoch.value
                 self._record_telemetry("continuous_mode_off", gen)
             self._broadcast_continuous_mode()
+            self._sync_skydive_overlay()
             if was_on:
                 with self.epoch.lock:
                     cur_state = self.ui_state
@@ -6861,7 +8233,12 @@ class VoiceCompanionBridge:
                 def on_live_cont_chunk(pcm_chunk: bytes, elapsed_s: float) -> None:
                     if not self.continuous_mode or self._shutdown.is_set() or not self.is_gemini_live_mode():
                         return
-                    gated_chunk, gate_meta = self.audio_purifier.filter_live_pcm_s16le(pcm_chunk)
+                    guarded_pcm, kb_suppressed = self._filter_live_mic_pcm_with_keyboard_guard(pcm_chunk)
+                    if kb_suppressed:
+                        if guarded_pcm:
+                            self._live_client.send_pcm_16k(guarded_pcm)
+                        return
+                    gated_chunk, gate_meta = self.audio_purifier.filter_live_pcm_s16le(guarded_pcm)
                     if gated_chunk:
                         self._live_client.send_pcm_16k(gated_chunk)
                     if gate_meta.get("blocked"):
@@ -6872,6 +8249,7 @@ class VoiceCompanionBridge:
                     if cur_state != "speaking":
                         metrics = analyze_pcm_int16(gated_chunk or pcm_chunk, INPUT_RATE)
                         if cur_state == "idle" and metrics.get("level", 0.0) >= 0.03:
+                            self._notify_live_vision_user_speech()
                             self._emit_state(
                                 cur_gen,
                                 "recording",
@@ -7211,9 +8589,16 @@ class VoiceCompanionBridge:
 
     def stop(self, reason: str = "已停止本地录播（不取消已交给 Orca 的任务）", next_state: str = "stopped") -> int:
         """Immediately halt local recording & playback, abort active streams, release continuous mic, bump generation."""
+        self._hold_live_desktop()
         self.speculative_early_act.emergency_stop(reason="stop_or_esc")
         self.gui_agent.emergency_stop(reason="stop_or_esc")
         self.desktop_actions.emergency_stop(reason="stop_or_esc")
+        self._ahead_overlay_hit_until = 0.0
+        self.screen_vision.memory.end()
+        if getattr(self, "skill_teaching", None) is not None:
+            self.skill_teaching.revoke_and_clear(reason="stop_or_esc")
+        if getattr(self, "skill_library", None) is not None:
+            self.skill_library.revoke_and_clear(reason="stop_or_esc")
         self._notify_fg_gui_idle()
         self.thinking_filler.cancel_warm()
         self._cancel_milestone_speech(reason="stop", broadcast_stop=False)
@@ -7247,6 +8632,7 @@ class VoiceCompanionBridge:
         if cont_was_on:
             self._broadcast_continuous_mode()
         self._emit_state(token, next_state, reason, energy_reset=True, source="none", force=True)
+        self._sync_skydive_overlay(force_hide_reason="stop_or_esc")
         self._notify_fg_idle_changed()
         return token
 
@@ -7295,9 +8681,18 @@ class VoiceCompanionBridge:
 
         if live_mode:
             self._abort_live_breeze_stream(reason="ptt_start", record_interrupt=False)
+            clear_dc = getattr(self.desktop_actions, "clear_emergency_stop", None)
+            if callable(clear_dc):
+                clear_dc()
+            try:
+                self.speculative_early_act.reset_turn(clear_emergency=True)
+            except TypeError:
+                self.speculative_early_act.reset_turn()
             with self._live_lock:
+                self._live_desktop_stopped = False
                 self._live_input_text = ""
-                self._live_input_logged = False
+                self._live_input_logged = self._live_input_finished = False
+                self._live_stop_pending = self._live_stop_consumed = False
                 self._live_output_text = ""
                 self._live_speaking_gen = None
                 self._live_muted_until_turn_complete = False
@@ -7305,6 +8700,8 @@ class VoiceCompanionBridge:
             if not ok:
                 self._emit_state(token, "error", err, error=err, energy_reset=True)
                 return token
+            self._sync_live_vision_stream(reason="ptt_start")
+            self._notify_live_vision_user_speech()
 
         self.audio_purifier.reset_stream_state()
         if self.audio_purifier.aec_enabled:
@@ -7316,12 +8713,17 @@ class VoiceCompanionBridge:
             if not self.epoch.current(token):
                 return
             if live_mode:
-                gated_chunk, gate_meta = self.audio_purifier.filter_live_pcm_s16le(pcm_chunk)
+                guarded_pcm, kb_suppressed = self._filter_live_mic_pcm_with_keyboard_guard(pcm_chunk)
+                if kb_suppressed:
+                    if guarded_pcm:
+                        self._live_client.send_pcm_16k(guarded_pcm)
+                    return
+                gated_chunk, gate_meta = self.audio_purifier.filter_live_pcm_s16le(guarded_pcm)
                 if gated_chunk:
                     self._live_client.send_pcm_16k(gated_chunk)
                 if gate_meta.get("blocked"):
                     return
-                metrics_chunk = gated_chunk or pcm_chunk
+                metrics_chunk = gated_chunk or guarded_pcm
             else:
                 clean_chunk = self.audio_purifier.process_pcm_s16le(pcm_chunk)
                 with self._mic_lock:
@@ -9244,6 +10646,13 @@ class VoiceCompanionBridge:
             asr_ms = round((time.perf_counter() - start) * 1000.0, 1)
             prelim_asr_ms = float(ep_meta.get("preliminary_asr_ms") or 0.0) if (text_override is not None and ep_meta.get("preliminary_checked")) else 0.0
             eff_asr_ms = round(prelim_asr_ms + asr_ms, 1)
+            # Match the original final ASR, never hotword substitutions or a late/cancelled release.
+            if _desktop_stop_intent(text, True) == "stop":
+                if alive() and not (release_canceled is not None and release_canceled.is_set()):
+                    self.latency_profiler.mark_asr(token, asr_ms=eff_asr_ms)
+                    self._stop_desktop_from_input(token, text)
+                    self._emit_state(token, "idle", "已停止桌面操作，请核实当前界面。", energy_reset=True)
+                return
             hw_res = self.hotwords.normalize(text, record_stats=True)
             if hw_res["changed"]:
                 text = hw_res["text"]
@@ -10503,9 +11912,18 @@ class VoiceCompanionBridge:
         live_mode = self.is_gemini_live_mode()
         if live_mode:
             self._abort_live_breeze_stream(reason="ptt_start", record_interrupt=False)
+            clear_dc = getattr(self.desktop_actions, "clear_emergency_stop", None)
+            if callable(clear_dc):
+                clear_dc()
+            try:
+                self.speculative_early_act.reset_turn(clear_emergency=True)
+            except TypeError:
+                self.speculative_early_act.reset_turn()
             with self._live_lock:
+                self._live_desktop_stopped = False
                 self._live_input_text = ""
-                self._live_input_logged = False
+                self._live_input_logged = self._live_input_finished = False
+                self._live_stop_pending = self._live_stop_consumed = False
                 self._live_output_text = ""
                 self._live_speaking_gen = None
                 self._live_muted_until_turn_complete = False
@@ -10854,6 +12272,8 @@ class VoiceCompanionBridge:
             "audio_purifier": self.get_audio_purifier_snapshot(),
             "desktop_control": self.get_desktop_control_snapshot(),
             "screen_vision": self.get_screen_vision_snapshot(),
+            "live_vision_stream": self.get_live_vision_stream_snapshot(),
+            "live_quick_action_stats": self.get_live_quick_action_stats_snapshot(),
             "screen_overlay": self.get_screen_overlay_snapshot(),
             "session_resumption": self._live_client.session_resumption_snapshot(),
             "window_handoff": self._window_handoff_snapshot(),
@@ -10867,6 +12287,16 @@ class VoiceCompanionBridge:
 
     def shutdown(self) -> None:
         self._shutdown.set()
+        self.screen_vision.memory.end(shutdown=True)
+        try:
+            self.skill_teaching.revoke_and_clear(reason="shutdown", shutdown=True)
+        except Exception:
+            pass
+        try:
+            if getattr(self, "skill_library", None) is not None:
+                self.skill_library.revoke_and_clear(reason="shutdown", shutdown=True)
+        except Exception:
+            pass
         try:
             self.speculative_early_act.close()
         except Exception:
@@ -10878,6 +12308,7 @@ class VoiceCompanionBridge:
         self._notify_fg_gui_idle()
         self.cancel_voiceprint_enrollment(silent=True)
         self._stop_continuous_watch(reason="shutdown")
+        self._stop_live_vision_stream(reason="shutdown")
         self._supersede_active_bg_task(reason="shutdown")
         self._bypass_playback_done_evt.set()
         self._cancel_thinking_filler(None, reason="shutdown", broadcast_stop=False)
